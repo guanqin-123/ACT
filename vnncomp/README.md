@@ -30,7 +30,8 @@ self-checks passed, as did CPU/float64 `--validate-soundness` runs for ViT
 nonlinear ACC, and the NetFactory interval sweep. The competition runner returns
 unsat for cctsdb patch-1 `idx_00559_0` and sat for patch-3 `idx_05840_0`. The
 pipeline fuzz runs passed except the `test` category: the integration's rank-1
-probe rejects its column-vector model, as it did on `97ad010`.
+probe rejected its column-vector model, as it did on `97ad010`. Since
+2026-12-03 that model keeps its unbatched input and the category passes.
 
 ## Operator support
 
