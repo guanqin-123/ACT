@@ -195,6 +195,44 @@ def expand_bounds_dict(bounds_dict: dict[int, Bounds], M: int) -> dict[int, Boun
     return out
 
 
+def broadcast_bounds_dict(bounds_dict: dict[int, Bounds], lanes: int) -> dict[int, Bounds]:
+    """Give every lane the same bounds as zero-stride views of one row.
+
+    Read-only: one physical row serves all ``lanes``. Per-lane facts (split
+    phases) are applied by broadcasting in ``_harden_split_bounds`` and
+    ``_local_phase_bounds``, which allocate only for layers that hold splits.
+    """
+    if lanes <= 0:
+        raise ValueError(f"broadcast_bounds_dict: lanes must be positive, got {lanes}")
+    out: dict[int, Bounds] = {}
+    for lid, bounds in bounds_dict.items():
+        if bounds.lb.dim() < 2 or bounds.lb.shape[0] != 1:
+            raise ValueError(f"broadcast_bounds_dict: layer {lid} needs one root row, got {tuple(bounds.lb.shape)}")
+        out[lid] = Bounds(lb=bounds.lb.expand(lanes, *bounds.lb.shape[1:]),
+                          ub=bounds.ub.expand(lanes, *bounds.ub.shape[1:]))
+    return out
+
+
+def _clamp_phases(bounds: Bounds, phase: torch.Tensor) -> Bounds:
+    """Clamp split neurons by broadcasting; never clones a shared base row."""
+    lb = bounds.lb.flatten(start_dim=1)
+    ub = bounds.ub.flatten(start_dim=1)
+    n = min(lb.shape[-1], phase.shape[-1])
+    phase = phase[..., :n].to(device=lb.device)
+    head_lb = torch.where(phase > 0, lb[..., :n].clamp(min=0.0), lb[..., :n])
+    head_ub = torch.where(phase < 0, ub[..., :n].clamp(max=0.0), ub[..., :n])
+    # An infeasible branch (split contradicts a stable phase) yields a
+    # degenerate [x, x] interval; the branch represents an empty input
+    # region, so any bound for it is sound.
+    head_ub = torch.maximum(head_ub, head_lb)
+    if n < lb.shape[-1]:
+        lanes = head_lb.shape[0]
+        head_lb = torch.cat((head_lb, lb[..., n:].expand(lanes, -1)), dim=-1)
+        head_ub = torch.cat((head_ub, ub[..., n:].expand(lanes, -1)), dim=-1)
+    shape = bounds.lb.shape[1:]
+    return Bounds(head_lb.reshape(-1, *shape), head_ub.reshape(-1, *shape))
+
+
 def _alpha_tree_leaves(
     tree: AlphaTree | dict[int, torch.Tensor], *, logical: bool = False,
 ) -> Iterator[torch.Tensor]:
@@ -1601,17 +1639,7 @@ class DualSolver(Solver):
             s = signs[:, 0, :] if signs.dim() == 3 else signs
             if not bool((s != 0).any().item()):
                 continue
-            lb = b.lb.flatten(start_dim=1).clone()
-            ub = b.ub.flatten(start_dim=1).clone()
-            n = min(lb.shape[-1], s.shape[-1])
-            s_n = s[..., :n].to(device=lb.device)
-            lb[..., :n] = torch.where(s_n > 0, lb[..., :n].clamp(min=0.0), lb[..., :n])
-            ub[..., :n] = torch.where(s_n < 0, ub[..., :n].clamp(max=0.0), ub[..., :n])
-            # An infeasible branch (split contradicts a stable phase) yields a
-            # degenerate [x, x] interval; the branch represents an empty input
-            # region, so any bound for it is sound.
-            ub[..., :n] = torch.maximum(ub[..., :n], lb[..., :n])
-            out[lid] = Bounds(lb.view_as(b.lb), ub.view_as(b.ub))
+            out[lid] = _clamp_phases(b, s)
         return out
 
     def _local_phase_bounds(
@@ -1627,19 +1655,8 @@ class DualSolver(Solver):
         phase = signs[:, 0, :] if signs.dim() == 3 else signs
         if not bool((phase != 0).any().item()):
             return bounds_dict
-        lb = bounds.lb.flatten(start_dim=1).clone()
-        ub = bounds.ub.flatten(start_dim=1).clone()
-        n = min(lb.shape[-1], phase.shape[-1])
-        phase = phase[..., :n].to(device=lb.device)
-        lb[..., :n] = torch.where(
-            phase > 0, lb[..., :n].clamp(min=0.0), lb[..., :n]
-        )
-        ub[..., :n] = torch.where(
-            phase < 0, ub[..., :n].clamp(max=0.0), ub[..., :n]
-        )
-        ub[..., :n] = torch.maximum(ub[..., :n], lb[..., :n])
         local = dict(bounds_dict)
-        local[lid] = Bounds(lb.view_as(bounds.lb), ub.view_as(bounds.ub))
+        local[lid] = _clamp_phases(bounds, phase)
         return local
 
     def refine_intermediate_bounds(

@@ -86,6 +86,7 @@ from act.back_end.solver.solver_dual import (
     DualSolver,
     _alpha_tree_select_spec_rows,
     _alpha_tree_leaves,
+    broadcast_bounds_dict,
     expand_bounds_dict,
     unproven_spec_rows,
 )
@@ -287,7 +288,13 @@ def _solve_dual_batch(
     use_root_dict = root_bounds_dict is not None and not input_split_child
     if use_root_dict:
         assert root_bounds_dict is not None
-        bounds_dict = expand_bounds_dict(root_bounds_dict, k_actual)
+        shared_root = config.root_bounds_reuse == "plain" and all(
+            bounds.lb.dim() >= 2 and bounds.lb.shape[0] == 1 for bounds in root_bounds_dict.values()
+        )
+        bounds_dict = (
+            broadcast_bounds_dict(root_bounds_dict, k_actual) if shared_root
+            else expand_bounds_dict(root_bounds_dict, k_actual)
+        )
         lane_box = Bounds(batched_bounds.lb, batched_bounds.ub)
         for layer in net.layers:
             kind = (
