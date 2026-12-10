@@ -97,6 +97,7 @@ bab_presets:
   climb_tensor:
     <<: *climb_plain
     climb_tensor_frontier: true
+    climb_tensor_lift: true
 
   climb_split:
     solver_tier: "dual_alpha_eta"         # optimize slopes and split multipliers
@@ -393,6 +394,7 @@ backend:
     # -- CLIMB certificate reuse (ReLU neuron branching only) ---------------
     climb_enabled: false          # enable CLIMB (see bab_presets.climb above)
     climb_tensor_frontier: false  # use the compact slab for plain CLIMB
+    climb_tensor_lift: false      # match cores directly on the compact slab
     # Ablation gates default on, preserving the existing CLIMB algorithm.
     climb_coarsening_enabled: true  # false admits full replay-certified literal rows
     climb_propagation_enabled: true # false learns cores but neither prunes, infers nor merges with them

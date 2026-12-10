@@ -1338,6 +1338,10 @@ def coarsen(
 
 def validate_climb_config(config: BaBConfig) -> None:
     """Fail before solving when CLIMB's soundness prerequisites are absent."""
+    if config.climb_tensor_lift and not config.climb_tensor_frontier:
+        raise ConfigError("climb_tensor_lift requires climb_tensor_frontier")
+    if config.climb_tensor_lift and config.climb_propagate_core_chunk < 1:
+        raise ConfigError("climb_tensor_lift requires a positive climb_propagate_core_chunk")
     if config.climb_tensor_frontier and (
         not config.climb_enabled or config.root_bounds_reuse != "plain"
     ):
@@ -1399,6 +1403,11 @@ class ClimbSession:
         self._terminal_cores = config.terminal_lp_enabled and config.climb_terminal_cores
         self._terminal_lane_bases: Dict[tuple[bytes, bytes], Any] = {}
         self._propagate_core_chunk = config.climb_propagate_core_chunk
+        self._tensor_lift = None
+        if config.climb_tensor_lift:
+            from act.back_end.bab.frontier_lift import SlabLift
+
+            self._tensor_lift = SlabLift(self._propagate_core_chunk)
         self._refresh_mode = config.root_bounds_reuse
         self._lin_support_refinement = config.climb_lin_support_refinement
         self._refresh_rows_cap = config.per_subproblem_refine_rows_cap
@@ -1427,27 +1436,29 @@ class ClimbSession:
             # Only rows stale against this library are scanned; the whole library
             # applies to them, as an old core may fire on a newly written phase.
             # The pool's score, cooling and probe state is not involved.
-            stale = pool.propagation_batch(self.library.revision)
-            self.metrics.propagation_rows_skipped += len(pool) - (stale[0].numel() if stale else 0)
-            if stale is not None:
-                selected, pending_before = stale
-                propagate_started = time.perf_counter()
-                (pending_after,), (kept,) = propagate(
-                    [pending_before], self.library, self.codec,
-                    core_chunk=self._propagate_core_chunk,
-                )
-                self.metrics.propagate_time_s += time.perf_counter() - propagate_started
-                self.metrics.propagation_rows_scanned += selected.numel()
-                self.metrics.prebound_discharged += (
-                    pending_before.batch_size - pending_after.batch_size
-                )
-                pool.apply_propagation(selected, kept, pending_after, self.library.revision)
-                self._note_propagation(pending_before, kept, pending_after)
+            direct = self._tensor_lift.apply(self, pool) if self._tensor_lift is not None else None
+            if direct is None:
+                self._legacy_prebound_lift(pool)
             if pool.empty:
                 return
         if not self._presplit_propagation_enabled:
             self._merge(pool)  # The deferred pre-split merge runs on this propagation.
         self.metrics.observe_frontier(len(pool))
+
+    def _legacy_prebound_lift(self, pool: TopKBounding) -> None:
+        stale = pool.propagation_batch(self.library.revision)
+        self.metrics.propagation_rows_skipped += len(pool) - (stale[0].numel() if stale else 0)
+        if stale is not None:
+            selected, pending_before = stale
+            propagate_started = time.perf_counter()
+            (pending_after,), (kept,) = propagate(
+                [pending_before], self.library, self.codec, core_chunk=self._propagate_core_chunk,
+            )
+            self.metrics.propagate_time_s += time.perf_counter() - propagate_started
+            self.metrics.propagation_rows_scanned += selected.numel()
+            self.metrics.prebound_discharged += pending_before.batch_size - pending_after.batch_size
+            pool.apply_propagation(selected, kept, pending_after, self.library.revision)
+            self._note_propagation(pending_before, kept, pending_after)
 
     def _on_root_domain(self, batch: SubproblemBatch) -> torch.Tensor:
         """Rows whose input box is the query's: only these join core lifting."""
@@ -1514,9 +1525,12 @@ class ClimbSession:
         if not self._merge_enabled:
             return
         rows = after.select(torch.where(writes > 0)[0])
-        keys = set(_literal_keys(pack_split_matrix(
+        self._note_fresh_keys(set(_literal_keys(pack_split_matrix(
             rows.split_signs, rows.batch_size, self.codec, device=rows.lb.device,
-        )))
+        ))))
+
+    def _note_fresh_keys(self, keys: set[bytes]) -> None:
+        """Publish newly restricted row identities to the merge guard."""
         if self._frontier_undo is not None:
             self._frontier_undo[1].update(keys - self._fresh_rows)
         self._fresh_rows |= keys
@@ -2077,6 +2091,21 @@ class ClimbSession:
         # never bounded (pre-bound), active removals are parents spared a split
         # (pre-split).
         self.metrics.observe_frontier(len(pool) + unresolved.batch_size)
+        direct = self._tensor_lift.apply(self, pool, unresolved) if self._tensor_lift is not None else None
+        if direct is None:
+            unresolved, surviving = self._legacy_presplit_lift(pool, unresolved)
+        else:
+            restricted, surviving = direct
+            assert restricted is not None
+            unresolved = restricted
+        merged_active, kept = self._merge(pool, unresolved)
+        assert merged_active is not None
+        self.metrics.observe_frontier(len(pool) + merged_active.batch_size)
+        return merged_active, original_rows.index_select(0, surviving).index_select(0, kept)
+
+    def _legacy_presplit_lift(
+        self, pool: TopKBounding, unresolved: SubproblemBatch,
+    ) -> tuple[SubproblemBatch, torch.Tensor]:
         propagation_groups: List[SubproblemBatch] = []
         revision = self.library.revision
         stale = pool.propagation_batch(revision)
@@ -2103,11 +2132,7 @@ class ClimbSession:
         self._note_propagation(unresolved, kept_rows[-1], propagation[-1])
         unresolved = propagation[-1]
         self.metrics.presplit_discharged += presplit_before - unresolved.batch_size
-        original_rows = original_rows.index_select(0, kept_rows[-1])
-        merged_active, kept = self._merge(pool, unresolved)
-        assert merged_active is not None
-        self.metrics.observe_frontier(len(pool) + merged_active.batch_size)
-        return merged_active, original_rows.index_select(0, kept)
+        return unresolved, kept_rows[-1]
 
     def after_children(self, generated: int, frontier_rows: int) -> None:
         self.metrics.generated_children += generated
@@ -2161,6 +2186,30 @@ if __name__ == "__main__":
     from act.util.stats import VerifyStatus
 
     initialize_device("cpu", "float64")
+
+    def _check_slab_lift_fixpoint() -> None:
+        """A chain adds two phases, while an opposed unit pair discharges a row."""
+        from act.back_end.bab.frontier_columns import ColumnPlan
+        from act.back_end.bab.frontier_lift import CoreTensor
+
+        codec = LiteralCodec((3,), (6,), (0,))
+        box = torch.ones(1, 6)
+        plan = ColumnPlan.build(codec, {3: Bounds(-box, box)})
+        library = CoreLibrary(8)
+        library.insert(torch.tensor([[1, 2], [-2, 3], [4, 5], [-4, 6]]))
+        signs = torch.zeros((4, plan.padded_width), dtype=torch.int8)
+        signs[:, :6] = torch.tensor([
+            [1, 0, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1],
+            [1, 1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0],
+        ], dtype=torch.int8)
+        core = CoreTensor.build(library, plan)
+        closed, alive = core.close(signs, torch.tensor([True, True, True, False]), chunk_size=1)
+        assert alive.tolist() == [True, False, False, True]
+        expected = signs[[0, 3]]
+        expected[0, 1:3] = -1
+        assert torch.equal(closed[alive], expected)
+
+    _check_slab_lift_fixpoint()
 
     def _alias_regression_net(alias: bool, unsafe: bool, *, identity: bool = False) -> Net:
         """Encode relu(x)-x, or a supported identity alias with repeated operands."""

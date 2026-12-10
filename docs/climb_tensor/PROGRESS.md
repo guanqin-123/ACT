@@ -504,3 +504,150 @@ CI reuse_climb_split rc=0 3.8s
 CI reuse_climb_split_lin rc=0 3.8s
 CI_CLIMB_DONE
 ```
+
+## Step 2 — Lift directly on the slab
+
+`climb_tensor_lift` is off by default, requires `climb_tensor_frontier`,
+and is enabled in `climb_tensor`. `frontier_lift.py` mirrors the canonical
+core antichain as int8 columns and lengths, refreshing on a library revision
+change at a Lift boundary. It matches pending slab phases and the compact
+active wave together, accumulating chunk votes before each write. A round
+can fill only zeros; two opposed votes on an open column discharge the row.
+`frontier_pool.py` shares ordered slot publication and rollback with the
+compatibility path. `climb.py` dispatches both Lift hooks, preserves the merge
+guard, and checks a chain, a direct discharge, an opposed-unit discharge,
+and an already-closed row in the self-test. `config.py` and `backend.yaml`
+wire the flag and preset. No changes to the solver, core admission, existing
+presets, slab capacity, or decision width.
+
+### CPU float64 gate (`e9b0512` base)
+
+```bash
+root=/home/guanqin/Downloads/ACT
+tmp=/tmp/ulw-climb-run.uDU8GZ
+py=/home/guanqin/envs/act-py312/bin/python
+ab="$root/.omo/climb-bench/ab"
+cpu() {
+  env CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+    taskset -c 0-3 "$py" "$@"
+}
+cpu -m act.back_end.bab.climb_ab run --out "$ab/step2_e9_off" --config climb_plain --set climb_tensor_frontier=true --device cpu --dtype float64
+cpu -m act.back_end.bab.climb_ab run --out "$ab/step2_e9_on" --config climb_plain --set climb_tensor_frontier=true --device cpu --dtype float64 --set climb_tensor_lift=true
+cpu -m act.back_end.bab.climb_ab compare "$ab/step2_e9_off" "$ab/step2_e9_on"
+cpu -m act.back_end.bab.climb_ab run --out "$ab/step2_e9_defaults" --device cpu --dtype float64
+cpu -m act.back_end.bab.climb_ab compare "$ab/step0_ref2" "$ab/step2_e9_defaults"
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash "$tmp/ci_climb.sh" "$root" "$tmp/ci_step2"
+```
+
+- Slab off/on: 27 runs each, 11 branching random MLP cases and four distinct
+  threshold-0 seed shapes. `IDENTICAL`, including hex lower bounds.
+- Default suite: 81 runs, 33 branching random MLP cases and four distinct
+  threshold-0 seed shapes. `IDENTICAL` to `step0_ref2`.
+- All eight CI checks returned `rc=0`:
+
+```text
+CI parity rc=0 3.7s
+CI climb_selftest rc=0 8.8s
+CI climb_mlp rc=0 41.1s
+CI climb_mlp_nocoarsen rc=0 5.1s
+CI reuse_climb rc=0 3.9s
+CI reuse_climb_refined rc=0 3.7s
+CI reuse_climb_split rc=0 4.0s
+CI reuse_climb_split_lin rc=0 3.7s
+CI_CLIMB_DONE
+```
+
+- The direct Lift self-test failed at its survivor assertion when
+  opposed-unit discharge was disabled in memory.
+
+### CPU measurements
+
+Both slab runs had 15 CERTIFIED, 5 FALSIFIED, and 7 UNKNOWN results. Neither
+had a discharge in the A/B suite; the self-test exercises both ways to
+discharge. The suite recorded 175 legacy-accounted scans, 93 skipped pending
+rows, and 4 unit writes. It had 77 bound core sources (no forward-only,
+terminal, or relation sources) and 75 canonical insertions. The CPU CUDA
+host-sync counter was zero in every wave for both variants.
+
+| Fixture (three thresholds) | Waves | Main / ν / replay / recheck / complement rows | Unit writes | Bound sources / insertions | Pool copy bytes off → on |
+|---|---:|---:|---:|---:|---:|
+| Random 11 | 5 | 7 / 10 / 4 / 0 / 0 | 0 | 4 / 4 | 5,503 → 5,503 |
+| Random 29 | 7 | 15 / 18 / 8 / 0 / 0 | 0 | 8 / 8 | 16,935 → 16,935 |
+| Random 47 | 9 | 23 / 26 / 12 / 0 / 0 | 0 | 12 / 12 | 30,563 → 30,095 |
+| Random 71 | 17 | 44 / 47 / 21 / 0 / 0 | 0 | 21 / 21 | 78,730 → 70,976 |
+| Random 113 | 7 | 15 / 18 / 8 / 0 / 0 | 0 | 8 / 8 | 18,495 → 18,495 |
+| CI MLP | 24 | 72 / 75 / 0 / 0 / 0 | 0 | 0 / 0 | 586,512 → 586,512 |
+| CI reuse | 6 | 9 / 12 / 6 / 0 / 0 | 0 | 6 / 6 | 7,749 → 7,749 |
+| CI conv | 12 | 33 / 36 / 7 / 0 / 0 | 0 | 6 / 6 | 1,770,875 → 1,768,713 |
+| Running example | 17 | 49 / 52 / 12 / 6 / 0 | 4 | 12 / 10 | 101,645 → 90,129 |
+| **Total** | **104** | **267 / 294 / 78 / 6 / 0** | **4** | **77 / 75** | **2,617,007 → 2,595,107** |
+
+Per-run medians: 3 waves, 7 / 8 / 2 / 0 / 0 bound rows by kind, 48 Adam
+iterations (1,572 total), 2 bound core sources and 2 insertions, zero unit
+writes and discharges, and zero CUDA host-sync events. Median copy bytes per
+wave were 5,186 → 5,162. Counts track copied payload, not physical traffic.
+
+Peak resident bytes per row by field (independent maxima, unchanged off/on):
+S 960, alpha 7,680, eta 7,680, decisions 36, depth 4, rev 4, lower bound 8,
+parent margin 8, free slot 4, live flag 1, warm flag 1, node/parent IDs 0.
+The input box remains shared. The mirror adds one byte per padded column and
+two bytes per core length on this suite; neither is a per-frontier-row cost.
+
+Separate timing runs used thread CPU time over the `climb::` ranges
+(`step2_timed_off` / `step2_timed_on` output and
+`$tmp/measure_step2_{off,on}.log`). Values are inclusive milliseconds summed
+over the three thresholds; ν is nested inside Bound. Direct publication now
+falls under Lift rather than the pool range. These are phase timings, not
+wall-clock throughput or GPU results.
+
+| Fixture | Lift | Bound | ν | Core | Branch | Merge | Pool |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Random 11 | 0 → 0 | 241 → 229 | 6.1 → 5.7 | 16 → 12 | 1.6 → 1.2 | 0 → 0 | 3.4 → 3.0 |
+| Random 29 | 0 → 0 | 346 → 336 | 11.8 → 12.1 | 20 → 21 | 2.7 → 3.3 | 0 → 0 | 4.9 → 6.2 |
+| Random 47 | 1.8 → 2.1 | 531 → 634 | 19.0 → 22.5 | 33 → 40 | 3.2 → 3.5 | 0 → 0 | 7.6 → 8.6 |
+| Random 71 | 36.4 → 22.8 | 839 → 743 | 28.8 → 24.7 | 117 → 110 | 10.4 → 9.2 | 0.20 → 0.21 | 22.1 → 14.2 |
+| Random 113 | 0 → 0 | 449 → 431 | 16.9 → 15.0 | 22 → 23 | 2.9 → 2.7 | 0 → 0 | 7.0 → 5.8 |
+| CI MLP | 0 → 0 | 1,216 → 1,162 | 41.0 → 39.6 | 3.9 → 4.0 | 19.7 → 18.3 | 0 → 0 | 27.4 → 25.9 |
+| CI reuse | 0 → 0 | 227 → 207 | 7.7 → 6.5 | 20 → 18 | 2.0 → 1.6 | 0 → 0 | 3.9 → 3.4 |
+| CI conv | 3.7 → 3.4 | 1,208 → 1,215 | 45.5 → 51.9 | 46 → 46 | 9.0 → 8.0 | 0.02 → 0.03 | 15.0 → 13.9 |
+| Running example | 63.7 → 31.6 | 1,025 → 1,031 | 36.7 → 39.5 | 92 → 104 | 9.8 → 9.1 | 0.31 → 0.30 | 29.5 → 17.9 |
+| **Suite total** | **105.6 → 59.9** | **6,083 → 5,988** | **213 → 218** | **369 → 377** | **61.2 → 56.8** | **0.54 → 0.55** | **120.6 → 98.9** |
+| Median per run | 0 → 0 | 166 → 145 | 5.7 → 5.2 | 8.4 → 6.4 | 1.29 → 1.30 | 0 → 0 | 2.35 → 2.53 |
+
+Median Lift CPU time among the seven runs with Lift work was 11.4 → 8.5 ms.
+The total reduction comes from avoiding pending-row materialization, the
+literal union/repack, and repeated core densification. No gain in Bound
+is attributed to this step.
+
+### Deviations
+
+- The CUDA closure loop has no intermediate device-to-host read. It uses
+  device masks and a finite round bound: each core can force at most once
+  per row, since the new sign permanently opposes that core. The CPU can
+  exit early using its local mask, and compacts stale pending rows before
+  multiplication. CUDA masks fresh rows but still includes them in the
+  fixed-shape products. CUDA was not benchmarked.
+- The implementation publishes once **per Lift hook**, not strictly once
+  per BaB wave on CUDA. H1 must publish before host planning/pop, and H3
+  can first determine its survivors after Bound has added cores. Both may
+  discharge in one wave: with core `{+1,+2}`, a joint split can lose its
+  `++` child at H1; a new core `{-1,-2}` can then discharge the `--` row
+  at H3. Preserving exact planning and branching order leaves these as
+  separate publication boundaries. The CPU gate does not verify a CUDA
+  synchronization budget.
+- Only the currently retained antichain is allocated in the mirror. In
+  this wave schedule the library can replace or evict cores between hooks;
+  there is no asynchronous core insertion during a closure. Core admission
+  and provenance remain in the canonical library and existing counters.
+  A converted compatibility pool still uses legacy Lift.
+
+### Additional end-to-end check
+
+`mlp_plain_3x8_64x64_3962224133` under `climb_plain` with the slab, 250
+sub-problems, batch 16, depth 14, `DualConfig(n_iters=20)`, CPU float64,
+Lift off vs on: same verdict (UNKNOWN at the node cap) and identical
+non-timer metadata, including 58 inserted cores, 108 resolved cores and 80
+covering resolutions. Neither variant discharged a row or wrote a unit in
+this run: with exact zero-cost deletion the plain-mode cores stay long, so
+end-to-end discharges are rare on these nets. Restrict is exercised by the
+suite (4 unit writes) and discharge by the focused self-test.

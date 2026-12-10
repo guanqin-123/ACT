@@ -38,6 +38,17 @@ class SlabCheckpoint:
             yield from (slots, signs, rev, released)
 
 
+@dataclass(frozen=True, slots=True)
+class SlotLift:
+    """A pending Lift update ready to publish in pool order."""
+
+    survivors: torch.Tensor
+    dropped: torch.Tensor
+    order: torch.Tensor
+    phases: PackedPhases
+    revision: int
+
+
 class SlabTopKBounding(DiverseTopKBounding):
     """Use compact pending rows until the planner needs ordinary offload."""
 
@@ -275,7 +286,6 @@ class SlabTopKBounding(DiverseTopKBounding):
             super().apply_propagation(selected, kept, propagated, revision)
             return
         survivors = self.slots[selected[kept]]
-        new_signs = slab._pack_signs(propagated)
         dropped = self.slots[:0]
         remaining = self.slots
         if survivors.numel() != selected.numel():
@@ -286,15 +296,26 @@ class SlabTopKBounding(DiverseTopKBounding):
             dropped = self.slots[selected[removed]]
             alive[selected[kept]] = True
             remaining = self.slots[alive]
+        phases = PackedPhases(slab._pack_signs(propagated), {
+            lid: value.shape[1] for lid, value in (propagated.split_signs or {}).items()
+        })
+        self.publish_lift(SlotLift(survivors, dropped, remaining, phases, revision))
+
+    def publish_lift(self, update: SlotLift) -> None:
+        """Install signs and revisions through the same rollback path as legacy Lift."""
+        slab = self.slab
+        assert slab is not None
+        survivors, dropped = update.survivors, update.dropped
         if self.transaction is not None:
             self.transaction.undo.append((survivors, slab.S[survivors], slab.rev[survivors], dropped))
         slab.release(dropped)
-        slab.S[survivors] = new_signs
-        slab.rev[survivors] = revision
-        slab.update_sign_keys(propagated)
-        self.slots = remaining
+        slab.S[survivors] = update.phases.signs
+        slab.rev[survivors] = update.revision
+        for lid, rows in update.phases.keys.items():
+            slab.sign_keys[lid] = max(slab.sign_keys.get(lid, 1), rows)
+        self.slots = update.order
         if self.climb_copies is not None:
-            self.climb_copies.copied += new_signs.numel() + 4 * survivors.numel()
+            self.climb_copies.copied += update.phases.signs.numel() + 4 * survivors.numel()
 
     def replace_all(self, batch: SubproblemBatch) -> None:
         """Keep legacy merge semantics until merge itself operates on columns."""
