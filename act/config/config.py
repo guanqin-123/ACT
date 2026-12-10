@@ -38,6 +38,7 @@ NO_REFINEMENT_MODE: Final[str] = "none"
 VALID_ROOT_BOUNDS_REUSE: Final[tuple[str, ...]] = (
     "none", "plain", "split_refresh", "split_refresh_linear",
 )
+VALID_CLIMB_CORE_SOURCES: Final[tuple[str, ...]] = ("replay", "mask", "mask+check")
 # BaB subproblem-pool selection strategies (``--bab-bounding``).
 #
 #   value                | pool class          | order function                       | --bab-top-k | reference
@@ -190,6 +191,10 @@ class BaBConfig:
     """Store plain CLIMB frontier rows in a compact activation-column slab."""
     climb_tensor_lift: bool = False
     """Match learned cores directly on activation columns; requires the tensor frontier."""
+    climb_core_source: str = "replay"
+    """Core evidence: 'replay' re-runs certified rows; 'mask' reads the plain-mode branching
+    pass's zero-cost literals; 'mask+check' computes both and asserts they agree.
+    Both mask modes require root_bounds_reuse='plain', climb_theta=0 and climb_recheck_k=0."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True
@@ -353,6 +358,11 @@ class BaBConfig:
             raise ConfigError(
                 f"Invalid root_bounds_reuse {self.root_bounds_reuse!r}; "
                 f"expected {VALID_ROOT_BOUNDS_REUSE}"
+            )
+        if self.climb_core_source not in VALID_CLIMB_CORE_SOURCES:
+            raise ConfigError(
+                f"Invalid climb_core_source {self.climb_core_source!r}; "
+                f"expected {VALID_CLIMB_CORE_SOURCES}"
             )
         if self.top_k < 0:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")

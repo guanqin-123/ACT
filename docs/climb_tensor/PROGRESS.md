@@ -651,3 +651,169 @@ covering resolutions. Neither variant discharged a row or wrote a unit in
 this run: with exact zero-cost deletion the plain-mode cores stay long, so
 end-to-end discharges are rare on these nets. Restrict is exercised by the
 suite (4 unit writes) and discharge by the focused self-test.
+
+## Step 3 — Core read from the certifying evaluation
+
+`climb_core_source` selects where a learned core comes from: `replay`
+(default; unchanged), `mask` or `mask+check`. Both mask modes require
+`root_bounds_reuse='plain'`, `climb_theta=0` and `climb_recheck_k=0`
+(`validate_climb_config`). `climb_tensor` enables `mask`.
+
+- `solver_dual.py`: the plain-mode branching ν pass also returns its own
+  backward margins (`DualBatchResult.nu_dual_margins`). This is the one
+  `DualSolver` change; no other solver behaviour changed.
+- `climb.py`: `learn` reads the mask from that pass. Slack is the pass's
+  backward margins minus thresholds with `certificate_replay`'s adjustments
+  (`certification_tolerance` for closed kinds, the pinned row for
+  `UNSAFE_LINEAR`; shared through `_certificate_slack`), costs come from
+  `_literal_costs` over the root intervals, and the core is
+  `coarsen(theta=0, recheck_k=0)`. Rows the optimizer proved but the pass's
+  own margins do not, keep their full literal rows (`climb_mask_full_rows`;
+  forward-only rows are unchanged). No replay and no recheck run.
+  `mask+check` replays and rechecks as well and asserts equal certified rows,
+  equal retained literals and zero replay fallbacks.
+- `config.py`, `backend.yaml`: the field, its validation and the preset entry.
+- `climb_ab.py`: `compare --ignore KEY` skips a named counter; the ignored
+  keys are printed with the result.
+
+### CPU float64 gate
+
+```bash
+root=/home/guanqin/Downloads/ACT
+tmp=/tmp/ulw-climb-run.uDU8GZ
+py=/home/guanqin/envs/act-py312/bin/python
+ab="$root/.omo/climb-bench/ab"
+cpu() {
+  env CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+    taskset -c 0-3 "$py" "$@"
+}
+run() { cpu -m act.back_end.bab.climb_ab run --device cpu --dtype float64 "$@"; }
+FL="--set climb_tensor_frontier=true --set climb_tensor_lift=true"
+for s in replay mask mask+check; do
+  tag=${s/+/_}; tag=${tag/mask_check/check}
+  run --out "$ab/step3_$tag" --config climb_plain --set climb_core_source=$s
+  run --out "$ab/step3_${tag}_fl" --config climb_plain $FL --set climb_core_source=$s
+done
+run --out "$ab/step3_default"
+IGN="--ignore climb_replay_rows --ignore climb_recheck_row_passes --ignore climb_recheck_calls --ignore climb_mandatory_admissions"
+cpu -m act.back_end.bab.climb_ab compare "$ab/step3_replay" "$ab/step3_mask" $IGN
+cpu -m act.back_end.bab.climb_ab compare "$ab/step3_replay_fl" "$ab/step3_mask_fl" $IGN
+cpu -m act.back_end.bab.climb_ab compare "$ab/step3_mask" "$ab/step3_check" $IGN
+cpu -m act.back_end.bab.climb_ab compare "$ab/step3_mask_fl" "$ab/step3_check_fl" $IGN
+cpu -m act.back_end.bab.climb_ab compare "$ab/step0_ref2" "$ab/step3_default"
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash "$tmp/ci_climb.sh" "$root" "$tmp/ci_step3"
+```
+
+The ignored keys are the replay and recheck counters that the mask removes
+by design.
+
+1. `mask+check` never failed: both suites (`climb_plain`, and with frontier
+   and Lift) exited 0 over 27 runs each, with zero replay fallbacks.
+   `mask+check` versus `mask`: **IDENTICAL** in both configurations.
+2. `mask` versus `replay`: 26 of 27 runs are bitwise identical, in both
+   configurations. In the 27th, `cnn2d_plain_4x1x8x8_32x8x16_4023708073`
+   at threshold variant 1, verdict (UNKNOWN), bound summary and every
+   wave of the trace are bitwise equal. The core metadata differs: `mask`
+   admits one more core (7 vs 6 insertions; 13 vs 7 original literals),
+   because there replay itself does not reproduce the certificate (see
+   Deviations). Following section 11, that run is gated on verdict and
+   trace equality.
+3. Default suite against `step0_ref2`: **IDENTICAL** (81 runs).
+4. CLIMB CI, all `rc=0`:
+
+```text
+CI parity rc=0 3.7s
+CI climb_selftest rc=0 8.4s
+CI climb_mlp rc=0 97.2s
+CI climb_mlp_nocoarsen rc=0 7.8s
+CI reuse_climb rc=0 4.1s
+CI reuse_climb_refined rc=0 3.8s
+CI reuse_climb_split rc=0 4.0s
+CI reuse_climb_split_lin rc=0 3.9s
+CI_CLIMB_DONE
+```
+
+Slab on versus off under `mask` (`step3_mask` against `step3_mask_fl`)
+is also IDENTICAL.
+
+The self-test adds a two-ReLU product net (`MUL` of two ReLU outputs) where
+both inactive splits prove `y <= 1/4`. The ν pass prices both literals at
+zero, since the product reads the phase-hardened operand boxes rather than
+a multiplier. An empty core would be unsound (`x = 3/4` gives `9/16`). The
+test asserts that such nets keep replay and admit `{-1, -2}`; with the
+guard removed in memory, it fails.
+
+### CPU measurements (`climb_plain`)
+
+All six arms: 15 CERTIFIED, 5 FALSIFIED, 7 UNKNOWN; 104 waves; 267 main
+bound rows, 1,572 Adam iterations, 294 ν rows, 0 complement rows,
+4 unit writes, 0 discharges at either Lift hook, 0 CPU host syncs.
+
+| Arm | Replay rows | Recheck rows | Bound core sources | Insertions | Literals original → retained |
+|---|---:|---:|---:|---:|---:|
+| `replay` | 78 | 6 | 77 | 75 | 231 → 223 |
+| `mask` | **0** | **0** | 78 | 76 | 237 → 229 |
+| `mask+check` | 113 | 16 | 78 | 76 | 237 → 229 |
+
+`mask+check` replays every lane of each wave (see Deviations), hence its
+higher counts. Mask-only rows (`climb_mask_full_rows`), forward-only and
+terminal sources were zero. Bytes per row by field are unchanged from
+Step 2: this step changes no storage.
+
+Learn time is the `climb::core` range, measured as thread CPU time in
+separate runs (`$tmp/measure_step3.py`, output `step3_timed_{replay,mask}`,
+logs `$tmp/measure_step3_{replay,mask}.log`). Values are milliseconds
+summed over three thresholds:
+
+| Fixture | Replay / recheck rows | Insertions | Learn ms, replay → mask |
+|---|---:|---:|---:|
+| Random 11 | 4 / 0 → 0 / 0 | 4 / 4 | 17.2 → 10.9 |
+| Random 29 | 8 / 0 → 0 / 0 | 8 / 8 | 18.7 → 15.4 |
+| Random 47 | 12 / 0 → 0 / 0 | 12 / 12 | 39.5 → 25.4 |
+| Random 71 | 21 / 0 → 0 / 0 | 21 / 21 | 111.2 → 98.7 |
+| Random 113 | 8 / 0 → 0 / 0 | 8 / 8 | 20.5 → 15.5 |
+| CI MLP | 0 / 0 → 0 / 0 | 0 / 0 | 3.6 → 3.4 |
+| CI reuse | 6 / 0 → 0 / 0 | 6 / 6 | 21.1 → 20.6 |
+| CI conv | 7 / 0 → 0 / 0 | 6 / 7 | 41.9 → 29.8 |
+| Running example | 12 / 6 → 0 / 0 | 10 / 10 | 105.0 → 63.1 |
+| **Suite total** | **78 / 6 → 0 / 0** | **75 / 76** | **378.6 → 282.9** |
+
+The per-run median of learn time went from 9.11 to 7.26 ms. Over the whole
+suite: Bound 6,251 → 5,960 ms, ν 223 → 207, Lift 121 → 127, Branch 72 → 67,
+Pool 114 → 113, Merge 0.5 → 0.6. Only the learn change is attributed to
+this step: one replay pass per certified batch, plus a recheck pass on the
+running example. The remaining learn time is packing, coarsening and
+library insertion, which dominate on these small nets. The other ranges
+moved within run-to-run variation on shared cores. These are CPU phase
+times, not GPU or wall-clock results.
+
+### Deviations
+
+- **Replay is not always the certifying evaluation.** In plain mode the
+  root bounds have one lane. `backward_maxpool2d` uses its forward cache
+  (argmax pass-through) only when the cached box has the caller's batch
+  shape and is bit-equal. A replay of one row therefore uses the cached
+  relaxation, while a solve of K ≥ 2 rows uses the constant fallback that
+  α was optimized for. On CI conv variant 1, a row with slack +0.00102 in
+  the solve and the ν pass replays at −0.00090 alone. With the same α, η
+  and signs, any batch of two or more lanes gives +0.00102, and the clamp
+  mode makes no difference. Both bounds are sound; they are different
+  relaxations. The cause is in `tf_cnn.py`, outside this step; changing
+  it would change the default presets, so it is left as a follow-up.
+  Consequences:
+  - `mask+check` replays and rechecks the **whole wave**, the solve's own
+    lane layout, so it checks the mask against the evaluation that proved
+    the row. With a one-row replay the check failed on that instance;
+    with the wave layout it passes on the whole suite.
+  - `replay` mode drops that row's core; `mask` keeps it, as proved. Hence
+    the one metadata difference in gate 2.
+- **Bilinear operands.** `MUL`, `MATMUL`, `ATT_SCORES` and `ATT_MIX` read
+  their operands' phase-hardened activation boxes, so a split phase can
+  tighten the bound at zero multiplier cost, which the ν/η mask cannot
+  see. A net with any of these kinds keeps `replay` whatever
+  `climb_core_source` says (self-test above). The plan's zero-cost
+  argument covers networks whose split phases act only through the ReLU
+  relaxation and η.
+- `mask+check` admits the same cores as `mask`, so its search equals
+  `mask`'s; its extra replay counts are diagnostics.
+- No GPU run in this step.

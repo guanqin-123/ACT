@@ -139,6 +139,8 @@ class DualBatchResult(BatchBoundResult):
     base_reference_bounds: dict[int, Bounds] | None = None
     dual_row_slack: torch.Tensor | None = None
     forward_only_certified: torch.Tensor | None = None
+    nu_dual_margins: torch.Tensor | None = None
+    """Backward margins ``[K*M]`` of the fixed branching pass that produced ``nu_per_layer``."""
 
     def lane_solution(self) -> BatchLPSolution:
         """Return the decoded lane solution."""
@@ -745,6 +747,7 @@ class DualSolver(Solver):
 
         branch_bounds: dict[int, Bounds] | None = None
         branch_nu: dict[int, torch.Tensor] | None = None
+        nu_dual_margins: torch.Tensor | None = None
         if return_nu and reuse_bounds_for_branching:
             branch_bounds = bounds_dict
             branch_nu = dual_result.nu_per_layer
@@ -761,6 +764,7 @@ class DualSolver(Solver):
                         return_nu_per_layer=True,
                     )
                 branch_nu = nu_pass.nu_per_layer
+                nu_dual_margins = nu_pass.dual_margins
                 self.last_nu_pass_rows = k_actual
         elif return_nu:
             with torch.profiler.record_function("climb::nu"):
@@ -798,6 +802,7 @@ class DualSolver(Solver):
             dual_row_slack=dual_slack.detach(),
             forward_only_certified=forward_only_certified.detach(),
             reference_bounds=bounds_dict,
+            nu_dual_margins=nu_dual_margins,
         )
 
     def compute_certified_bound(

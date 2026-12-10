@@ -32,6 +32,7 @@ from act.back_end.bab.node import (
 )
 from act.back_end.core import Bounds, Layer, Net
 from act.back_end.dual_tf.tf_forward import BoundSupport, refresh_bounds
+from act.back_end.layer_schema import LayerKind
 from act.back_end.solver.solver_base import SolveStatus
 from act.back_end.solver.solver_dual import (
     DualBatchResult, MixedAlpha, certification_tolerance, unproven_spec_rows,
@@ -60,6 +61,13 @@ if TYPE_CHECKING:
 _MERGE_PROBE_ROWS = 64
 _MERGE_GROUP_FANOUT = 64
 _SPLIT_REFRESH_MODES = ("split_refresh", "split_refresh_linear")
+# Backward handlers that read their operands' activation boxes. The branching
+# pass hardens split phases in those boxes, so a phase can tighten the bound
+# through them at zero multiplier cost: only replay prices that dependence.
+_OPERAND_BOX_KINDS = frozenset({
+    LayerKind.MUL.value, LayerKind.MATMUL.value,
+    LayerKind.ATT_SCORES.value, LayerKind.ATT_MIX.value,
+})
 
 
 @dataclass(frozen=True)
@@ -250,6 +258,7 @@ class ClimbMetrics:
     mandatory_admissions: int = 0
     terminal_admissions: int = 0
     forward_core_rows: int = 0
+    mask_full_rows: int = 0
     propagation_rows_scanned: int = 0
     propagation_rows_skipped: int = 0
     # Committed frontier changes: restored with the frontier on OOM rollback.
@@ -310,6 +319,7 @@ class ClimbMetrics:
             "climb_mandatory_admissions": self.mandatory_admissions,
             "climb_terminal_admissions": self.terminal_admissions,
             "climb_forward_core_rows": self.forward_core_rows,
+            "climb_mask_full_rows": self.mask_full_rows,
             "climb_propagation_rows_scanned": self.propagation_rows_scanned,
             "climb_propagation_rows_skipped": self.propagation_rows_skipped,
             "climb_unit_writes": self.unit_writes,
@@ -1073,32 +1083,17 @@ def certificate_replay(
         # The retained literals' refreshed box is inverted, so this replay proves nothing.
         return None
     assert result.dual_margins is not None
-    margins = result.dual_margins.reshape(n_lanes, m_specs)
-    threshold_rows = thresholds.reshape(n_lanes, m_specs).to(margins)
-    slack = margins - threshold_rows
-    pinned_rows: Optional[torch.Tensor] = None
-    if out_kind in OutputSpec.CLOSED_KINDS:
-        # The budget must remain a backward certificate, including its strict
-        # rounding band. Combined forward margins cannot fund literal deletion.
-        slack = slack - certification_tolerance(
-            torch.maximum(margins.abs(), threshold_rows.abs())
-        )
-    if out_kind == OutKind.UNSAFE_LINEAR:
-        passing = ~unproven_spec_rows(slack, out_kind)
-        pinned_rows = passing.to(torch.int64).argmax(dim=1)
+    slack, pinned_rows = _certificate_slack(
+        result.dual_margins.reshape(n_lanes, m_specs), thresholds, out_kind,
+    )
     costs: Optional[torch.Tensor] = None
     if with_costs:
         assert result.nu_per_layer is not None, (
             "certificate_replay: solver returned no nu_per_layer despite return_nu_per_layer=True"
         )
-        nu: Dict[int, torch.Tensor] = {}
-        for layer_id, value in result.nu_per_layer.items():
-            if value.shape[0] == n_lanes * m_specs:
-                nu[layer_id] = value.reshape(n_lanes, m_specs, -1)
-            elif value.shape[0] == n_lanes:
-                nu[layer_id] = value.reshape(n_lanes, -1, value.shape[-1])
-            else:
-                return None
+        nu = _lane_nu(result.nu_per_layer, n_lanes, m_specs)
+        if nu is None:
+            return None
         assert literals is not None
         assert codec is not None
         if supports is None:
@@ -1112,6 +1107,40 @@ def certificate_replay(
     if pinned_rows is not None:
         slack = slack.gather(1, pinned_rows[:, None])
     return slack, costs
+
+
+def _certificate_slack(
+    margins: torch.Tensor, thresholds: torch.Tensor, out_kind: str,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Budget slack ``[N, M]`` of backward margins, plus the pinned row of ``UNSAFE_LINEAR``."""
+    threshold_rows = thresholds.reshape(margins.shape).to(margins)
+    slack = margins - threshold_rows
+    pinned_rows: Optional[torch.Tensor] = None
+    if out_kind in OutputSpec.CLOSED_KINDS:
+        # The budget must remain a backward certificate, including its strict
+        # rounding band. Combined forward margins cannot fund literal deletion.
+        slack = slack - certification_tolerance(
+            torch.maximum(margins.abs(), threshold_rows.abs())
+        )
+    if out_kind == OutKind.UNSAFE_LINEAR:
+        passing = ~unproven_spec_rows(slack, out_kind)
+        pinned_rows = passing.to(torch.int64).argmax(dim=1)
+    return slack, pinned_rows
+
+
+def _lane_nu(
+    nu_per_layer: Dict[int, torch.Tensor], n_lanes: int, m_specs: int,
+) -> Optional[Dict[int, torch.Tensor]]:
+    """View per-layer nu as ``[N, M or 1, n]``; ``None`` for an unknown row layout."""
+    nu: Dict[int, torch.Tensor] = {}
+    for layer_id, value in nu_per_layer.items():
+        if value.shape[0] == n_lanes * m_specs:
+            nu[layer_id] = value.reshape(n_lanes, m_specs, -1)
+        elif value.shape[0] == n_lanes:
+            nu[layer_id] = value.reshape(n_lanes, -1, value.shape[-1])
+        else:
+            return None
+    return nu
 
 
 @torch.no_grad()
@@ -1346,6 +1375,13 @@ def validate_climb_config(config: BaBConfig) -> None:
         not config.climb_enabled or config.root_bounds_reuse != "plain"
     ):
         raise ConfigError("climb_tensor_frontier requires CLIMB with root_bounds_reuse='plain'")
+    if config.climb_core_source != "replay" and (
+        config.root_bounds_reuse != "plain" or config.climb_theta != 0.0 or config.climb_recheck_k != 0
+    ):
+        raise ConfigError(
+            f"climb_core_source={config.climb_core_source!r} requires root_bounds_reuse='plain', "
+            "climb_theta=0 and climb_recheck_k=0"
+        )
     if not config.climb_enabled:
         return
     failures: List[str] = []
@@ -1409,6 +1445,13 @@ class ClimbSession:
 
             self._tensor_lift = SlabLift(self._propagate_core_chunk)
         self._refresh_mode = config.root_bounds_reuse
+        self._core_source = (
+            "replay" if any(
+                (layer.kind.upper() if isinstance(layer.kind, str) else layer.kind) in _OPERAND_BOX_KINDS
+                for layer in net.layers
+            )
+            else config.climb_core_source
+        )
         self._lin_support_refinement = config.climb_lin_support_refinement
         self._refresh_rows_cap = config.per_subproblem_refine_rows_cap
         self._forward_lin_max_perturbed = (dual_config or DualConfig()).forward_lin_max_perturbed
@@ -1716,25 +1759,51 @@ class ClimbSession:
             or dual_solve_result.m_specs <= 0
         ):
             return
-        replay_batch = batch.select(unsat_idx)
+        # The check replays the certifying evaluation itself: every lane of the
+        # solve, since a handler may choose its relaxation by batch shape (the
+        # MaxPool forward cache matches only the root's single lane).
+        check = self._core_source == "mask+check"
+        replay_idx = torch.arange(k_actual, device=unsat_idx.device) if check else unsat_idx
+        replay_batch = batch.select(replay_idx)
         replay_m_specs = dual_solve_result.m_specs
         # Slice both snapshots with the same lane selector. Split-dependent
         # replay regenerates its conditioned bounds from the split-free one.
         replay_bounds = slice_bounds_dict(
-            dual_solve_result.reference_bounds, unsat_idx
+            dual_solve_result.reference_bounds, replay_idx
         )
         replay_base = (
-            slice_bounds_dict(dual_solve_result.base_reference_bounds, unsat_idx)
+            slice_bounds_dict(dual_solve_result.base_reference_bounds, replay_idx)
             if dual_solve_result.base_reference_bounds is not None else None
         )
         replay_c_lanes = dual_solve_result.c_rows.reshape(
             k_actual, replay_m_specs, -1
-        ).index_select(0, unsat_idx.to(dual_solve_result.c_rows.device))
+        ).index_select(0, replay_idx.to(dual_solve_result.c_rows.device))
         replay_c = replay_c_lanes.reshape(-1, replay_c_lanes.shape[-1])
         replay_thresholds = dual_solve_result.thresholds.index_select(
-            0, unsat_idx.to(dual_solve_result.thresholds.device)
+            0, replay_idx.to(dual_solve_result.thresholds.device)
         )
         packed = self._source_literals(replay_batch)
+        # Rows the solve proved; in the check they are a subset of the replayed lanes.
+        admitted = torch.zeros(packed.shape[0], dtype=torch.bool, device=packed.device)
+        admitted[unsat_idx if check else slice(None)] = True
+        mask = None
+        if self._core_source != "replay":
+            mask_valid, mask_retained = self._mask_cores(
+                packed[admitted], unsat_idx, dual_solve_result, k_actual,
+                slice_bounds_dict(dual_solve_result.reference_bounds, unsat_idx) if check else replay_bounds,
+            )
+            mask = (torch.zeros_like(admitted), packed.clone())
+            mask[0][admitted], mask[1][admitted] = mask_valid, mask_retained
+            # The optimizer's own bound proved the other rows; their full conditions stand.
+            self.metrics.mask_full_rows += int((~mask_valid).sum())
+        if self._core_source == "mask":
+            assert mask is not None
+            valid, retained = mask
+            self.metrics.core_sources += int(valid.sum())
+            self.metrics.cost_deleted_literals += int(((packed != 0) & (retained == 0)).sum())
+            self._admit_cores(packed, retained, allow_complements=allow_complements)
+            return
+        fallbacks_before = self.metrics.coarsen_replay_fallbacks
         replay = certificate_replay(
             net=self._net,
             batch=replay_batch,
@@ -1755,10 +1824,13 @@ class ClimbSession:
         self.metrics.replay_rows += replay_batch.batch_size
         if replay is not None:
             slack, costs = replay
-            valid = is_certified(slack, self._out_kind)
+            valid = is_certified(slack, self._out_kind) & admitted
         else:
             slack = costs = valid = None
         if valid is None or not bool(valid.any().item()):
+            if mask is not None:
+                self._check_mask(mask, torch.zeros_like(admitted), packed, fallbacks_before)
+                self._admit_cores(packed[admitted], packed[admitted], allow_complements=allow_complements)
             return
         self.metrics.core_sources += int(valid.sum())
         budget_slack = slack
@@ -1793,12 +1865,105 @@ class ClimbSession:
             )
             if pending.numel():
                 self.metrics.mandatory_admissions += pending.numel()
-                self._instrumented_recheck(context, retained.index_select(0, pending), pending)
+                if check:
+                    # Unchanged lanes keep their full rows; they only fix the batch shape.
+                    self._instrumented_recheck(context, retained, replay_idx)
+                else:
+                    self._instrumented_recheck(context, retained.index_select(0, pending), pending)
             certified = context.checked_passing.index_select(0, changed)
             failed = changed[~certified]
             retained[failed] = packed[failed]
             self.metrics.coarsen_replay_fallbacks += int(failed.numel())
         self.metrics.coarsen_time_s += time.perf_counter() - coarsen_started
+        if mask is not None:
+            self._check_mask(mask, valid, retained, fallbacks_before)
+        if check:
+            self._admit_cores(packed[admitted], retained[admitted], allow_complements=allow_complements)
+        else:
+            self._admit_cores(packed, retained, valid, allow_complements=allow_complements)
+
+    @torch.no_grad()
+    def _mask_cores(
+        self,
+        packed: torch.Tensor,
+        unsat_idx: torch.Tensor,
+        result: DualBatchResult,
+        k_actual: int,
+        bounds: Dict[int, Bounds],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read each row's core from the branching pass that already bounded it.
+
+        In plain mode that pass evaluates the row over the shared root intervals
+        with its best multipliers. Deleting the literals that are free there
+        (eta = 0 and nu >= 0 for every required spec row) leaves the same affine
+        function and bound, so the core needs no replay. Returns ``(valid,
+        retained)``; rows the pass does not certify keep every literal.
+        """
+        uncertified = torch.zeros(packed.shape[0], dtype=torch.bool, device=packed.device)
+        if (
+            result.nu_dual_margins is None or result.nu_per_layer is None
+            or result.eta_state is None or result.thresholds is None
+        ):
+            return uncertified, packed
+        nu = _lane_nu(result.nu_per_layer, k_actual, result.m_specs)
+        if nu is None:
+            return uncertified, packed
+        lanes = unsat_idx.to(result.nu_dual_margins.device)
+        slack, pinned_rows = _certificate_slack(
+            result.nu_dual_margins.reshape(k_actual, result.m_specs).index_select(0, lanes),
+            result.thresholds.index_select(0, lanes),
+            self._out_kind,
+        )
+        row_slack = slack if pinned_rows is None else slack.gather(1, pinned_rows[:, None])
+        valid = is_certified(row_slack, self._out_kind)
+        if not self._coarsening_enabled:
+            return valid, packed
+        started = time.perf_counter()
+        costs = _literal_costs(
+            packed, self.codec, slack,
+            {lid: value.index_select(0, lanes) for lid, value in result.eta_state.items()},
+            {lid: value.index_select(0, lanes) for lid, value in nu.items()},
+            bounds, pinned_rows,
+        )
+        costs[~valid] = torch.inf
+        retained = coarsen(
+            packed, costs, row_slack,
+            theta=0.0, delta_abs=self._delta_abs, delta_rel=self._delta_rel, recheck_k=0,
+        )
+        self.metrics.coarsen_time_s += time.perf_counter() - started
+        return valid, retained
+
+    def _check_mask(
+        self,
+        mask: tuple[torch.Tensor, torch.Tensor],
+        valid: torch.Tensor,
+        retained: torch.Tensor,
+        fallbacks_before: int,
+    ) -> None:
+        """Assert the mask reproduces replay's certified rows and recheck-proved cores."""
+        mask_valid, mask_retained = mask
+        assert torch.equal(mask_valid, valid), (
+            "CLIMB invariant violated: core mask and replay certify different rows "
+            f"(mask={mask_valid.tolist()}, replay={valid.tolist()})"
+        )
+        assert torch.equal(mask_retained, retained), (
+            "CLIMB invariant violated: core mask and replay retain different literals "
+            f"(rows={torch.where((mask_retained != retained).any(1))[0].tolist()})"
+        )
+        assert self.metrics.coarsen_replay_fallbacks == fallbacks_before, (
+            "CLIMB invariant violated: recheck replay rejected a core-mask deletion "
+            f"(fallbacks={self.metrics.coarsen_replay_fallbacks - fallbacks_before})"
+        )
+
+    def _admit_cores(
+        self,
+        packed: torch.Tensor,
+        retained: torch.Tensor,
+        admitted: Optional[torch.Tensor] = None,
+        *,
+        allow_complements: bool,
+    ) -> None:
+        """Account for coarsening and insert the retained literals of ``admitted`` rows (default all)."""
         original_literals = int((packed != 0).sum())
         retained_literals = int((retained != 0).sum())
         assert _retained_literals_are_subset(packed, retained), (
@@ -1816,10 +1981,9 @@ class ClimbSession:
             f"(original_total={self.metrics.core_literals_original}, "
             f"retained_total={self.metrics.core_literals_retained})"
         )
-        valid_rows = torch.where(valid)[0]
-        valid_cores = retained.index_select(0, valid_rows)
         self.metrics.cores_inserted += self._insert_cores(
-            valid_cores, suppress_complements=not allow_complements,
+            retained if admitted is None else retained.index_select(0, torch.where(admitted)[0]),
+            suppress_complements=not allow_complements,
         )
 
     def bound_complements(
@@ -2210,6 +2374,51 @@ if __name__ == "__main__":
         assert torch.equal(closed[alive], expected)
 
     _check_slab_lift_fixpoint()
+
+    def _check_core_mask_operand_boxes() -> None:
+        """A phase read through a bilinear operand box is not free, so replay keeps it."""
+        from act.back_end.net_factory import _lt_assert_le, _lt_input
+
+        try:
+            validate_climb_config(BaBConfig(
+                climb_core_source="mask", root_bounds_reuse="plain", climb_theta=0.5,
+            ))
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError("the core mask accepted a theta budget")
+        with TemporaryDirectory(prefix="act-climb-mask-") as directory:
+            factory = NetFactory(BackendConfig.from_yaml().generation.net_factory,
+                                 output_dir=directory, write_manifest=False)
+            net = factory.create_network("climb_mask_bilinear", {"layers": _lt_input([1, 1], -1., 1.) + [
+                {"kind": "RELU", "params": {}, "preds": [1]},
+                {"kind": "RELU", "params": {}, "preds": [1]},
+                {"kind": "MUL", "params": {}, "inputs": {"x": 2, "y": 3}, "preds": [2, 3]},
+                _lt_assert_le([1.], .25),
+            ]})
+        box = torch.ones((1, 1))
+        bounds, _, _ = compute_forward_bounds(net, -box, box)
+        batch = SubproblemBatch.from_bounds(Bounds(-box, box), depth=2)
+        batch.split_signs = {layer.id: -box[:, None] for layer in net.layers if layer.kind == "RELU"}
+        # Both inactive: relu(x) * relu(x) = 0 <= 1/4, but x = 3/4 gives 9/16.
+        result = DualSolver().solve_spec_batch(
+            net, bounds, OutputSpec(OutKind.LINEAR_LE, c=box[0], d=box.new_tensor(.25)),
+            optimize=True, dual_config=DualConfig(n_iters=0), input_shape=(1,),
+            split_signs=batch.split_signs, refresh_forward=False,
+            return_nu=True, reuse_bounds_for_branching=True,
+        )
+        assert result.solution.statuses == (SolveStatus.UNSAT,)
+        batch.incremental_alpha, batch.incremental_eta = result.alpha_state, result.eta_state
+        assert batch.warm_state_present is not None
+        batch.warm_state_present.fill_(True)
+        session = ClimbSession(
+            BaBConfig(root_bounds_reuse="plain", climb_core_source="mask"), net, OutKind.LINEAR_LE,
+        )
+        session.learn(batch, result.solution.statuses, result, 1)
+        assert session.metrics.replay_rows == 1
+        assert session.library.pack(box.device).tolist() == [[-1, -2]]
+
+    _check_core_mask_operand_boxes()
 
     def _alias_regression_net(alias: bool, unsafe: bool, *, identity: bool = False) -> Net:
         """Encode relu(x)-x, or a supported identity alias with repeated operands."""

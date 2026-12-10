@@ -284,17 +284,19 @@ def _run(root: Path, args: argparse.Namespace) -> int:
     return 0 if distinct >= 4 and all(any(b for _, b, _ in s) for s in seed_shapes.values()) else 1
 
 
-def _differences(a: Json, b: Json, path: str, missing: set[str]) -> str | None:
+def _differences(
+    a: Json, b: Json, path: str, missing: set[str], ignored: frozenset[str],
+) -> str | None:
     if isinstance(a, dict) and isinstance(b, dict):
         for side, own, other in (("A", a, b), ("B", b, a)):
-            missing.update(f"{side} only: {path}.{key}" for key in own.keys() - other.keys())
-        for key in sorted(a.keys() & b.keys()):
-            if diff := _differences(a[key], b[key], f"{path}.{key}", missing):
+            missing.update(f"{side} only: {path}.{key}" for key in own.keys() - other.keys() - ignored)
+        for key in sorted(a.keys() & b.keys() - ignored):
+            if diff := _differences(a[key], b[key], f"{path}.{key}", missing, ignored):
                 return diff
         return None
     if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
         for i, (left, right) in enumerate(zip(a, b, strict=True)):
-            if diff := _differences(left, right, f"{path}[{i}]", missing):
+            if diff := _differences(left, right, f"{path}[{i}]", missing, ignored):
                 return diff
         return None
     equal = type(a) is type(b) and (a.hex() == b.hex() if isinstance(a, float)
@@ -302,7 +304,7 @@ def _differences(a: Json, b: Json, path: str, missing: set[str]) -> str | None:
     return None if equal else f"{path}: {a!r} != {b!r}"
 
 
-def _compare(a: Path, b: Path) -> int:
+def _compare(a: Path, b: Path, ignored: frozenset[str]) -> int:
     names_a = {path.name for path in a.glob("*.json")}
     names_b = {path.name for path in b.glob("*.json")}
     if not names_a or names_a != names_b:
@@ -316,13 +318,15 @@ def _compare(a: Path, b: Path) -> int:
         del left["byte_counts"], right["byte_counts"]
         # Report each extra field once instead of repeating it for every wave.
         keys: set[str] = set()
-        diff = _differences(left, right, "$", keys)
+        diff = _differences(left, right, "$", keys, ignored)
         missing.update(re.sub(r"\[\d+\]", "[]", key) for key in keys)
         if diff:
             print(f"{name}: {diff}")
             break
     for key in sorted(missing):
         print(key)
+    for key in sorted(ignored):
+        print(f"Ignored: {key}")
     if diff:
         return 1
     print("IDENTICAL")
@@ -360,8 +364,12 @@ def _main() -> int:
     compare = sub.add_parser("compare")
     compare.add_argument("a", type=Path)
     compare.add_argument("b", type=Path)
+    compare.add_argument("--ignore", action="append", default=[], metavar="KEY",
+                         help="skip this field wherever it occurs, e.g. a counter a variant removes")
     args = parser.parse_args()
-    return _run(args.act_root.resolve(), args) if args.command == "run" else _compare(args.a, args.b)
+    if args.command == "run":
+        return _run(args.act_root.resolve(), args)
+    return _compare(args.a, args.b, frozenset(args.ignore))
 
 
 if __name__ == "__main__":
