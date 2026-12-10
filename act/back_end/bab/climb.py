@@ -35,7 +35,7 @@ from act.back_end.dual_tf.tf_forward import BoundSupport, refresh_bounds
 from act.back_end.layer_schema import LayerKind
 from act.back_end.solver.solver_base import SolveStatus
 from act.back_end.solver.solver_dual import (
-    DualBatchResult, MixedAlpha, certification_tolerance, unproven_spec_rows,
+    DualBatchResult, MixedAlpha, RelationTerm, certification_tolerance, unproven_spec_rows,
 )
 from act.config.config import (
     BaBConfig,
@@ -269,6 +269,9 @@ class ClimbMetrics:
     merge_proved_rows: int = 0
     merge_open_rows: int = 0
     merge_stopped: bool = False
+    relation_cores: int = 0
+    # Root relation search counts; absent unless climb_relations is on.
+    relation_stats: Optional[Dict[str, int | float]] = None
     library: Optional[CoreLibrary] = None
 
     def observe_frontier(self, pending_plus_active_rows: int) -> None:
@@ -329,6 +332,8 @@ class ClimbMetrics:
             "climb_merge_open_rows": self.merge_open_rows,
             "climb_merge_stopped": self.merge_stopped,
             "climb_merge_literals": self.merge_literals,
+            **({**self.relation_stats, "climb_relation_cores": self.relation_cores}
+               if self.relation_stats is not None else {}),
         }
 
 
@@ -1015,11 +1020,13 @@ def certificate_replay(
     refresh_rows_cap: int = 64,
     forward_lin_max_perturbed: Optional[int] = None,
     phase_slope_signs: Optional[Dict[int, torch.Tensor]] = None,
+    relations: Optional[RelationTerm] = None,
 ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
     """Replay a frozen alpha/eta certificate directly through ``DualSolver``.
 
     With ``phase_slope_signs`` the batch's ``split_signs`` are a reduced core and
     those signs its source literals; see ``DualSolver.compute_certified_bound``.
+    ``relations`` replays the root relation term with the batch's own multipliers.
 
     Returns ``(slack, costs)`` — for ``UNSAFE_LINEAR`` both are gathered on the
     pinned strict row (``slack [N, 1]``, ``costs [N, 1, W]``); otherwise
@@ -1078,6 +1085,8 @@ def certificate_replay(
             return_nu_per_layer=with_costs,
             local_phase_clamp=True,
             phase_slope_signs=phase_slope_signs,
+            relations=relations,
+            lam=batch.incremental_lambda if relations is not None else None,
         )
     except DegenerateIntervalError:
         # The retained literals' refreshed box is inverted, so this replay proves nothing.
@@ -1375,6 +1384,10 @@ def validate_climb_config(config: BaBConfig) -> None:
         not config.climb_enabled or config.root_bounds_reuse != "plain"
     ):
         raise ConfigError("climb_tensor_frontier requires CLIMB with root_bounds_reuse='plain'")
+    if config.climb_relations != "off" and (
+        not config.climb_enabled or config.root_bounds_reuse != "plain"
+    ):
+        raise ConfigError("climb_relations requires CLIMB with root_bounds_reuse='plain'")
     if config.climb_core_source != "replay" and (
         config.root_bounds_reuse != "plain" or config.climb_theta != 0.0 or config.climb_recheck_k != 0
     ):
@@ -1461,6 +1474,9 @@ class ClimbSession:
         self.codec = LiteralCodec.from_net(net)
         self.library = CoreLibrary(config.climb_max_cores, track_complements=self._complement_bounding)
         self.metrics = ClimbMetrics(enabled=True, library=self.library)
+        self._relation_mode = config.climb_relations
+        self._relation_cap = config.climb_relation_pairs_cap
+        self._relations: Optional[RelationTerm] = None
 
     @classmethod
     def from_config(
@@ -1487,6 +1503,25 @@ class ClimbSession:
         if not self._presplit_propagation_enabled:
             self._merge(pool)  # The deferred pre-split merge runs on this propagation.
         self.metrics.observe_frontier(len(pool))
+
+    @torch.profiler.record_function("climb::relations")
+    def seed_relations(
+        self, root_bounds: Dict[int, Bounds], dual_config: DualConfig,
+    ) -> Optional[RelationTerm]:
+        """Insert the root relations' t=0 cores; return their bound term for 'cores+bound'."""
+        from act.back_end.bab.climb_relations import find_root_relations, relation_core_literals
+
+        search = find_root_relations(
+            self._net, root_bounds, self._root_bounds,
+            cap=self._relation_cap, dual_config=dual_config,
+        )
+        inserted = self._insert_cores(relation_core_literals(search.term, self.codec))
+        self.metrics.relation_cores += inserted
+        self.metrics.cores_inserted += inserted
+        self.metrics.relation_stats = search.stats
+        if self._relation_mode == "cores+bound" and search.term.count:
+            self._relations = search.term
+        return self._relations
 
     def _legacy_prebound_lift(self, pool: TopKBounding) -> None:
         stale = pool.propagation_batch(self.library.revision)
@@ -1820,6 +1855,7 @@ class ClimbSession:
             lin_support_refinement=self._lin_support_refinement,
             refresh_rows_cap=self._refresh_rows_cap,
             forward_lin_max_perturbed=self._forward_lin_max_perturbed,
+            relations=self._relations,
         )
         self.metrics.replay_rows += replay_batch.batch_size
         if replay is not None:
@@ -2206,6 +2242,7 @@ class ClimbSession:
             refresh_rows_cap=self._refresh_rows_cap,
             forward_lin_max_perturbed=self._forward_lin_max_perturbed,
             phase_slope_signs=source_signs,
+            relations=self._relations,
         )
         if replayed is None:
             return torch.zeros(

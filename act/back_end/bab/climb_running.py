@@ -13,14 +13,42 @@ import torch
 
 from act.back_end.bab.bab import verify_bab_batched
 from act.back_end.bab.branching.branching import BaBSRBranching, BranchingScores
+from act.back_end.bab import climb_relations
+from act.back_end.bab.climb import ClimbSession
+from act.back_end.bab.climb_relations import RelationSearch, root_inputs, sample_preactivations
 from act.back_end.bab.node import SubproblemBatch
 from act.back_end.core import Bounds, Net
 from act.back_end.layer_schema import LayerKind
 from act.back_end.net_factory import NetFactory, _lt_spec_climb_running
-from act.back_end.solver.solver_dual import DualBatchResult, DualSolver
+from act.back_end.solver.solver_dual import DualBatchResult, DualSolver, RelationTerm
 from act.config.config import BaBConfig, BackendConfig, DualConfig, load_bab_preset
-from act.util.stats import VerifyStatus
+from act.util.stats import VerifyResult, VerifyStatus
 from act.util.device_manager import initialize_device
+
+# Bound rows per relation mode, branching z6 first and z5 first. Section 8.1
+# gives 7 plain and 5 with relations in the bound; t=0 cores alone already
+# restrict z6- to z5-z6- here.
+_EXPECTED_ROWS = {"off": (7, 3), "cores": (5, 3), "cores+bound": (5, 3)}
+
+
+def _check_relations(
+    net: Net, relus: list[int], term: RelationTerm, cores: set[tuple[int, ...]], box: Bounds,
+) -> None:
+    """Compare R and the t=0 cores with section 8.1, and sample every relation."""
+    def neuron(lid: int, index: int) -> int:
+        return 2 * relus.index(lid) + index + 1
+
+    found = {(neuron(lid, i), neuron(lid, j)) for lid, pairs in term.pairs.items()
+             for i, j in pairs.tolist()}
+    print(f"Relations: ACT {sorted(found)}; section 8.1 [(4, 3), (6, 5)]")
+    assert found == {(6, 5), (4, 3)}
+    print(f"t=0 cores: ACT {sorted(cores)}; section 8.1 [(3, -4), (5, -6)] (z3+ z4-, z5+ z6-)")
+    assert cores == {(3, -4), (5, -6)}
+    samples = sample_preactivations(net, box, list(term.pairs), root_inputs(box, 100_000, 1))
+    for lid, pairs in term.pairs.items():
+        gaps = samples[lid][:, pairs[:, 0]] - samples[lid][:, pairs[:, 1]]
+        print(f"Layer {lid}: min z_i - z_j over {gaps.shape[0]} samples {gaps.min().item():.6g}")
+        assert bool((gaps > 0).all())
 
 
 def _check_running_example() -> None:
@@ -49,9 +77,11 @@ def _check_running_example() -> None:
             result.per_layer[last_relu] = torch.where(values.isfinite(), priority, values)
         return result
 
-    config = BaBConfig(**load_bab_preset("climb_plain"))
     root_solves: list[DualBatchResult] = []
     solve = DualSolver.solve_spec_batch
+    seed = ClimbSession.seed_relations
+    find = climb_relations.find_root_relations
+    searches: list[RelationSearch] = []
 
     def observe_solve(*args, **kwargs) -> DualBatchResult:
         result = solve(*args, **kwargs)
@@ -59,15 +89,31 @@ def _check_running_example() -> None:
             root_solves.append(result)
         return result
 
-    for first_neuron, expected_rows in ((1, 7), (0, 3)):
-        with (
-            patch.object(BaBSRBranching, "compute_scores", scripted_scores),
-            patch.object(DualSolver, "solve_spec_batch", new=observe_solve),
-        ):
-            result = verify_bab_batched(net, DualSolver, config, max_batch_size=4,
-                                        dual_config=DualConfig())
-            if first_neuron == 1:
-                root = root_solves[0]
+    def observe_find(*args, **kwargs) -> RelationSearch:
+        searches.append(find(*args, **kwargs))
+        return searches[-1]
+
+    def observe_seed(session: ClimbSession, *args, **kwargs) -> RelationTerm | None:
+        term = seed(session, *args, **kwargs)
+        if first_neuron == 1:
+            cores = {tuple(row) for row in session.library.pack(torch.device("cpu")).tolist()}
+            _check_relations(net, relus, searches[-1].term, cores, session._root_bounds)
+        return term
+
+    for mode, expected in _EXPECTED_ROWS.items():
+        config = BaBConfig(**(load_bab_preset("climb_plain") | {"climb_relations": mode}))
+        for first_neuron, expected_rows in zip((1, 0), expected):
+            root_solves.clear()
+            with (
+                patch.object(BaBSRBranching, "compute_scores", scripted_scores),
+                patch.object(DualSolver, "solve_spec_batch", new=observe_solve),
+                patch.object(ClimbSession, "seed_relations", observe_seed),
+                patch.object(climb_relations, "find_root_relations", observe_find),
+            ):
+                result: VerifyResult = verify_bab_batched(net, DualSolver, config, max_batch_size=4,
+                                                          dual_config=DualConfig())
+            root = root_solves[0]
+            if mode == "off" and first_neuron == 1:
                 root_bounds = root.reference_bounds
                 assert root_bounds is not None
                 deck = ((-2, 2), (-2, 2), (-3, 1), (-1, 3), (-2, 2), (-1, 3))
@@ -76,14 +122,20 @@ def _check_running_example() -> None:
                     for lo, hi in zip(root_bounds[lid].lb.flatten().tolist(),
                                       root_bounds[lid].ub.flatten().tolist(), strict=True)
                 ]
-                for i, (actual, expected) in enumerate(zip(intervals, deck, strict=True), 1):
-                    print(f"z{i}: ACT {actual}; section 8.1 {expected}")
+                for i, (actual, expected_interval) in enumerate(zip(intervals, deck, strict=True), 1):
+                    print(f"z{i}: ACT {actual}; section 8.1 {expected_interval}")
                 print(f"Root lb of f: ACT {root.margins.item():.12g}; section 8.1 -1.5")
-        assert result.metadata is not None
-        rows = result.metadata["climb_main_bound_row_passes"]
-        print(f"z{5 + first_neuron} first: {result.status.name}; main bound rows {rows}/{expected_rows}")
-        assert result.status is VerifyStatus.CERTIFIED
-        assert rows == expected_rows
+            if mode == "cores+bound" and first_neuron == 1:
+                assert root.lambda_state is not None
+                print(f"Root lb of f with lambda: ACT {root.margins.item():.12g} "
+                      f"(lambda {root.lambda_state.flatten().tolist()}); section 8.1 -1 at lambda 1")
+                assert abs(root.margins.item() + 1.0) < 1e-2
+            assert result.metadata is not None
+            rows = result.metadata["climb_main_bound_row_passes"]
+            print(f"relations {mode}, z{5 + first_neuron} first: {result.status.name}; "
+                  f"main bound rows {rows}/{expected_rows}")
+            assert result.status is VerifyStatus.CERTIFIED
+            assert rows == expected_rows
 
 
 if __name__ == "__main__":

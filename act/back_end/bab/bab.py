@@ -88,6 +88,7 @@ from act.util.counterexample import validate_counterexamples
 from act.back_end.solver.solver_base import Solver, SolveStatus
 from act.back_end.solver.solver_dual import (
     DualBatchResult,
+    RelationTerm,
     DualSolver,
     _alpha_tree_select_spec_rows,
     _alpha_tree_leaves,
@@ -268,8 +269,13 @@ def _solve_dual_batch(
     time_cap: Optional[float] = None,
     memory_planner: Optional[FrontierMemoryPlanner] = None,
     climb_metrics: Optional[ClimbMetrics] = None,
+    relations: Optional[RelationTerm] = None,
 ) -> DualBatchResult:
-    """Prepare BaB-specific bounds/state policy, then call ``DualSolver``."""
+    """Prepare BaB-specific bounds/state policy, then call ``DualSolver``.
+
+    ``relations`` adds the root relation term, warm-starting each lane's
+    multipliers from ``batch.incremental_lambda``.
+    """
     solver = DualSolver()
     # A mixed pool may pad absent alpha leaves. Padding is storage, not a
     # certificate or a valid optimizer initialization: solve such waves cold.
@@ -277,6 +283,7 @@ def _solve_dual_batch(
             and not bool(batch.warm_state_present.all())):
         batch.incremental_alpha = None
         batch.incremental_eta = None
+        batch.incremental_lambda = None
     call_started = _monotonic() if time_cap is not None else 0.0
 
     def _remaining_cap() -> Optional[float]:
@@ -438,6 +445,12 @@ def _solve_dual_batch(
         return_nu=_neuron_branching_supported(config),
         reuse_bounds_for_branching=use_root_dict,
         forward_frame=forward_frame,
+        relations=relations,
+        incremental_lambda=(
+            batch.incremental_lambda
+            if relations is not None and dual_config.incremental_start_enabled
+            else None
+        ),
     )
     if climb_metrics is not None:
         climb_metrics.adam_iterations += solver.last_alpha_iterations
@@ -449,6 +462,8 @@ def _solve_dual_batch(
         batch.warm_state_present.fill_(result.alpha_state is not None)
         if eta_enabled:
             batch.incremental_eta = result.eta_state
+        if relations is not None:
+            batch.incremental_lambda = result.lambda_state
         if memory_planner is not None:
             layout = "per_row" if capped_dual_config.per_class_alpha else "shared"
             memory_planner.alpha_waves[layout] += 1
@@ -456,11 +471,12 @@ def _solve_dual_batch(
             tensor_storage_bytes((
                 *_alpha_tree_leaves(batch.incremental_alpha),
                 *_alpha_tree_leaves(batch.incremental_eta),
+                *(() if batch.incremental_lambda is None else (batch.incremental_lambda,)),
             )), k_actual,
         ):
-            batch.incremental_alpha = batch.incremental_eta = None
+            batch.incremental_alpha = batch.incremental_eta = batch.incremental_lambda = None
             batch.warm_state_present.fill_(False)
-            result = replace(result, alpha_state=None, eta_state=None)
+            result = replace(result, alpha_state=None, eta_state=None, lambda_state=None)
             if memory_planner is not None:
                 memory_planner.warm_drop_count += 1
     return result
@@ -766,6 +782,11 @@ def verify_bab_batched(
     node_root_fwd: Optional[Dict[int, Bounds]] = (
         root_fwd if reuse_mode != "none" else None
     )
+    relations: Optional[RelationTerm] = None
+    if climb is not None and config.climb_relations != "off":
+        # Settled once on the final root bounds, before any row is bounded.
+        assert node_root_fwd is not None
+        relations = climb.seed_relations(node_root_fwd, dual_config)
     presolve: Optional[DualBatchResult] = None
     if (
         presolve_tier in ("dual", "dual_alpha", "dual_alpha_eta")
@@ -785,6 +806,7 @@ def verify_bab_batched(
                 root_bounds_dict=root_fwd,
                 time_cap=_root_time_cap(),
                 climb_metrics=climb.metrics if climb is not None else None,
+                relations=relations,
             )
         except TimeoutError:
             presolve = None
@@ -830,6 +852,9 @@ def verify_bab_batched(
                 root_batch.split_signs = _select_spec_rows(
                     root_batch.split_signs, keep,
                 )
+                lam = root_batch.incremental_lambda
+                if lam is not None and lam.shape[1] > 1:
+                    root_batch.incremental_lambda = lam.index_select(1, keep.to(lam.device))
         presplit_k = int(config.presplit_levels)
         presolve_bounds = presolve.intermediate_bounds()
         presolve_sensitivities = presolve.neuron_sensitivities()
@@ -867,6 +892,7 @@ def verify_bab_batched(
         slab_shape = FrontierShape(
             min(config.max_depth + max_split + config.presplit_levels, column_plan.padded_width),
             specs, specs if dual_config.per_class_alpha else 1, provenance,
+            relations.count if relations is not None else 0,
         )
         root_rows = len(root_batch)
         # Free slots are stored as signed 32-bit indices.
@@ -1227,6 +1253,7 @@ def verify_bab_batched(
                                 time_cap=dual_time_cap,
                                 memory_planner=planner,
                                 climb_metrics=climb.metrics if climb is not None else None,
+                                relations=relations,
                             )
                         except TimeoutError:
                             continue
@@ -1328,7 +1355,7 @@ def verify_bab_batched(
                         k_actual=candidate.batch_size, batch=candidate, config=config,
                         dual_config=dual_config, optimize=True, keep_rows=spec_keep_rows,
                         root_bounds_dict=node_root_fwd, time_cap=cap,
-                        climb_metrics=climb.metrics,
+                        climb_metrics=climb.metrics, relations=relations,
                     ),
                     _remaining, min(effective_batch, config.max_nodes - processed - k_actual),
                 )

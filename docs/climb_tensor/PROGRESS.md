@@ -817,3 +817,229 @@ times, not GPU or wall-clock results.
 - `mask+check` admits the same cores as `mask`, so its search equals
   `mask`'s; its extra replay counts are diagnostics.
 - No GPU run in this step.
+
+## Step 4 — Relations from the weights (cache 1)
+
+`climb_relations` (`off` default, `cores`, `cores+bound`) and
+`climb_relation_pairs_cap` (default 64) are new `BaBConfig` fields; both
+require CLIMB with `root_bounds_reuse='plain'` (`validate_climb_config`).
+`climb_tensor` now sets `climb_relations: "cores+bound"`; no other preset
+changed.
+
+- `climb_relations.py` (new): `find_root_relations` runs once on the final
+  root bounds (after `intermediate_refine`). Per ReLU layer whose whole
+  ancestor cone is piecewise linear (L2 holds), the candidates are
+  ordered pairs `(i, j)` of root-unstable neurons with `z_i > z_j` on all of
+  2,049 root samples (box center plus 2,048 uniform inputs; a 128-sample
+  probe screens first). Pairs that the interval of the difference row already
+  proves rank first; the rest rank by smallest sample gap; the cap is applied
+  per layer. Unproved candidates get `lb(z_i - z_j)` from one
+  `_certify_refine_rows` call on rows `e_i - e_j` (20 iterations, as the root
+  refinement uses). A pair is kept when its bound exceeds
+  `certification_tolerance`. A layer is skipped and logged when it has
+  several predecessors, multi-row root bounds, or a non-piecewise-linear
+  ancestor (products, smooth activations). An interval-proved pair that a
+  root sample contradicts trips a `CLIMB invariant violated` assert.
+- `climb.py`: `ClimbSession.seed_relations` inserts every `{z_j+, z_i-}` with
+  `_insert_cores` before the loop and counts them as `climb_relation_cores`;
+  the search counts are reported as `climb_relation_*` metadata only when the
+  flag is on. `certificate_replay` and the recheck replay take the relation
+  term, so `replay` and `mask+check` evaluate the same certificate as the
+  solve.
+- `solver_dual.py`: the λ term. `RelationTerm.apply` runs in
+  `compute_certified_bound`'s backward loop at the pair's activation layer,
+  before its handler and before the ν snapshot: `nu[..., i] -= λ`,
+  `nu[..., j] += λ`. The plumbing that carries λ: `_optimize_alpha_eta`
+  optimizes λ `[B, M or 1, |R|]` (per row, per spec row when
+  `per_class_alpha`) in η's Adam group (same learning rate, clamped at 0),
+  keeps the best λ per row like η, and returns it as `lambda_state`.
+  `solve_spec_batch` passes it to the ν pass, whose margins and ν feed the
+  core mask. No other solver behavior changed.
+- `node.py`, `frontier.py`, `bab.py`: `SubproblemBatch.incremental_lambda` is
+  gathered, concatenated (zero fill, a valid start), inherited at Branch and
+  dropped with warm state. The slab stores `lam [cap, M_a, |R|]`;
+  `FrontierShape.row_bytes` counts it. `verify_bab_batched` seeds relations
+  before the root presolve and passes the term to every dual solve.
+- `climb_running.py`: the running example adds R, the t=0 cores, a 1e5-sample
+  relation check and the root lb with λ, for all three modes.
+
+### CPU float64 gate
+
+```bash
+root=/home/guanqin/Downloads/ACT
+tmp=/tmp/ulw-climb-run.uDU8GZ
+py=/home/guanqin/envs/act-py312/bin/python
+ab="$root/.omo/climb-bench/ab"
+cpu() {
+  env CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+    taskset -c 0-3 "$py" "$@"
+}
+run() { cpu -m act.back_end.bab.climb_ab run --device cpu --dtype float64 "$@"; }
+run --out "$ab/step4_off" --config climb_tensor --set climb_relations=off
+run --out "$ab/step4_cores" --config climb_tensor --set climb_relations=cores
+run --out "$ab/step4_bound" --config climb_tensor
+run --out "$ab/step4_bound_check" --config climb_tensor --set climb_core_source=mask+check
+run --out "$ab/step4_plain_bound" --config climb_plain --set climb_relations=cores+bound
+run --out "$ab/step4_default"
+cpu "$tmp/step4_relcheck.py" "$root"
+cpu -m act.back_end.bab.climb_running
+IGN="--ignore climb_replay_rows --ignore climb_recheck_row_passes --ignore climb_recheck_calls --ignore climb_mandatory_admissions"
+cpu -m act.back_end.bab.climb_ab compare "$ab/step0_ref2" "$ab/step4_default"
+cpu -m act.back_end.bab.climb_ab compare "$ab/step4_bound" "$ab/step4_bound_check" $IGN
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash "$tmp/ci_climb.sh" "$root" "$tmp/ci_step4"
+```
+
+1. **Relations, sampled (8.3).** `step4_relcheck.py` finds every relation on
+   the nine A/B nets with the `climb_tensor` settings, then evaluates 100,001
+   root inputs (center plus 1e5 uniform) through the concrete net: 79
+   relations, 79 checked, 0 violations. Smallest sampled gaps: Random 71
+   0.0857, CI MLP 0.24, CI conv 0.00835, running example 2 and 1.
+2. **Relations, exact.** gurobipy's licence on this machine expired
+   (2024-10-13), so the check uses SciPy's HiGHS MILP (big-M ReLU encoding,
+   same model) on every dense net: 15 relations (Random 71: 1, CI MLP: 12,
+   running example: 2), each with a positive exact minimum of `z_i - z_j`
+   (smallest 0.00239 on CI MLP). The conv net has no exact check.
+3. **Running example (8.1).**
+
+   | Check | Section 8.1 | ACT |
+   |---|---|---|
+   | R | {(6, 5), (4, 3)} | {(6, 5), (4, 3)}, both interval-proved |
+   | t=0 cores | {z5+, z6-}, {z3+, z4-} | the same (`(5, -6)`, `(3, -4)`) |
+   | sampled `z_i - z_j` | z4 − z3 = 2, z6 − z5 = 1 | min 2 and 1 over 100,001 samples |
+   | root lb with λ | −1 at λ = 1 | −1.00048, λ(6, 5) = 1.00048, λ(4, 3) = 0 (Adam, 12 iterations) |
+   | bound rows, z6 first | plain 7, relations in the bound 5 | off 7, `cores` 5, `cores+bound` 5 |
+   | bound rows, z5 first | 3 | 3 in all three modes |
+
+   With `cores` alone, the t=0 core `{z5+, z6-}` already restricts `z6-` to
+   `z5- z6-` with no pass, so ACT reaches 5 rows without λ. The self-test
+   asserts R, the cores, zero sampled violations and these row counts.
+4. **A/B, verdicts.** Base `climb_tensor` (climb_plain + frontier + Lift +
+   `mask`), relations off vs on, 27 runs each:
+   off 15 CERTIFIED / 5 FALSIFIED / 7 UNKNOWN; `cores` and `cores+bound`
+   17 / 5 / 5. The only changes are running-example variants 0 and 2,
+   UNKNOWN at the node cap → CERTIFIED. No run changed between FALSIFIED and
+   CERTIFIED. `climb_plain` with `cores+bound` (replay core source): the
+   same 17 / 5 / 5, with the same two changes.
+5. **`mask+check` with λ:** exited 0 on all 27 runs; against `cores+bound`
+   with `mask`: **IDENTICAL**. The mask read from the λ-carrying ν pass
+   equals replay with λ.
+6. **Default suite vs `step0_ref2`:** **IDENTICAL** (81 runs).
+7. **CLIMB CI**, all `rc=0`:
+
+```text
+CI parity rc=0 3.5s
+CI climb_selftest rc=0 8.1s
+CI climb_mlp rc=0 55.2s
+CI climb_mlp_nocoarsen rc=0 7.1s
+CI reuse_climb rc=0 3.8s
+CI reuse_climb_refined rc=0 3.8s
+CI reuse_climb_split rc=0 3.7s
+CI reuse_climb_split_lin rc=0 3.9s
+CI_CLIMB_DONE
+```
+
+### CPU measurements (`climb_tensor`, relations off → `cores` → `cores+bound`)
+
+Relation search per fixture (one root call; the cap is 64 per layer):
+
+| Fixture | Unstable | Sample-ordered | Interval-proved | Bounded rows | Kept | Skipped layers |
+|---|---:|---:|---:|---:|---:|---:|
+| Random 11 | 4 | 0 | 0 | 0 | 0 | 0 |
+| Random 29 | 10 | 4 | 0 | 4 | 0 | 0 |
+| Random 47 | 18 | 4 | 0 | 4 | 0 | 0 |
+| Random 71 | 15 | 1 | 1 | 0 | 1 | 0 |
+| Random 113 | 19 | 0 | 0 | 0 | 0 | 0 |
+| CI MLP | 126 | 1,297 | 0 | 128 | 12 (layer 4) | 0 |
+| CI reuse | 2 | 0 | 0 | 0 | 0 | 0 |
+| CI conv | 936 | 54,197 | 0 | 256 | 64 (layer 3) | 0 |
+| Running example | 6 | 2 | 2 | 0 | 2 | 0 |
+
+Sample ordering is a weak filter on wide layers: on CI MLP layer 6 and the
+deeper conv layers, all 64 bounded rows failed the backward bound. No
+layer of the suite was skipped (no products or smooth activations).
+
+Bound rows by kind and cores by source, summed over the three thresholds:
+
+| Fixture | Main rows off / cores / bound | ν rows | Relation cores | Bound sources | Insertions | Unit writes |
+|---|---:|---:|---:|---:|---:|---:|
+| Random 71 | 44 / 44 / 44 | 47 / 47 / 47 | 3 | 21 / 21 / 21 | 21 / 24 / 24 | 0 / 1 / 0 |
+| CI MLP | 72 / 72 / 72 | 75 / 75 / 75 | 36 | 0 / 0 / 0 | 0 / 36 / 36 | 0 / 0 / 0 |
+| CI conv | 33 / 33 / 33 | 36 / 36 / 36 | 192 | 7 / 7 / 7 | 7 / 199 / 199 | 0 / 0 / 0 |
+| Running example | 49 / 11 / 15 | 52 / 14 / 18 | 6 | 12 / 6 / 8 | 10 / 12 / 14 | 4 / 4 / 4 |
+| Other five | unchanged | unchanged | 0 | unchanged | unchanged | 0 |
+| **Total** | **267 / 229 / 233** | **294 / 256 / 260** | **237** | **78 / 72 / 74** | **76 / 309 / 311** | **4 / 5 / 4** |
+
+Waves 104 / 94 / 95; Adam iterations 1,572 / 1,452 / 1,464; replay,
+recheck and complement rows 0; Lift discharges 0 at both hooks; CPU
+host syncs 0. The whole gain is on the running example, where the
+relation cores restrict rows without a pass. On the A/B suite the λ term
+does not lower the row count further: the `cores+bound` run of variants 0
+and 2 bounds 4 more rows than `cores`; λ changes the ν that orders
+branching, which is the likely cause (not traced row by row). CI MLP and CI conv carry 12 and 64 relations, but no row there
+ever met one of those cores (no unit writes).
+
+Peak resident bytes per row by field: unchanged except `lam`, 0 → 512
+(CI conv: 64 relations × 1 spec row × 8 bytes). The `FrontierShape` budget
+adds `8 · M_a · |R|` bytes per slot. The input box remains shared.
+
+Phase CPU time, thread time over the `climb::` ranges, separate runs
+(`step4_timed_{off,cores,cores_bound}`, logs
+`$tmp/measure_step4_{off,cores,cores_bound}.log`), milliseconds summed over
+the suite:
+
+| Range | off | cores | cores+bound |
+|---|---:|---:|---:|
+| relations (root, once) | 0 | 14,906 | 15,605 |
+| Bound | 6,841 | 5,703 | 6,115 |
+| ν | 238 | 200 | 202 |
+| Core | 318 | 263 | 261 |
+| Lift | 74 | 155 | 151 |
+| Branch | 70 | 57 | 55 |
+| Pool | 113 | 90 | 92 |
+
+Relation search per run (median of three thresholds, `cores+bound`):
+Random 11 2.7 ms, 29 33 ms, 47 50 ms, 71 6.1 ms, 113 5.2 ms, CI MLP 123 ms,
+CI reuse 3.5 ms, running example 6.2 ms, **CI conv 4,745 ms**. A profile of
+the conv net (4.25 s): 3.2 s goes to candidate screening, the pairwise
+sample gaps of 680 unstable neurons (54k sample-ordered pairs gathered
+over 2,049 samples), 0.9 s to the difference-row pass, and the rest to sampling.
+That is about ten times the conv net's Bound time per run (about 1.2 s
+over its three runs in Step 2). Lift
+time doubles with the larger core library (237 relation cores). Bound and
+ν drop by the running example's saved rows. The other ranges moved within
+run-to-run variation on shared cores. These are CPU phase times, not GPU or
+wall-clock results.
+
+### Deviations and coverage
+
+- **Exact check without Gurobi.** The plan asks for `solve_milp`; the
+  gurobipy licence here expired, so the exact check is SciPy/HiGHS on the
+  same big-M model, dense nets only (15 of 79 relations).
+- **Source tag.** `CoreLibrary` keeps no per-core tag (subsumption and
+  resolution would need to carry it). Relation cores are counted at
+  insertion (`climb_relation_cores`), next to the existing per-source
+  counters. A relation core that a learned core later subsumes is no longer
+  identifiable in the library.
+- **Pair selection (Q2 default).** Interval-proved pairs first, then
+  sample-ordered pairs by smallest gap, capped at 64 per layer. The screen
+  is not cheap on wide conv layers (above); ranking by the probe gap
+  alone and checking all samples only until the cap fills would bound the
+  cost, but it selects different pairs, so it is left as a follow-up.
+- **λ per row (Q1 default).** `[N, M_a, |R|]`, M_a = M with
+  `per_class_alpha`, else 1; zero when absent or of another shape.
+- **Where λ appears beyond the backward loop.** The term is one call in
+  `compute_certified_bound`; carrying λ needs the optimizer variable and
+  its best-iterate copy in `_optimize_alpha_eta`, and passing
+  `lambda_state` through `solve_spec_batch` to the ν pass. Without the ν pass
+  receiving λ, the mask would read ν from a different bound than the one
+  that certified the row (gate 5 checks this).
+- **Coverage.** The λ path runs end to end on four fixtures (Random 71,
+  CI MLP, CI conv, running example); the slab carries `lam` there. The
+  `climb_plain` arm (legacy pool, replay with λ) also ran. No layer of
+  the suite was skipped; the skip rule for products and smooth activations
+  is not exercised end to end.
+- `python -m act.back_end.bab.bab` fails at its terminal-trace width
+  assertion (`len(row) == 10`) at `062ee25` as well (checked in a clean
+  worktree of HEAD); it is not in the CLIMB CI list and is unrelated to this
+  step.
+- No GPU run in this step.

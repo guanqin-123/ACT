@@ -65,6 +65,8 @@ class SubproblemBatch:
     # -- incremental-start fields ---------------------------------------------------
     incremental_alpha: Optional[AlphaState] = None  # layer_id → kernel alpha tree
     incremental_eta: Optional[Dict[int, torch.Tensor]] = None  # layer_id → [N, M, n]
+    # [N, M or 1, P] root-relation multipliers; zero (or absent) is a valid cold start.
+    incremental_lambda: Optional[torch.Tensor] = None
     split_signs: Optional[Dict[int, torch.Tensor]] = None  # layer_id → [N, M, n] in {-1, 0, +1}
     parent_margins: Optional[torch.Tensor] = None  # [N]
     # [N] certified lower bound (min slack) from the parent solve; the node-selection
@@ -133,6 +135,7 @@ class SubproblemBatch:
                 _alpha_tree_gather_lanes(self.incremental_alpha, indices),
             ),
             incremental_eta=_gather_optional_dict(self.incremental_eta, indices),
+            incremental_lambda=_gather_optional_tensor(self.incremental_lambda, indices),
             split_signs=_gather_optional_dict(self.split_signs, indices),
             parent_margins=_gather_optional_tensor(self.parent_margins, indices),
             lower_bound=_gather_optional_tensor(self.lower_bound, indices),
@@ -177,6 +180,9 @@ class SubproblemBatch:
             incremental_eta=_concat_padded_dict(
                 self.incremental_eta, other.incremental_eta, n_self, n_other
             ),
+            incremental_lambda=_concat_multipliers(
+                self.incremental_lambda, other.incremental_lambda, n_self, n_other
+            ),
             split_signs=_concat_padded_dict(self.split_signs, other.split_signs, n_self, n_other),
             parent_margins=_concat_optional_tensor(
                 self.parent_margins, other.parent_margins, n_self, n_other
@@ -208,7 +214,7 @@ class SubproblemBatch:
     def drop_warm_state(self) -> SubproblemBatch:
         """Discard optimizer state only; retain geometry, phases and provenance."""
         return replace(
-            self, incremental_alpha=None, incremental_eta=None,
+            self, incremental_alpha=None, incremental_eta=None, incremental_lambda=None,
             warm_state_present=torch.zeros(
                 self.batch_size, dtype=torch.bool, device=self.lb.device
             ),
@@ -361,6 +367,23 @@ def _concat_optional_tensor(
     return torch.cat([x, y.to(device=x.device, dtype=x.dtype)], dim=0)
 
 
+def _concat_multipliers(
+    x: Optional[torch.Tensor], y: Optional[torch.Tensor], n_x: int, n_y: int,
+) -> Optional[torch.Tensor]:
+    """Stack ``[N, M or 1, P]`` multipliers; zero is a valid start for an absent side."""
+    if x is None and y is None:
+        return None
+    template = x if x is not None else y
+    assert template is not None
+    rows = max(t.shape[1] for t in (x, y) if t is not None)
+    filled = [
+        (t.to(template) if t is not None
+         else template.new_zeros((n, rows, template.shape[2]))).expand(-1, rows, -1)
+        for t, n in ((x, n_x), (y, n_y))
+    ]
+    return torch.cat(filled, dim=0)
+
+
 def _concat_revisions(x: SubproblemBatch, y: SubproblemBatch) -> Optional[torch.Tensor]:
     """Stack propagation revisions; an unchecked side is stale, not revision zero."""
     if x.propagation_revision is None and y.propagation_revision is None:
@@ -455,6 +478,7 @@ def _child_lanes(
             _alpha_tree_gather_lanes(batch.incremental_alpha, parent_index),
         ),
         incremental_eta=_gather_optional_dict(batch.incremental_eta, parent_index),
+        incremental_lambda=_gather_optional_tensor(batch.incremental_lambda, parent_index),
         split_signs=_gather_optional_dict(batch.split_signs, parent_index),
         parent_margins=_gather_optional_tensor(batch.parent_margins, parent_index),
         lower_bound=_gather_optional_tensor(batch.lower_bound, parent_index),

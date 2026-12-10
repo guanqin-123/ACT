@@ -104,6 +104,34 @@ def _source_phase_strip(
 
 
 @dataclass(frozen=True)
+class RelationTerm:
+    """Root relations ``r_j <= r_i`` of monotone activation layers, used in every bound.
+
+    ``pairs[lid]`` holds ``[P_l, 2]`` flattened neuron indices ``(i, j)`` of layer
+    ``lid`` with ``lb(z_i - z_j) > 0`` over the root region; ``offsets[lid]`` is the
+    first column of those pairs in a row's multipliers ``[B, M or 1, count]``. Every
+    row's region lies in the root's, so ``f >= f - lambda * (r_i - r_j)`` holds there
+    for any ``lambda >= 0``.
+    """
+
+    pairs: dict[int, torch.Tensor]
+    offsets: dict[int, int]
+    count: int
+
+    def apply(self, lid: int, nu: torch.Tensor, lam: torch.Tensor, M: int) -> torch.Tensor:
+        """Add ``-lambda * (r_i - r_j)`` to the coefficients ``nu [B*M, ...]`` on layer ``lid``'s outputs."""
+        pairs = self.pairs[lid]
+        start = self.offsets[lid]
+        values = lam[..., start:start + pairs.shape[0]].to(nu)
+        if values.shape[1] == 1:
+            values = values.expand(-1, M, -1)
+        values = values.reshape(-1, pairs.shape[0])
+        flat = nu.reshape(nu.shape[0], -1)
+        flat = flat.index_add(1, pairs[:, 0], -values).index_add(1, pairs[:, 1], values)
+        return flat.view_as(nu)
+
+
+@dataclass(frozen=True)
 class DualResult(BoundResult):
     """Result of ``compute_certified_bound``. Fields depend on caller flags."""
 
@@ -114,6 +142,8 @@ class DualResult(BoundResult):
     nu_per_layer: dict[int, torch.Tensor] | None = None
     dual_margins: torch.Tensor | None = None
     forward_margins: torch.Tensor | None = None
+    lambda_state: torch.Tensor | None = None
+    """Best relation multipliers ``[B, M or 1, RelationTerm.count]`` of an optimized bound."""
 
     def row_lower_bounds(self) -> torch.Tensor:
         """Return the certified lower bounds."""
@@ -141,6 +171,8 @@ class DualBatchResult(BatchBoundResult):
     forward_only_certified: torch.Tensor | None = None
     nu_dual_margins: torch.Tensor | None = None
     """Backward margins ``[K*M]`` of the fixed branching pass that produced ``nu_per_layer``."""
+    lambda_state: torch.Tensor | None = None
+    """Best relation multipliers ``[K, M or 1, RelationTerm.count]``; ``None`` without relations."""
 
     def lane_solution(self) -> BatchLPSolution:
         """Return the decoded lane solution."""
@@ -570,12 +602,16 @@ class DualSolver(Solver):
         return_nu: bool = False,
         reuse_bounds_for_branching: bool = False,
         forward_frame: ForwardFrame | None = None,
+        relations: RelationTerm | None = None,
+        incremental_lambda: torch.Tensor | None = None,
     ) -> DualBatchResult:
         """Solve and decode one prepared K-lane output-spec batch.
 
         Bound construction and refinement are caller policy. This method owns
         output-row encoding, dual optimization, lane status/witness decoding,
         and the optional converged-state nu pass used by neuron branching.
+        ``relations`` adds the root relation term to every pass, starting the
+        optimized multipliers from ``incremental_lambda``.
         """
         sample_bounds = next(iter(bounds_dict.values()))
         device = sample_bounds.lb.device
@@ -660,6 +696,8 @@ class DualSolver(Solver):
                 incremental_alphas=incremental_alphas,
                 incremental_etas=incremental_etas,
                 split_signs=split_signs,
+                relations=relations,
+                lam=incremental_lambda,
                 return_optimized=True,
                 return_sce=True,
                 per_class_alpha=dual_config.per_class_alpha,
@@ -678,6 +716,8 @@ class DualSolver(Solver):
                 M=m_specs,
                 return_sce=True,
                 forward_frame=forward_frame,
+                relations=relations,
+                lam=incremental_lambda,
                 **({"return_nu_per_layer": True} if return_nu else {}),
             )
 
@@ -761,6 +801,8 @@ class DualSolver(Solver):
                         alpha=dual_result.alpha_state,
                         eta=dual_result.eta_state if split_signs is not None else None,
                         split_signs=split_signs,
+                        relations=relations,
+                        lam=dual_result.lambda_state,
                         return_nu_per_layer=True,
                     )
                 branch_nu = nu_pass.nu_per_layer
@@ -803,6 +845,7 @@ class DualSolver(Solver):
             forward_only_certified=forward_only_certified.detach(),
             reference_bounds=bounds_dict,
             nu_dual_margins=nu_dual_margins,
+            lambda_state=dual_result.lambda_state,
         )
 
     def compute_certified_bound(
@@ -832,6 +875,8 @@ class DualSolver(Solver):
         dual_config: DualConfig | None = None,
         stop_criterion: Callable[[torch.Tensor], bool] | None = None,
         phase_slope_signs: dict[int, torch.Tensor] | None = None,
+        relations: RelationTerm | None = None,
+        lam: torch.Tensor | None = None,
     ) -> DualResult:
         """Batched certified lower bound on c^T @ output (DAG-aware).
 
@@ -883,6 +928,11 @@ class DualSolver(Solver):
         on inactive-split (slope = 0) neurons and discarding the z ≤ 0
         constraint's input-region information. Sound for any η ≥ 0.
 
+        relations, lam: Root relations ``r_j <= r_i`` and their multipliers
+            ``lam >= 0`` ``[B, M or 1, relations.count]``. At a pair's activation
+            layer, before its handler, ``nu[i] -= lam`` and ``nu[j] += lam``: the
+            pass bounds ``f - lam * (r_i - r_j) <= f``, sound for any ``lam >= 0``.
+            With ``optimize=True``, ``lam`` is the multipliers' warm start.
         forward_lin_max_perturbed: ``None`` resolves to the DualConfig default
             at call time rather than being frozen at import time.
         forward_frame: a valid output relation for this domain. Combined
@@ -938,6 +988,8 @@ class DualSolver(Solver):
                     local_phase_clamp=local_phase_clamp,
                     forward_lin_max_perturbed=forward_lin_max_perturbed,
                     forward_frame=forward_frame,
+                    relations=relations,
+                    lam=lam,
                 )
                 margins.append(result.margins)
                 assert result.dual_margins is not None
@@ -981,6 +1033,8 @@ class DualSolver(Solver):
                 forward_frame=forward_frame,
                 dual_config=dual_config,
                 stop_criterion=stop_criterion,
+                relations=relations,
+                incremental_lambda=lam,
             )
             if return_optimized:
                 return result
@@ -1057,6 +1111,11 @@ class DualSolver(Solver):
                         f"soundness requires explicit backward handler. "
                         f"Supported kinds: {sorted(registry.keys())}"
                     )
+
+                if relations is not None and lam is not None and lid in relations.pairs:
+                    # The relation term acts on this layer's outputs before its
+                    # handler, so nu is the coefficient the handler relaxes.
+                    nu_here = relations.apply(lid, nu_here, lam, M)
 
                 if return_nu_per_layer and k == LayerKind.RELU.value:
                     nu_snapshot[lid] = nu_here.detach().clone()
@@ -1362,12 +1421,15 @@ class DualSolver(Solver):
         forward_frame: ForwardFrame | None = None,
         dual_config: DualConfig | None = None,
         stop_criterion: Callable[[torch.Tensor], bool] | None = None,
+        relations: RelationTerm | None = None,
+        incremental_lambda: torch.Tensor | None = None,
     ) -> DualResult:
         """Joint α/η optimization: iterative dual lower-bound refinement.
 
         Each ReLU gets a learnable lower-envelope slope α constrained to [0, 1].
         Each split layer with a nonzero split sign gets a learnable η multiplier
-        constrained to η ≥ 0.
+        constrained to η ≥ 0. With ``relations``, each row (and spec row when
+        ``per_class_alpha``) gets relation multipliers λ ≥ 0, optimized with η.
 
         Keep independent best backward/forward bounds. Snapshots are taken
         before Adam updates, and shared alpha states are replayed before they
@@ -1457,6 +1519,15 @@ class DualSolver(Solver):
                     eta_init = torch.zeros_like(signs_init)
                 etas[lid] = torch.nn.Parameter(eta_init)
 
+        lam: torch.nn.Parameter | None = None
+        if relations is not None and relations.count:
+            lam_shape = (B, M if per_class_alpha else 1, relations.count)
+            lam = torch.nn.Parameter(
+                incremental_lambda.detach().clone().to(device=device, dtype=dtype).clamp(min=0)
+                if incremental_lambda is not None and tuple(incremental_lambda.shape) == lam_shape
+                else torch.zeros(lam_shape, device=device, dtype=dtype)
+            )
+
         param_groups: list[dict[str, object]] = []
         alpha_params = [
             leaf
@@ -1464,7 +1535,7 @@ class DualSolver(Solver):
             for leaf in _alpha_tree_leaves(tree)
             if isinstance(leaf, torch.nn.Parameter)
         ]
-        eta_params = list(etas.values())
+        eta_params = [*etas.values(), *([lam] if lam is not None else [])]
         if alpha_params:
             param_groups.append({"params": alpha_params, "lr": lr_alpha})
         if eta_params:
@@ -1476,6 +1547,7 @@ class DualSolver(Solver):
                 eta=cast(dict[int, torch.Tensor], etas) if etas else None,
                 split_signs=split_signs, start_lid=start_lid,
                 forward_frame=forward_frame,
+                relations=relations, lam=lam,
             )
             self.last_alpha_stop_reason = "n_iters" if n_iters <= 0 else "fixed"
             return DualResult(
@@ -1484,6 +1556,7 @@ class DualSolver(Solver):
                 eta_state={lid: value.detach().clone() for lid, value in etas.items()},
                 dual_margins=result.dual_margins,
                 forward_margins=result.forward_margins,
+                lambda_state=None if lam is None else lam.detach().clone(),
             )
         optimizer = torch.optim.Adam(param_groups)
         scheduler = (
@@ -1500,6 +1573,7 @@ class DualSolver(Solver):
         best_eta_state: dict[int, torch.Tensor] = {
             lid: e.detach().clone() for lid, e in etas.items()
         }
+        best_lambda = None if lam is None else lam.detach().clone()
 
         from act.back_end.dual_tf.tf_forward import compute_forward_bounds
 
@@ -1547,6 +1621,8 @@ class DualSolver(Solver):
                     split_signs=split_signs,
                     start_lid=start_lid,
                     forward_frame=current_frame if start_lid is None else None,
+                    relations=relations,
+                    lam=lam,
                 )
                 assert result.dual_margins is not None
                 bound_bm = result.dual_margins
@@ -1587,6 +1663,15 @@ class DualSolver(Solver):
                                 mask.reshape(*mask.shape, *((1,) * (value.dim() - mask.dim()))),
                                 value.detach(), best_eta_state[lid],
                             ).clone()
+                        if lam is not None:
+                            assert best_lambda is not None
+                            lam_rows = (
+                                rows_improved if lam.shape[1] == M
+                                else rows_improved.any(dim=1, keepdim=True)
+                            )
+                            best_lambda = torch.where(
+                                lam_rows[..., None], lam.detach(), best_lambda,
+                            ).clone()
                     if return_sce and sce is not None:
                         if best_sce is None:
                             best_sce = sce.detach().clone()
@@ -1620,11 +1705,14 @@ class DualSolver(Solver):
                             leaf.clamp_(0.0, 1.0)
                     for e in etas.values():
                         e.clamp_(min=0)
+                    if lam is not None:
+                        lam.clamp_(min=0)
 
         return DualResult(
             margins=best_bounds if best_forward is None else torch.maximum(best_bounds, best_forward),
             sce=best_sce, alpha_state=best_alpha_state, eta_state=best_eta_state,
             dual_margins=best_bounds, forward_margins=best_forward,
+            lambda_state=best_lambda,
         )
 
     def _harden_split_bounds(

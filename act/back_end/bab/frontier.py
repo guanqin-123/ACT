@@ -24,11 +24,14 @@ class FrontierShape:
     eta_rows: int
     alpha_rows: int
     provenance: bool
+    relations: int = 0
+    """Root relation multipliers per spec row; their rows follow ``alpha_rows``."""
 
     def row_bytes(self, plan: ColumnPlan) -> int:
         scalar = plan.col_break.element_size()
         return (
             plan.padded_width * (1 + scalar * (self.alpha_rows + self.eta_rows))
+            + scalar * self.alpha_rows * self.relations
             + self.decisions * plan.col_literal.element_size() + 2 * scalar + 2 * 4 + 2 + 16 * self.provenance
             + 4 + 8
         )
@@ -57,6 +60,7 @@ class TensorFrontier:
         self.nfree = capacity
         self.alpha = root.lb.new_empty((capacity, shape.alpha_rows, width))
         self.eta = root.lb.new_empty((capacity, shape.eta_rows, width))
+        self.lam = root.lb.new_empty((capacity, shape.alpha_rows, shape.relations))
         self.lower_bound = root.lb.new_empty(capacity)
         self.parent_margins = root.lb.new_empty(capacity)
         self.depth = torch.empty(capacity, device=device, dtype=torch.int32)
@@ -68,6 +72,7 @@ class TensorFrontier:
         self.sign_keys: dict[int, int] = {}
         self.eta_keys: dict[int, int] = {}
         self.alpha_keys: dict[int, int] = {}
+        self.lam_rows = 0
         self.decision_width = 0
 
     def tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -75,6 +80,8 @@ class TensorFrontier:
         for name in ("S", "live", "free", "alpha", "eta", "lower_bound", "parent_margins",
                      "depth", "rev", "warm", "decisions", "node_id", "parent_id"):
             yield name, getattr(self, name)
+        if self.shape.relations:
+            yield "lam", self.lam
 
     def grow(self, capacity: int) -> int:
         """Replace the backing tensors without moving any existing slot."""
@@ -117,7 +124,8 @@ class TensorFrontier:
             rows = values.shape[1] if values.ndim == 3 else 0
             if rows > self.shape.alpha_rows or self.alpha_keys.get(lid, rows) != rows:
                 return False
-        return True
+        lam = batch.incremental_lambda
+        return lam is None or (lam.shape[1] <= self.shape.alpha_rows and lam.shape[2] == self.shape.relations)
 
     def _pack_signs(self, batch: SubproblemBatch) -> torch.Tensor:
         packed = self.S.new_zeros((len(batch), self.plan.padded_width))
@@ -150,6 +158,11 @@ class TensorFrontier:
         self.S[slots] = signs
         self.alpha[slots] = alpha
         self.eta[slots] = eta
+        if self.shape.relations:
+            lam = self.lam.new_zeros((len(batch), *self.lam.shape[1:]))
+            if batch.incremental_lambda is not None:
+                lam[:, :batch.incremental_lambda.shape[1]] = batch.incremental_lambda
+            self.lam[slots] = lam
         self.lower_bound[slots] = batch.lower_bound if batch.lower_bound is not None else 0
         self.parent_margins[slots] = batch.parent_margins if batch.parent_margins is not None else 0
         self.depth[slots] = batch.depths.to(torch.int32)
@@ -178,6 +191,8 @@ class TensorFrontier:
         for lid, value in (batch.incremental_alpha or {}).items():
             assert isinstance(value, torch.Tensor)
             self.alpha_keys[lid] = value.shape[1] if value.ndim == 3 else 0
+        if batch.incremental_lambda is not None:
+            self.lam_rows = max(self.lam_rows, batch.incremental_lambda.shape[1])
         assert batch.decision_literals is not None
         self.decision_width = max(self.decision_width, batch.decision_literals.shape[1])
 
@@ -194,6 +209,7 @@ class TensorFrontier:
         self.sign_keys.clear()
         self.alpha_keys.clear()
         self.eta_keys.clear()
+        self.lam_rows = 0
         self.decision_width = 0
 
     def _scatter(self, packed: torch.Tensor, lid: int) -> torch.Tensor:
@@ -258,6 +274,7 @@ class TensorFrontier:
         return SubproblemBatch(
             self.lb.expand(count, -1), self.ub.expand(count, -1), self.depth[slots].to(torch.long),
             incremental_alpha=alpha or None, incremental_eta=eta or None,
+            incremental_lambda=self.lam[slots, :self.lam_rows] if warm and self.lam_rows else None,
             split_signs={lid: self._scatter(signs, lid).expand(-1, rows, -1)
                          for lid, rows in self.sign_keys.items()} if signs is not None else None,
             lower_bound=self.lower_bound[slots], parent_margins=self.parent_margins[slots],

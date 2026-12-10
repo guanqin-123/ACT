@@ -39,6 +39,7 @@ VALID_ROOT_BOUNDS_REUSE: Final[tuple[str, ...]] = (
     "none", "plain", "split_refresh", "split_refresh_linear",
 )
 VALID_CLIMB_CORE_SOURCES: Final[tuple[str, ...]] = ("replay", "mask", "mask+check")
+VALID_CLIMB_RELATIONS: Final[tuple[str, ...]] = ("off", "cores", "cores+bound")
 # BaB subproblem-pool selection strategies (``--bab-bounding``).
 #
 #   value                | pool class          | order function                       | --bab-top-k | reference
@@ -195,6 +196,13 @@ class BaBConfig:
     """Core evidence: 'replay' re-runs certified rows; 'mask' reads the plain-mode branching
     pass's zero-cost literals; 'mask+check' computes both and asserts they agree.
     Both mask modes require root_bounds_reuse='plain', climb_theta=0 and climb_recheck_k=0."""
+    climb_relations: str = "off"
+    """Root relations r_j <= r_i of ReLU pairs with lb(z_i - z_j) > 0: 'cores' inserts each
+    empty sign pair {z_j >= 0, z_i <= 0} as a core before the search; 'cores+bound' also adds
+    lambda * (r_j - r_i), lambda >= 0 optimized with eta per row, to every bound.
+    Requires CLIMB with root_bounds_reuse='plain'."""
+    climb_relation_pairs_cap: int = 64
+    """Candidate pairs bounded per activation layer after the interval and root-sample filters."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True
@@ -364,6 +372,15 @@ class BaBConfig:
                 f"Invalid climb_core_source {self.climb_core_source!r}; "
                 f"expected {VALID_CLIMB_CORE_SOURCES}"
             )
+        if self.climb_relations not in VALID_CLIMB_RELATIONS:
+            raise ConfigError(
+                f"Invalid climb_relations {self.climb_relations!r}; "
+                f"expected {VALID_CLIMB_RELATIONS}"
+            )
+        if (isinstance(self.climb_relation_pairs_cap, bool)
+                or not isinstance(self.climb_relation_pairs_cap, int)
+                or self.climb_relation_pairs_cap < 1):
+            raise ConfigError("climb_relation_pairs_cap must be a positive integer")
         if self.top_k < 0:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")
         if not math.isfinite(self.frontier_mem_safety) or not 0.0 <= self.frontier_mem_safety <= 1.0:
