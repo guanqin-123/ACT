@@ -34,6 +34,7 @@ sys.path.insert(0, str(_REPO))
 
 import torch
 
+from act.config.config import VNNCOMP_CLIMB_PRESETS
 from act.util.device_manager import initialize_device
 
 
@@ -145,6 +146,10 @@ def run_vnncomp_instance(args) -> None:
         def _verify(tier, budget):
             cfg, dual_cfg = build_vnncomp_bab_config(args.config, llm_backend=args.llm_backend, llm_model=args.llm_model,
                                                        llm_timeout=args.llm_timeout, solver_tier=tier)
+            cfg.child_n_iters = args.child_n_iters
+            cfg.root_warm_n_iters = args.root_warm_n_iters
+            cfg.frontier_mem_safety = args.frontier_mem_safety
+            dual_cfg.stop_when_verified = args.stop_when_verified
             if low_dim:
                 # Low-dim regime (ACAS Xu-style): bisect the input domain and recompute
                 # every child's intermediate bounds on its own sub-box. Neuron splits and
@@ -158,9 +163,15 @@ def run_vnncomp_instance(args) -> None:
                 cfg.intermediate_refine = "none"
                 cfg.frontier_cap = 0
             clear_violation_check_module_cache()
-            return verify_bab_batched(net, solver_factory=TorchLPSolver, config=cfg,
-                                      max_batch_size=args.max_batch_size, time_budget_s=max(1.0, budget),
-                                      dual_config=dual_cfg)
+            res = verify_bab_batched(net, solver_factory=TorchLPSolver, config=cfg,
+                                     max_batch_size=args.max_batch_size, time_budget_s=max(1.0, budget),
+                                     dual_config=dual_cfg)
+            summary = {key: res.metadata[key] for key in (
+                "nodes", "resolved_by", "reason", "max_wave_lanes", "multi_split_k_used",
+                "peak_cuda_allocated_bytes", "oom_failures", "oom_retries",
+            ) if key in res.metadata}
+            print(f"[bab] tier={tier} status={res.status.name} {summary}", file=sys.stderr, flush=True)
+            return res
 
         if args.solver_tier == "auto":
             if low_dim:
@@ -212,7 +223,7 @@ def main() -> int:
     ap.add_argument("vnnlib")
     ap.add_argument("output")
     ap.add_argument("timeout", type=float)
-    ap.add_argument("--config", default="gain", choices=["fsb", "babsr", "gain", "gain+llm"])
+    ap.add_argument("--config", default="gain", choices=["fsb", "babsr", "gain", "gain+llm", *VNNCOMP_CLIMB_PRESETS])
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                     choices=["cpu", "cuda"])
     ap.add_argument("--dtype", default="float32", choices=["float32", "float64"])
@@ -229,6 +240,16 @@ def main() -> int:
     ap.add_argument("--solver-tier", default="auto",
                     choices=["auto", "lp", "dual", "dual_alpha", "dual_alpha_eta"],
                     help="'auto' = cheap one-shot 'dual' bound, then escalate to 'dual_alpha_eta'")
+    ap.add_argument("--frontier-mem-safety", type=float, default=0.0,
+                    help="CUDA memory fraction for the BaB memory planner, which sizes K from "
+                         "measured per-lane bytes and halves K after an OOM; 0 disables it")
+    ap.add_argument("--child-n-iters", type=int, default=0,
+                    help="alpha/eta iterations on all-child BaB batches; 0 uses the tier's n_iters")
+    ap.add_argument("--root-warm-n-iters", type=int, default=0,
+                    help="alpha/eta iterations when the root re-solve resumes from the root "
+                         "presolve; 0 uses the tier's n_iters")
+    ap.add_argument("--stop-when-verified", action="store_true",
+                    help="stop alpha/eta optimization once every lane is certified")
     ap.add_argument("--input-split-dims", type=int, default=10,
                     help="input dimension threshold at or below which BaB switches to "
                          "input-domain splitting with full per-node bound recomputation "
@@ -238,6 +259,11 @@ def main() -> int:
         ap.error("timeout must be greater than zero")
     if args.margin < 0:
         ap.error("--margin must be non-negative")
+    if args.config in VNNCOMP_CLIMB_PRESETS:
+        # CLIMB certificates come from the optimized alpha/eta tier only.
+        if args.solver_tier not in ("auto", "dual_alpha_eta"):
+            ap.error(f"--config {args.config} requires --solver-tier auto or dual_alpha_eta")
+        args.solver_tier = "dual_alpha_eta"
     try:
         run_vnncomp_instance(args)
     except BaseException:

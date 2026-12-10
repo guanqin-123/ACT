@@ -392,7 +392,21 @@ def _solve_dual_batch(
     is_child_batch = (
         bool((batch.depths > 0).all().item()) if batch.depths.numel() else False
     )
-    child_n_iters = int(config.child_n_iters)
+    n_iters = dual_config.n_iters
+    if optimize and is_child_batch and config.child_n_iters > 0:
+        n_iters = config.child_n_iters
+    elif (
+        optimize
+        and not is_child_batch
+        and config.root_warm_n_iters > 0
+        and dual_config.incremental_start_enabled
+        and batch.incremental_alpha is not None
+        and batch.warm_state_present is not None
+        and bool(batch.warm_state_present.all())
+    ):
+        # Root lanes warm-started from the root presolve resume an optimization
+        # that already ran its full budget.
+        n_iters = config.root_warm_n_iters
     remaining_cap = _remaining_cap()
     if remaining_cap is not None and remaining_cap <= 0.0:
         raise TimeoutError("BaB dual batch time cap exhausted before solving")
@@ -406,11 +420,7 @@ def _solve_dual_batch(
     capped_dual_config = replace(
         dual_config,
         max_time=max_time,
-        n_iters=(
-            child_n_iters
-            if optimize and is_child_batch and child_n_iters > 0
-            else dual_config.n_iters
-        ),
+        n_iters=n_iters,
     )
     memory_enabled = batched_bounds.lb.device.type == "cuda" and config.frontier_mem_safety > 0
     if memory_enabled and capped_dual_config.per_class_alpha:
@@ -638,6 +648,7 @@ def verify_bab_batched(
             any_retired_terminal=any_retired_terminal,
         )
         meta["bounding_top_k_effective"] = int(getattr(pool, "k", 0))
+        meta["max_wave_lanes"] = max_k_seen
         if _witness_residual_branching_active(config):
             meta["witness_residual_fallback_count"] = int(getattr(brancher, "fallback_count", 0))
             meta["witness_residual_diff_from_babsr_count"] = int(

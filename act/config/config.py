@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from importlib import import_module
 import math
 from pathlib import Path
@@ -42,6 +42,7 @@ VALID_CLIMB_CORE_SOURCES: Final[tuple[str, ...]] = ("replay", "mask", "mask+chec
 VALID_CLIMB_RELATIONS: Final[tuple[str, ...]] = ("off", "cores", "cores+bound")
 VALID_CLIMB_MERGE_GUARDS: Final[tuple[str, ...]] = ("undo", "revision")
 VALID_CLIMB_FOLDS: Final[tuple[str, ...]] = ("off", "columns")
+VNNCOMP_CLIMB_PRESETS: Final[tuple[str, ...]] = ("climb_plain", "climb_tensor")
 # BaB subproblem-pool selection strategies (``--bab-bounding``).
 #
 #   value                | pool class          | order function                       | --bab-top-k | reference
@@ -326,6 +327,10 @@ class BaBConfig:
     """Alpha/eta iterations for optimized all-child batches. 0 uses
     ``DualConfig.n_iters`` on every batch."""
 
+    root_warm_n_iters: int = 0
+    """Alpha/eta iterations for a root batch warm-started from the root presolve.
+    0 uses ``DualConfig.n_iters``."""
+
     auto_batch_safety: float = 0.55
     """Fraction of GPU memory the auto batch sizer (max_batch_size='auto') may
     target; lowered on a shared GPU. The sizer also never exceeds 90% of the
@@ -452,6 +457,10 @@ class BaBConfig:
         if self.child_n_iters < 0:
             raise ConfigError(
                 f"child_n_iters must be non-negative, got {self.child_n_iters}"
+            )
+        if self.root_warm_n_iters < 0:
+            raise ConfigError(
+                f"root_warm_n_iters must be non-negative, got {self.root_warm_n_iters}"
             )
         if self.top_k > 0 and self.bounding in TOP_K_INCOMPATIBLE_BOUNDINGS:
             raise ConfigError(
@@ -873,8 +882,12 @@ def build_vnncomp_bab_config(
 ) -> tuple[BaBConfig, DualConfig]:
     """BaBConfig for real VNNLIB instances (the VNN-COMP runner profile):
     ``fsb``/``babsr`` keep single-neuron splits, ``gain``/``gain+llm`` use joint-split
-    depth, and only ``gain+llm`` enables the LLM probe."""
-    branching_method = config_label if config_label in ("fsb", "babsr") else "gain"
+    depth, ``climb_plain`` and ``climb_tensor`` apply that backend preset over ``babsr``
+    (keeping the requested solver tier), and only ``gain+llm`` enables the LLM probe."""
+    branching_method = (
+        "babsr" if config_label in VNNCOMP_CLIMB_PRESETS
+        else config_label if config_label in ("fsb", "babsr") else "gain"
+    )
     common: dict[str, Any] = dict(
         solver_tier=solver_tier,
         branching_method=branching_method,
@@ -896,6 +909,10 @@ def build_vnncomp_bab_config(
         incremental_start_enabled=True,
         per_class_alpha=True,
     )
+    if config_label in VNNCOMP_CLIMB_PRESETS:
+        preset = load_bab_preset(config_label)
+        preset.pop("solver_tier", None)
+        return replace(BaBConfig(**common), **preset), dual_cfg
     if config_label != "gain+llm":
         return BaBConfig(**common), dual_cfg
     cfg = BaBConfig(

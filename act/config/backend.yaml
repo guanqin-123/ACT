@@ -359,6 +359,7 @@ backend:
     per_subproblem_refine_rows_cap: 64    # max refined neurons per layer per batch (widest first)
     presolve_time_fraction: 0.0           # root time window in [0, 1] of timeout, from BaB entry (0 = remaining timeout)
     child_n_iters: 0                      # alpha/eta iterations on optimized all-child batches (0 = dual.n_iters)
+    root_warm_n_iters: 0                  # alpha/eta iterations on a presolve-warm-started root batch (0 = dual.n_iters)
 
     # Automatic BaB batch sizing. Used only when verify_bab_batched is called with
     # max_batch_size="auto"; bab_max_batch_size accepts a positive integer or auto.

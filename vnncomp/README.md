@@ -111,6 +111,7 @@ Three evidence scopes must remain distinct:
 | Nonlinear ACC (`adaptive_cruise_control_non_linear_2026`) | Checked | Branch category soundness run passed. Polynomial terms become extra model outputs. Properties have 38 or 62 queries with 2/4/5/7 output rows, padded into one model (2026-11-14). Interval with the concrete center check: instances 1 and 17 certify all 38 queries (VNN-COMP 2026: unsat); instance 2 (sat) and instance 32 (unsat) stay `UNKNOWN`. The 2026-11-13 deployment verdicts covered query 1 only. |
 | Vision Transformers (`vit_2023`) | Checked | 2026-11-16 on `b0afdc1` plus the issue #141 change, CPU/float64. `pgd_2_3_16` and `ibp_3_3_8` keep their symbolic batch: the converted modules match ONNX Runtime at batch 1 and 3 (max abs difference ≤ 1.5e-6), and `--fuzz --max-instances 4` fuzzes four instances in one batch. `--verify vnnlib --max-instances 1` passed `--validate-soundness` for interval/torchlp, HybridZ TF/torchlp, the HybridZ solver, and dual; Level-2 bound alignment is skipped for this transformer lowering, as before. The ACT net keeps the Q/K/V projections as three `DENSE` layers (previously one `DENSE` and three `SLICE`s); interval output bounds and verdicts equal those of the batch-1 conversion. |
 | Patch-based YOLO (`cctsdb_yolo_2023`) | Checked | The input is rank-1 `[12296]`: an image, the patch position `X[12288]`, `X[12289]` (read only through `Cast` to int64) and the reference box. The 63 x 63 positions give 190 distinct patch masks, one lane each of the static remainder model (input row: 12296 declared values, then 12288 mask values). 2026-11-14, CPU: patch-1 `idx_00559_0` certifies all 190 lanes (unsat); patch-3 `idx_05840_0` falsifies lane 88 (sat, position 1/25), and onnxruntime on the original ONNX gives `Y[0] = 0 <= 0.5` at the written witness inside the box. Both match VNN-COMP 2026 (alpha-beta-CROWN, PyRAT, NNV); the competition runner returns the same. Category run with `--validate-soundness`: counterexample validation passes; bounds validation errors (`Hookable count mismatch`) because the remainder runs one lane per call. |
+| VNN-COMP 2026 ResNets (`cifar100_2024`, `tinyimagenet_2024`, VNNLIB 2.0) | Runner checked | 2026-12-11, GPU (RTX A5000), float32, TF32 off, through `act_run_instance.py`. `--config climb_tensor` and `--config climb_plain` apply those BaB presets over `babsr` on the `dual_alpha_eta` tier; both return `unsat` for `CIFAR100_resnet_medium` `prop_idx_5316` within its 100 s timeout (31 s and 24 s end to end on a shared GPU). The budget options `--frontier-mem-safety`, `--child-n-iters`, `--root-warm-n-iters` and `--stop-when-verified` are off by default; with them off the default `gain` profile is unchanged (CPU float64 A/B suite and 25 default-path cases identical). Per-instance verdicts and times against alpha-beta-CROWN on these benchmarks are not recorded here yet; do not read this row as a solved rate. |
 | Other registered categories, CNN/ViT/recurrent exports | Not established by this record | [The category catalogue](../act/front_end/vnnlib_loader/category_mapping.py) controls discovery, not verified coverage. Add a dated model/property result here before claiming support. |
 
 The deployment investigation also compared 17 cgan/ml4acopf converted models
@@ -175,6 +176,14 @@ inputs through the competition runner:
 ```bash
 python vnncomp/act_run_instance.py <cctsdb>/onnx/patch-3.onnx \
   <cctsdb>/vnnlib/spec_onnx_patch-3_idx_05840_0.vnnlib out.txt 120 --device cpu
+```
+
+A VNN-COMP 2026 ResNet instance with the CLIMB configuration on a GPU:
+
+```bash
+python vnncomp/act_run_instance.py <cifar100_2024>/2.0/onnx/CIFAR100_resnet_medium.onnx \
+  <cifar100_2024>/2.0/vnnlib/CIFAR100_resnet_medium_prop_idx_5316_sidx_6884_eps_0.0039.vnnlib \
+  out.txt 100 --config climb_tensor --device cuda --dtype float32
 ```
 
 [NetFactory](../act/back_end/net_factory.py) contains the
