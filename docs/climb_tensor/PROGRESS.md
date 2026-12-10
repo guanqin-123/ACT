@@ -1785,3 +1785,70 @@ between our waves.
   preset as committed.
 - `climb_ab.py` changed (random MLP device and dtype), so its random nets run on
   CUDA and in float32. CPU dumps are unchanged (gate 4).
+
+## Fixes after the step gates
+
+### Step 0 fix — bab self-test trace schema (`4863ec8`)
+
+Step 0 adds `climb_*` pass counters to every wave-trace row of a CLIMB run.
+Three `python -m act.back_end.bab.bab` self-tests (terminal LP, OOM recovery,
+pre-pop pool) asserted exactly ten fields per row, so the BaB CI workflow
+step `coverage run -p -m act.back_end.bab.bab` failed from `8a7cc9c` on; the
+CLIMB CI subset used by the step gates does not run it. The three checks now
+share `_assert_trace_schema`: the ten base fields are always present, runs
+without CLIMB have no other field, CLIMB runs add only `climb_*` counters.
+
+- `python -m act.back_end.bab.bab` (CPU float64): fails at `062ee25`, passes
+  at `e5a2c18` and after the fix.
+- From step 5 on, every step gate also runs `python -m act.back_end.bab.bab`.
+
+### Step 4 fix — relation samples on a CUDA default device (`a0465fb`)
+
+`climb_relations.root_inputs` drew `torch.rand` with a CPU `torch.Generator`
+but no `device`, so with CUDA as the default device `seed_relations` raised
+`Expected a 'cuda' device type for generator but found 'cpu'` and the
+`climb_tensor` preset could not run on a GPU. All step gates run on CPU, so
+none reached it; a GPU run of the preset on a VNN-COMP 2026 CIFAR100 ResNet
+did. The draw now names the CPU; samples move to the bounds' device as before.
+
+- CPU float64: the `climb_tensor` A/B suite is IDENTICAL to `43f5fad`; the
+  climb self-test passes.
+- GPU float32, CIFAR100_resnet_medium prop_idx_5316: `climb_plain` and
+  `climb_tensor` (relations on) both certify at the root (1 node, 4.8 GiB
+  peak), where `climb_tensor` raised before.
+- On the merged tree (`45f80c8` + fix): climb and bab self-tests pass.
+
+### Regression checks beyond the CLIMB CI subset
+
+- Non-CLIMB default paths: 25 cases (plain `--bab` default with
+  TorchLPSolver, `dual`, the VNN-COMP gain runner profile, `climb_split`,
+  `climb_split_lin` on five CI nets; fixed node cap, no time limit, one
+  frozen copy of the net files) are IDENTICAL between `e5a2c18`, `4863ec8`,
+  `aa1c0a7`, `43f5fad` and `45f80c8`.
+- `python -m act.back_end --generate` draws a fresh random base seed, so the
+  CI net files differ between checkouts; every cross-checkout A/B above was
+  run on byte-identical net files.
+- The four CI workflows `act-bab.yml`, `act-backend-float32.yml`,
+  `act-backend-float64.yml` and `act.config.yml` were replayed step by step
+  (CPU) on `e5a2c18`, on `4863ec8` (steps 0-4 and the step 0 fix) and on
+  `a0465fb` (steps 0-7 and both fixes): all 52 steps return 0 on each.
+
+## Plan section 11 stops and accepted deviations
+
+- Step 7b, "no host read inside a wave": not reached. The existing solver,
+  status and branching code issues about 183 to 2,100 host syncs per bound
+  call; removing them needs DualSolver changes the plan does not name, so
+  only the block Lift moves to the second stream and CUDA graph capture is
+  not attempted (Step 7, Deviations and coverage).
+- Step 6 v2 (weight fold): measured, not built; its precondition holds only
+  on the running example (Step 6).
+- Step 3: on the CI conv net at one threshold, mask cores admit one more core
+  than replay, because the MaxPool backward handler reuses its forward cache
+  only for a matching batch shape (`tf_cnn.py`); verdicts and wave traces are
+  equal, and later comparisons against replay-based bases inherit this
+  difference (Step 3, Step 5).
+- Step 3: nets with products (MUL, MATMUL, ATT_SCORES, ATT_MIX) keep replay,
+  since the zero-cost mask could admit an empty core there (Step 3).
+- Step 4: the exact relation check uses HiGHS MILP on the dense nets; the
+  bundled gurobipy licence has expired, and conv relations are checked by
+  sampling only (Step 4).
