@@ -34,7 +34,7 @@ sys.path.insert(0, str(_REPO))
 
 import torch
 
-from act.config.config import VNNCOMP_CLIMB_PRESETS
+from act.config.config import VALID_CLIMB_RELATIONS, VNNCOMP_CLIMB_PRESETS
 from act.util.device_manager import initialize_device
 
 
@@ -150,6 +150,8 @@ def run_vnncomp_instance(args) -> None:
             cfg.root_warm_n_iters = args.root_warm_n_iters
             cfg.frontier_mem_safety = args.frontier_mem_safety
             dual_cfg.stop_when_verified = args.stop_when_verified
+            if args.climb_relations is not None:
+                cfg.climb_relations = args.climb_relations
             if low_dim:
                 # Low-dim regime (ACAS Xu-style): bisect the input domain and recompute
                 # every child's intermediate bounds on its own sub-box. Neuron splits and
@@ -248,6 +250,10 @@ def main() -> int:
     ap.add_argument("--root-warm-n-iters", type=int, default=0,
                     help="alpha/eta iterations when the root re-solve resumes from the root "
                          "presolve; 0 uses the tier's n_iters")
+    ap.add_argument("--climb-relations", choices=VALID_CLIMB_RELATIONS,
+                    help="CLIMB relation cache: root-proved orderings between unstable ReLUs of one "
+                         "layer, used as cores and/or as a lambda term in every bound; only with a "
+                         "CLIMB --config; default keeps that configuration's setting")
     ap.add_argument("--stop-when-verified", action="store_true",
                     help="stop alpha/eta optimization once every lane is certified")
     ap.add_argument("--input-split-dims", type=int, default=10,
@@ -259,6 +265,8 @@ def main() -> int:
         ap.error("timeout must be greater than zero")
     if args.margin < 0:
         ap.error("--margin must be non-negative")
+    if args.climb_relations is not None and args.config not in VNNCOMP_CLIMB_PRESETS:
+        ap.error("--climb-relations requires --config " + " or ".join(VNNCOMP_CLIMB_PRESETS))
     if args.config in VNNCOMP_CLIMB_PRESETS:
         # CLIMB certificates come from the optimized alpha/eta tier only.
         if args.solver_tier not in ("auto", "dual_alpha_eta"):
