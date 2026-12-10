@@ -120,7 +120,7 @@ def root_inputs(box: Bounds, count: int, seed: int) -> torch.Tensor:
     """The box center and ``count`` uniform inputs, from a local generator."""
     generator = torch.Generator().manual_seed(seed)
     lb, ub = box.lb.cpu(), box.ub.cpu()
-    uniform = torch.rand((count, *lb.shape[1:]), generator=generator, dtype=lb.dtype)
+    uniform = torch.rand((count, *lb.shape[1:]), generator=generator, dtype=lb.dtype, device="cpu")
     samples = torch.cat(((lb + ub) / 2, lb + (ub - lb) * uniform))
     return samples.to(box.lb.device)
 
