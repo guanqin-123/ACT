@@ -51,6 +51,7 @@ from act.front_end.specs import OutKind, OutputSpec
 from act.util.device_manager import get_default_device, get_default_dtype
 
 if TYPE_CHECKING:
+    from act.back_end.bab.frontier_fold import ColumnFold
     from act.back_end.solver.solver_torchlp import TerminalResult
 
 
@@ -273,6 +274,13 @@ class ClimbMetrics:
     relation_cores: int = 0
     # Root relation search counts; absent unless climb_relations is on.
     relation_stats: Optional[Dict[str, int | float]] = None
+    # Fold counts; absent unless climb_fold is on.
+    fold_enabled: bool = False
+    fold_events: int = 0
+    fold_columns: int = 0
+    fold_core_rows: int = 0
+    fold_core_literals: int = 0
+    fold_legacy_waves: int = 0
     library: Optional[CoreLibrary] = None
 
     def observe_frontier(self, pending_plus_active_rows: int) -> None:
@@ -335,6 +343,13 @@ class ClimbMetrics:
             "climb_merge_literals": self.merge_literals,
             **({**self.relation_stats, "climb_relation_cores": self.relation_cores}
                if self.relation_stats is not None else {}),
+            **({
+                "climb_fold_events": self.fold_events,
+                "climb_fold_columns": self.fold_columns,
+                "climb_fold_core_rows": self.fold_core_rows,
+                "climb_fold_core_literals": self.fold_core_literals,
+                "climb_fold_legacy_waves": self.fold_legacy_waves,
+            } if self.fold_enabled else {}),
         }
 
 
@@ -1418,6 +1433,9 @@ def validate_climb_config(config: BaBConfig) -> None:
         raise ConfigError("climb_tensor_merge requires climb_tensor_frontier")
     if config.climb_merge_guard == "revision" and not config.climb_tensor_merge:
         raise ConfigError("climb_merge_guard='revision' requires climb_tensor_merge")
+    if config.climb_fold != "off" and (not config.climb_tensor_frontier or config.climb_complement_bounding):
+        # Complement probes are rows outside the frontier: they need not contain the plan row.
+        raise ConfigError("climb_fold requires climb_tensor_frontier and no climb_complement_bounding")
     if config.climb_tensor_frontier and (
         not config.climb_enabled or config.root_bounds_reuse != "plain"
     ):
@@ -1523,6 +1541,9 @@ class ClimbSession:
         self._relation_mode = config.climb_relations
         self._relation_cap = config.climb_relation_pairs_cap
         self._relations: Optional[RelationTerm] = None
+        self._fold_enabled = config.climb_fold == "columns"
+        self._fold: Optional[ColumnFold] = None
+        self.metrics.fold_enabled = self._fold_enabled
 
     @classmethod
     def from_config(
@@ -1549,6 +1570,34 @@ class ClimbSession:
         if not self._presplit_propagation_enabled:
             self._merge(pool)  # The deferred pre-split merge runs on this propagation.
         self.metrics.observe_frontier(len(pool))
+
+    @torch.profiler.record_function("climb::fold")
+    def fold(
+        self, pool: TopKBounding, root_bounds: Optional[Dict[int, Bounds]],
+    ) -> Optional[Dict[int, Bounds]]:
+        """Fold the pending rows' uniform columns at wave start; return the root bounds to read."""
+        if not self._fold_enabled or root_bounds is None:
+            return root_bounds
+        from act.back_end.bab.frontier_fold import ColumnFold
+        from act.back_end.bab.frontier_pool import SlabTopKBounding
+
+        if not isinstance(pool, SlabTopKBounding) or pool.slab is None:
+            # Rows outside the slab still inherit the plan row; only new folds stop.
+            self.metrics.fold_legacy_waves += 1
+            return root_bounds
+        if self._fold is None:
+            self._fold = ColumnFold(pool.slab.plan)
+        assert self._fold.plan is pool.slab.plan, "CLIMB invariant violated: fold plan changed"
+        new = self._fold.apply(pool.slab, pool.slots)
+        if new is None:
+            return root_bounds
+        self.metrics.fold_events += 1
+        self.metrics.fold_columns += int(new.sum())
+        return self._fold.clamp_root(root_bounds, new)
+
+    @property
+    def plan_fold(self) -> Optional[ColumnFold]:
+        return self._fold
 
     @torch.profiler.record_function("climb::relations")
     def seed_relations(
@@ -1609,7 +1658,15 @@ class ClimbSession:
         return rows[:, :packed.shape[1]]
 
     def _insert_cores(self, rows: torch.Tensor, *, suppress_complements: bool = False) -> int:
-        """Insert cores; any core not considered before arms one frontier merge."""
+        """Insert cores; any core not considered before arms one frontier merge.
+
+        After a fold every bound reads the clamped root, so a core holds on its
+        region only together with the plan row: it is stored as c plus m.
+        """
+        if self._fold is not None and self._fold.version:
+            rows, added = self._fold.extend(rows)
+            self.metrics.fold_core_rows += rows.shape[0]
+            self.metrics.fold_core_literals += added
         resolved = self.library.resolved
         self._consider_cores(rows)
         inserted = self.library.insert(rows, suppress_complements=suppress_complements)
@@ -2582,6 +2639,78 @@ if __name__ == "__main__":
         )) and slab.nfree == before[3]
         assert row_sets(frontier, rolled.codec) == {(1, 2), (-1, 2), (3, 4)}
 
+    def _check_fold(frontier_rows: Callable[..., SubproblemBatch], merge_fixture: Callable[..., ClimbSession],
+                    merge_config: BaBConfig) -> None:
+        """Fold: uniform columns join m once, the root is clamped, cores gain m, Lift is unchanged."""
+        from act.back_end.bab.frontier import FrontierShape, TensorFrontier
+        from act.back_end.bab.frontier_columns import ColumnPlan
+        from act.back_end.bab.frontier_lift import CoreTensor
+        from act.back_end.bab.frontier_pool import SlabTopKBounding
+
+        fold_config = replace(merge_config, climb_merge_enabled=False, climb_tensor_frontier=True,
+                              climb_tensor_lift=True, climb_fold="columns")
+        for invalid in (replace(fold_config, climb_tensor_frontier=False, climb_tensor_lift=False),
+                        replace(fold_config, climb_complement_bounding=True)):
+            try:
+                validate_climb_config(invalid)
+            except ConfigError:
+                pass
+            else:
+                raise AssertionError("climb_fold accepted rows outside the frontier")
+        session = merge_fixture(fold_config)
+        rows = frontier_rows([[1, -2, 3], [1, -2, -3], [1, -2]])
+        unit = rows.lb.new_ones(1, 6)
+        root = {2: Bounds(-unit, unit)}
+        plan = ColumnPlan.build(session.codec, root)
+        slab = TensorFrontier(plan, rows.select(torch.zeros(1, dtype=torch.long)), FrontierShape(4, 1, 1, True), 16)
+        planner: Any = SimpleNamespace(active=True)
+        frontier = SlabTopKBounding(TopKBounding(), slab, planner, search_limit=16,
+                                    revision=lambda: session.library.revision)
+        frontier.push(rows)
+        folded = session.fold(frontier, root)
+        assert folded is not None and folded is not root
+        assert folded[2].lb.tolist() == [[0., -1., -1., -1., -1., -1.]]
+        assert folded[2].ub.tolist() == [[1., 0., 1., 1., 1., 1.]]
+        assert torch.equal(root[2].lb, -unit), "the fold rewrote the caller's root bounds"
+        fold = session.plan_fold
+        assert fold is not None and fold.version == 1 and fold.literals.tolist() == [1, -2]
+        assert session.fold(frontier, folded) is folded and fold.version == 1
+        assert session.metrics.metadata()["climb_fold_columns"] == 2
+        # Cores read after the fold hold only with m.
+        session._insert_cores(torch.tensor([[3, 0], [-2, 4]]))
+        assert {tuple(sorted(row[row != 0].tolist())) for row in session.library.pack(torch.device("cpu"))} == {
+            (-2, 1, 3), (-2, 1, 4)}
+        assert session.metrics.fold_core_rows == 2 and session.metrics.fold_core_literals == 3
+        try:
+            session._insert_cores(torch.tensor([[-1, 5]]))
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("a core opposing the plan row was admitted")
+        # Lift on rows that contain m: masking the plan columns changes no write or discharge.
+        generator = torch.Generator().manual_seed(6)
+        signs = torch.zeros((64, plan.padded_width), dtype=torch.int8)
+        signs[:, 2:6] = torch.randint(-1, 2, (64, 4), generator=generator, dtype=torch.int8)
+        signs[:, :2] = fold.m[:2]
+        library = CoreLibrary(64)
+        # Two cores agree with m, two oppose it (never applicable, dropped), one avoids it.
+        library.insert(torch.tensor([[1, 3, 4], [-2, -3, 5], [2, 6, 0], [-1, -4, 0], [3, -5, 6]]))
+        stale = torch.ones(64, dtype=torch.bool)
+        plain = CoreTensor.build(library, plan).close(signs, stale, 2)
+        assert int((~plain[1]).sum()) and bool(((plain[0] != signs) & plain[1][:, None]).any())
+        masked = CoreTensor.build(library, plan, fold)
+        assert masked.plan_version == 1 and len(masked.C) == 3 and bool((masked.C[:, :2] == 0).all())
+        closed, alive = masked.close(signs.masked_fill(fold.folded, 0), stale, 2)
+        assert torch.equal(torch.where(fold.folded, signs, closed), plain[0]) and torch.equal(alive, plain[1])
+        # I3: a live row that disagrees with m on a plan column is a broken invariant.
+        slab.S[frontier.slots[0], 0] = -1
+        try:
+            session.fold(frontier, folded)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("a row disagreeing with the plan row passed I3")
+
     def _check_core_mask_operand_boxes() -> None:
         """A phase read through a bilinear operand box is not free, so replay keeps it."""
         from act.back_end.net_factory import _lt_assert_le, _lt_input
@@ -3067,6 +3196,7 @@ if __name__ == "__main__":
         assert rolled._merge_armed and rolled.metrics.merged_pairs == 0
         assert not rolled._bounded_unresolved and row_sets(rolled_pool, rolled.codec) == {(1, 2), (-1, 2)}
         _check_slab_merge(frontier_rows, merge_fixture, row_sets, merge_config)
+        _check_fold(frontier_rows, merge_fixture, merge_config)
         # The total gate stops merge; the pre-split gate only defers it to pre-bound.
         for total, presplit, merged_at_split, merged_at_pop in (
             (False, True, 0, 0), (False, False, 0, 0), (True, True, 1, 1), (True, False, 0, 1),

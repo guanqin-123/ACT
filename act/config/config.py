@@ -41,6 +41,7 @@ VALID_ROOT_BOUNDS_REUSE: Final[tuple[str, ...]] = (
 VALID_CLIMB_CORE_SOURCES: Final[tuple[str, ...]] = ("replay", "mask", "mask+check")
 VALID_CLIMB_RELATIONS: Final[tuple[str, ...]] = ("off", "cores", "cores+bound")
 VALID_CLIMB_MERGE_GUARDS: Final[tuple[str, ...]] = ("undo", "revision")
+VALID_CLIMB_FOLDS: Final[tuple[str, ...]] = ("off", "columns")
 # BaB subproblem-pool selection strategies (``--bab-bounding``).
 #
 #   value                | pool class          | order function                       | --bab-top-k | reference
@@ -211,6 +212,11 @@ class BaBConfig:
     """Pairs allowed to merge: 'undo' refuses a union that rebuilds a bounded unresolved row
     unless propagation restricted a side since; 'revision' requires that the core revision
     grew since either row last changed (requires climb_tensor_merge)."""
+    climb_fold: str = "off"
+    """'columns': at each wave start, columns on which every live row has the same nonzero
+    sign join the plan row m; the root bounds of those neurons are clamped once, Lift ignores
+    them, and a core read afterwards is stored as c plus m. Requires climb_tensor_frontier and
+    no climb_complement_bounding."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True
@@ -393,6 +399,10 @@ class BaBConfig:
             raise ConfigError(
                 f"Invalid climb_merge_guard {self.climb_merge_guard!r}; "
                 f"expected {VALID_CLIMB_MERGE_GUARDS}"
+            )
+        if self.climb_fold not in VALID_CLIMB_FOLDS:
+            raise ConfigError(
+                f"Invalid climb_fold {self.climb_fold!r}; expected {VALID_CLIMB_FOLDS}"
             )
         if self.top_k < 0:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")

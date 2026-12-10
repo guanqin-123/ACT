@@ -137,6 +137,36 @@ def _check_running_example() -> None:
             assert result.status is VerifyStatus.CERTIFIED
             assert rows == expected_rows
 
+    # Fold (v1): the frontier's last row z5+ z6+ fixes both columns of the last layer.
+    folds: list[tuple[list[int], dict[int, Bounds]]] = []
+    fold = ClimbSession.fold
+
+    def observe_fold(session: ClimbSession, pool, root_bounds):
+        out = fold(session, pool, root_bounds)
+        if out is not root_bounds:
+            assert session.plan_fold is not None and out is not None
+            folds.append((session.plan_fold.literals.tolist(), out))
+        return out
+
+    first_neuron = 1
+    with (
+        patch.object(BaBSRBranching, "compute_scores", scripted_scores),
+        patch.object(ClimbSession, "fold", observe_fold),
+    ):
+        result = verify_bab_batched(net, DualSolver, BaBConfig(**load_bab_preset("climb_tensor")),
+                                    max_batch_size=4, dual_config=DualConfig())
+    assert result.metadata is not None
+    for literals, bounds in folds:
+        names = [f"z{abs(code)}{'+' if code > 0 else '-'}" for code in literals]
+        print(f"Fold: plan row {names}; root z5 {bounds[last_relu].lb.flatten()[0].item():g}.."
+              f"{bounds[last_relu].ub.flatten()[0].item():g}, z6 {bounds[last_relu].lb.flatten()[1].item():g}.."
+              f"{bounds[last_relu].ub.flatten()[1].item():g}")
+    print(f"climb_tensor (fold columns), z6 first: {result.status.name}; main bound rows "
+          f"{result.metadata['climb_main_bound_row_passes']}; cores read after a fold "
+          f"{result.metadata['climb_fold_core_rows']}")
+    assert result.status is VerifyStatus.CERTIFIED
+    assert [literals for literals, _ in folds] == [[5, 6]]
+
 
 if __name__ == "__main__":
     _check_running_example()

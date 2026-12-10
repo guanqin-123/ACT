@@ -1271,3 +1271,218 @@ run in this step.
   the Step 3 reason above.
 - `frontier_pool.py` is 315 non-blank, non-comment lines (about 290 before this
   step); splitting it is left for a separate change.
+
+## Step 6 — Fold (plan columns, v1)
+
+`climb_fold` (`off` default, `columns`) is a new `BaBConfig` field; it requires
+`climb_tensor_frontier` and no `climb_complement_bounding` (complement probes are
+rows outside the frontier and need not contain the plan row). `climb_tensor` now
+sets `climb_fold: "columns"`; no other preset changed. `weights` (v2) is not
+implemented: the measurement below shows its precondition met only on the running
+example.
+
+- `frontier_fold.py` (new): `ColumnFold` holds the plan row `m` (int8 over the
+  slab columns, 0 = not folded), `version` (the plan version) and the folded
+  literals. `apply` runs one reduction over the pending slab rows at wave start:
+  it asserts I3 (every live row agrees with `m` on its columns) and folds the
+  columns where min S = max S != 0. `clamp_root` clamps the newly folded neurons
+  once in the shared root bounds (+1: l = max(l, 0); -1: u = min(u, 0)) on a copy.
+  `extend` turns a signed literal row c into c ∪ m and asserts it does not oppose m.
+- `climb.py`: `ClimbSession.fold(pool, root_bounds)` (profiler range
+  `climb::fold`) returns the root bounds every later solve reads. `_insert_cores`
+  stores every core inserted after a fold as c ∪ m (section 10 Q3 default), for
+  each source (mask, replay, forward-only, terminal). `validate_climb_config`
+  checks the new field. Fold counters (`climb_fold_events`, `climb_fold_columns`,
+  `climb_fold_core_rows`, `climb_fold_core_literals`, `climb_fold_legacy_waves`)
+  appear in metadata only when the flag is on. The new self-test `_check_fold`
+  covers the paths below.
+- `frontier_lift.py`: plan columns leave the matching. `CoreTensor.build` drops
+  cores that oppose `m` (they meet a conflict in every row) and zeroes the plan
+  columns of the others; Lift matches on rows with the plan columns masked and
+  restores them. Under I3 this gives the same discharges and writes as unmasked
+  matching. The layer-usage receipt keeps the unmasked core columns (`used`), so
+  the legacy adapter schema does not change. The snapshot is rebuilt when the plan
+  version changes.
+- `bab.py`: one line. After `before_pop` (Lift, merge), `node_root_fwd =
+  climb.fold(pool, node_root_fwd)`; the wave's solves read the returned bounds.
+- `climb_running.py`: the running example also runs `climb_tensor` (fold on),
+  branching z6 first, and asserts the plan row.
+- `config.py`, `backend.yaml`: the field, `VALID_CLIMB_FOLDS`, the YAML default
+  and the preset entry.
+
+Effects on the bound. Every row already clamps its split neurons
+(`_clamp_phases`), so for live rows (all of which contain m) the clamped root
+gives bitwise the same per-row bounds. η of folded columns is kept, as the plan
+asks. What changes is the core mask. In plain mode the mask prices literals
+against the shared root intervals, so after the clamp a folded neuron is
+root-stable and its literal often costs nothing. The mask drops it, which is sound
+only on R(m), so the core is stored as c ∪ m. Without the extension such a core
+would be stored too general.
+
+Merge cannot reopen a plan column: every live row agrees with m there, so no two
+rows are opposed on it. Branch copies m, Lift only fills zeros, and I3 is
+asserted at every wave start.
+
+### CPU float64 gate
+
+Artifacts are under `/home/guanqin/data/climb-bench/` (`ab/step6_*`, `logs/`,
+`ci_step6/`, `defpath_step6_*`); the gate script is
+`/tmp/ulw-climb-run.uDU8GZ/gate6.sh`.
+
+```bash
+root=/home/guanqin/Downloads/ACT
+tmp=/tmp/ulw-climb-run.uDU8GZ
+data=/home/guanqin/data/climb-bench; ab=$data/ab
+py=/home/guanqin/envs/act-py312/bin/python
+cpu() {
+  env CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+    taskset -c 0-3 "$py" "$@"
+}
+run() { cpu -m act.back_end.bab.climb_ab run --device cpu --dtype float64 "$@"; }
+run --out $ab/step6_off --config climb_tensor --set climb_fold=off
+run --out $ab/step6_on --config climb_tensor
+run --out $ab/step6_merge_off --config climb_tensor --set climb_merge_enabled=true --set climb_fold=off
+run --out $ab/step6_merge_on --config climb_tensor --set climb_merge_enabled=true
+run --out $ab/step6_default
+IG="--ignore climb_core_literals_retained --ignore climb_cost_deleted_literals --ignore climb_cores_resolved --ignore climb_cores_covering_resolved"
+cpu -m act.back_end.bab.climb_ab compare $root/.omo/climb-bench/ab/step5_tensor_nomerge $ab/step6_off
+cpu -m act.back_end.bab.climb_ab compare $root/.omo/climb-bench/ab/step5_on $ab/step6_merge_off
+cpu -m act.back_end.bab.climb_ab compare $ab/step6_off $ab/step6_on $IG
+cpu -m act.back_end.bab.climb_ab compare $ab/step6_merge_off $ab/step6_merge_on $IG
+cpu -m act.back_end.bab.climb_ab compare $ab/step0_ref2 $ab/step6_default
+cpu $tmp/step6_corecheck.py $root            # 8.3, every core read after a fold
+cpu -m act.back_end.bab.climb_running
+cpu -m act.back_end.bab.climb
+cpu -m act.back_end.bab.bab
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash $tmp/ci_climb.sh $root $data/ci_step6
+# default paths, aa1c0a7 (clean worktree) vs this tree, frozen nets
+$py -I $tmp/defpath.py run --act-root /home/guanqin/Downloads/ACT-bisect --nets-dir $tmp/nets_fixed --out $data/defpath_step6_prev
+$py -I $tmp/defpath.py run --act-root $root --nets-dir $tmp/nets_fixed --out $data/defpath_step6_mine
+$py -I $tmp/defpath.py compare $data/defpath_step6_prev $data/defpath_step6_mine
+```
+
+1. **Sampled check (8.3) of every core read after a fold.** The
+   `climb_tensor` A/B suite (27 runs) records every core stored as c ∪ m. Each net
+   gets 100,001 root inputs (box centre plus 1e5 uniform), concrete
+   pre-activations and the property. Result: 18 cores read after a fold in 7 runs,
+   316,940 samples inside them (at least 3,107 per core on the running example),
+   **0 violations**. As information, the samples in R(c) outside R(m) (434,743)
+   contain no unsafe input either. On this suite m was not needed by any sampled
+   counterexample, but it is required by the argument above.
+   Log: `logs/step6_corecheck.log`.
+2. **Verdict equality, fold off vs on** (`step6_off` → `step6_on`): 27/27
+   verdicts equal (17 CERTIFIED / 5 FALSIFIED / 5 UNKNOWN), and bounds and wave
+   traces are bitwise equal on all 27 runs. With the four core-literal counters
+   ignored, compare prints **IDENTICAL**. In 7 runs the mask retains fewer literals
+   (189 → 161 over the suite) and resolution counts change, because cores now
+   carry m. With merge on (`step6_merge_off` → `step6_merge_on`) the result is the
+   same: 27/27 verdicts and traces equal, **IDENTICAL** with the same four counters
+   ignored.
+3. **Flag off equals the previous step:** `step5_tensor_nomerge` vs `step6_off`
+   **IDENTICAL**; `step5_on` (merge) vs `step6_merge_off` **IDENTICAL**.
+4. **Default suite** vs `step0_ref2` (the e5a2c18 reference): **IDENTICAL**
+   (81 runs; the `B only` trace counters are the ones added after that reference).
+5. **Running example (8.1).** Branching z6 first, `climb_tensor` folds once with
+   2 live rows: plan row **[z5+, z6+]**, root z5 ∈ [0, 2], z6 ∈ [0, 3]
+   (from [−2, 2] and [−1, 3]); CERTIFIED, 5 main bound rows, 2 cores read after
+   the fold. The deck's f = 4 − r3 − r4 and its fourth pass come from the v2
+   weight fold, which is not implemented. The other 8.1 checks are unchanged.
+6. **Self-tests.** `python -m act.back_end.bab.climb` exits 0 with `_check_fold`:
+   - config validation;
+   - two uniform columns folded once, the root clamped on a copy, a second call a
+     no-op;
+   - cores stored with m, and a core opposing m rejected;
+   - masked and unmasked Lift equal on 64 rows that contain m: 18 discharges and
+     40 writes, two opposing cores dropped;
+   - an I3 violation asserts.
+
+   `python -m act.back_end.bab.bab` exits 0.
+7. **CLIMB CI**, all `rc=0`:
+
+```text
+CI parity rc=0 4.7s
+CI climb_selftest rc=0 13.9s
+CI climb_mlp rc=0 192.4s
+CI climb_mlp_nocoarsen rc=0 18.1s
+CI reuse_climb rc=0 4.7s
+CI reuse_climb_refined rc=0 4.3s
+CI reuse_climb_split rc=0 4.4s
+CI reuse_climb_split_lin rc=0 4.6s
+CI_CLIMB_DONE
+```
+
+8. **Default paths** (25 cases, `aa1c0a7` clean worktree vs this tree, frozen
+   nets): **IDENTICAL**.
+
+### How often columns become uniform
+
+Folded columns per run on the A/B suite (`climb_tensor`, 27 runs), from
+`logs/step6_foldlayers.log`:
+
+| Run | Verdict | Folded / unstable per layer | Fold events | Live rows at the fold |
+|---|---|---|---:|---|
+| Random 47 v0 | CERTIFIED | L7 1/6 | 1 | 4 |
+| Random 71 v0 | CERTIFIED | L3 1/8, L5 3/7 | 2 | 2, 2 |
+| Random 71 v1 | UNKNOWN | L5 1/7 | 1 | 6 |
+| Random 71 v2 | CERTIFIED | L5 1/7 | 1 | 2 |
+| CI conv v0 | CERTIFIED | L13 2/64 (of 936) | 1 | 2 |
+| Running example v0 | CERTIFIED | L7 2/2 | 1 | 2 |
+| Running example v2 | CERTIFIED | L7 2/2 | 1 | 2 |
+| Other 20 runs | | 0 | 0 | |
+
+7 of 27 runs fold; 13 columns in total, at most 4 per run; median 0. Folds happen
+when the frontier has narrowed to two to six rows. The last activation layer folds
+completely, which is v2's precondition, only on the running example (2 runs).
+v2 is therefore not built; it needs runs where the frontier stays narrow over a
+whole last layer, for example the FSE suites on GPU.
+
+### CPU measurements (`climb_tensor`, fold off → on)
+
+Rows bounded by kind are unchanged: main 233, ν 260, replay/recheck/complement 0;
+95 waves; 1,464 Adam iterations; Lift discharges 0 at both hooks, 4 unit writes.
+Cores by source are unchanged (74 bound sources, 237 relation cores, 311
+insertions). Literals: mask-retained 189 → 161, plus 34 plan literals added to 18
+cores. CPU host syncs per wave are 0 by the counter. The fold itself reads one
+two-element receipt per wave on the host, which the counter does not cover.
+Peak slab bytes per row are unchanged (16,906 on CI conv): `m` is one int8 row
+of `padded_width` bytes per run plus 8 bytes per folded literal, with no per-row
+field.
+
+Phase CPU time, thread time over the `climb::` ranges, separate runs
+(`step6_timed_{off,columns}`, both IDENTICAL to their untimed twins; logs
+`logs/measure_step6_{off,columns}.log`), milliseconds summed over the suite:
+
+| Range | fold off | fold on |
+|---|---:|---:|
+| Fold | 0.2 | 19.3 |
+| Lift | 139.0 | 135.3 |
+| Bound | 5,599 | 5,514 |
+| ν | 196 | 189 |
+| Core | 255 | 254 |
+| Branch | 52.1 | 51.7 |
+| Pool | 91.7 | 86.2 |
+| Merge | 1.4 | 1.4 |
+
+The fold reduction costs about 0.2 ms per wave on CPU. The other ranges moved
+within run-to-run variation on shared cores. Fold removes no pass and no row
+here, so v1 has no gain on this suite; its use is the c ∪ m soundness bookkeeping
+that v2 and a narrower Lift need. CPU phase times only; no GPU run in this step.
+
+### Deviations and coverage
+
+- **v2 (`weights`) not implemented**: measured first, as the plan asks. Its
+  precondition holds only on the running example.
+- **Plan version and the P1 merge guard.** Stamps still carry the core revision
+  only. A fold changes no row's signs and no row's bound, so it opens no new merge;
+  adding the plan version to P1 is left until a fold changes bounds (v2).
+- **Coverage.** No run both folded and merged (the merging runs, CI conv v1 and
+  Random 71 v1, do not fold with merge on). The "merge never reopens a plan column"
+  property is covered by the I3 assert at every wave start and by construction,
+  not exercised end to end. No run hit the legacy-pool path
+  (`climb_fold_legacy_waves` 0, no slab overflow on CPU) or a terminal-LP core
+  after a fold.
+- **Exact check.** The sampled check covers every core read after a fold.
+  There is no MILP check, because the Gurobi licence here has expired; the HiGHS
+  big-M model of Step 4 is for relation pairs, not core regions.
+- The `climb::fold` range is entered with the flag off as well (0.2 ms over the
+  suite, an early return).

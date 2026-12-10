@@ -21,6 +21,7 @@ from act.back_end.bab.node import SubproblemBatch, _state_spec_row_count
 if TYPE_CHECKING:
     from act.back_end.bab.climb import ClimbSession, CoreLibrary
     from act.back_end.bab.frontier_columns import ColumnPlan
+    from act.back_end.bab.frontier_fold import ColumnFold
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,10 +32,18 @@ class CoreTensor:
     clen: torch.Tensor
     revision: int
     plan: ColumnPlan
+    used: torch.Tensor
+    """Columns some core assigns, plan columns included."""
+    plan_version: int = 0
 
     @classmethod
-    def build(cls, library: CoreLibrary, plan: ColumnPlan) -> CoreTensor:
-        """Map packed literals directly to columns, with a sink for zero padding."""
+    def build(cls, library: CoreLibrary, plan: ColumnPlan, fold: ColumnFold | None = None) -> CoreTensor:
+        """Map packed literals directly to columns, with a sink for zero padding.
+
+        Plan columns leave the matching: every row agrees with the plan row
+        there (I3), so a core opposing it never applies and is dropped, and
+        the plan literals of the others are always met.
+        """
         columns = plan.col_literal.to(torch.long)
         packed = library.pack(columns.device)
         padding = packed == 0
@@ -49,7 +58,14 @@ class CoreTensor:
         dense.scatter_(1, target, packed.sign().to(torch.int8))
         length_dtype = torch.int16 if packed.shape[1] < 2**15 else torch.int32
         lengths = (~padding).sum(1, dtype=length_dtype)
-        return cls(dense[:, :-1].contiguous(), lengths.masked_fill(~valid, -1), library.revision, plan)
+        dense = dense[:, :-1]
+        used = dense.ne(0).any(dim=0)
+        if fold is None or not fold.version:
+            return cls(dense.contiguous(), lengths.masked_fill(~valid, -1), library.revision, plan, used)
+        kept = ~(dense * fold.m < 0).any(dim=1) | ~valid
+        dense, lengths, valid = dense[kept].masked_fill(fold.folded, 0), lengths[kept], valid[kept]
+        lengths = torch.where(valid, dense.ne(0).sum(1, dtype=length_dtype), -1)
+        return cls(dense.contiguous(), lengths, library.revision, plan, used, fold.version)
 
     def close(
         self, signs: torch.Tensor, stale: torch.Tensor, chunk_size: int,
@@ -109,8 +125,11 @@ class SlabLift:
         started = time.perf_counter()
         slab = pool.slab
         revision = session.library.revision
-        if self.core is None or self.core.revision != revision or self.core.plan is not slab.plan:
-            self.core = CoreTensor.build(session.library, slab.plan)
+        fold = session.plan_fold
+        version = fold.version if fold is not None else 0
+        if (self.core is None or self.core.revision != revision or self.core.plan is not slab.plan
+                or self.core.plan_version != version):
+            self.core = CoreTensor.build(session.library, slab.plan, fold)
         count = len(pool)
         stale = slab.rev[pool.slots] < revision
         pending = torch.arange(count, device=slab.S.device)
@@ -133,11 +152,16 @@ class SlabLift:
         if not len(signs):
             return active, pending
 
-        closed, alive = self.core.close(signs, work, self.chunk_size)
+        if version:
+            assert fold is not None
+            closed, alive = self.core.close(signs.masked_fill(fold.folded, 0), work, self.chunk_size)
+            closed = torch.where(fold.folded, signs, closed)
+        else:
+            closed, alive = self.core.close(signs, work, self.chunk_size)
         writes = ((closed != signs).sum(dim=1) * alive).to(torch.int32)
         # One receipt at this scheduling boundary: survivors, counts, and any
         # layer that the legacy adapter would expose even with all-zero phases.
-        used = (signs.ne(0) & stale[:, None]).any(dim=0) | self.core.C.ne(0).any(dim=0)
+        used = (signs.ne(0) & stale[:, None]).any(dim=0) | self.core.used
         layers = slab.plan.layers
         receipt = torch.cat((
             (self.core.clen < 0).any().reshape(1).to(torch.int32),

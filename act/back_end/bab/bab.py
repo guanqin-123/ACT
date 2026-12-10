@@ -1159,6 +1159,7 @@ def verify_bab_batched(
             if climb is not None:
                 in_prepop_climb = True
                 climb.before_pop(cast(TopKBounding, pool))
+                node_root_fwd = climb.fold(cast(TopKBounding, pool), node_root_fwd)
                 in_prepop_climb = False
             if pool.empty:
                 break
