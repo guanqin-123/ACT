@@ -51,7 +51,9 @@ from act.front_end.specs import OutKind, OutputSpec
 from act.util.device_manager import get_default_device, get_default_dtype
 
 if TYPE_CHECKING:
+    from act.back_end.bab.frontier import TensorFrontier
     from act.back_end.bab.frontier_fold import ColumnFold
+    from act.back_end.bab.frontier_lift import CoreTensor
     from act.back_end.solver.solver_torchlp import TerminalResult
 
 
@@ -281,6 +283,12 @@ class ClimbMetrics:
     fold_core_rows: int = 0
     fold_core_literals: int = 0
     fold_legacy_waves: int = 0
+    # Wave block counts; absent unless climb_wave_blocks > 1.
+    wave_blocks_enabled: bool = False
+    wave_block_lifts: int = 0
+    wave_block_rows_lifted: int = 0
+    wave_block_discharged: int = 0
+    wave_block_unit_writes: int = 0
     library: Optional[CoreLibrary] = None
 
     def observe_frontier(self, pending_plus_active_rows: int) -> None:
@@ -350,6 +358,12 @@ class ClimbMetrics:
                 "climb_fold_core_literals": self.fold_core_literals,
                 "climb_fold_legacy_waves": self.fold_legacy_waves,
             } if self.fold_enabled else {}),
+            **({
+                "climb_wave_block_lifts": self.wave_block_lifts,
+                "climb_wave_block_rows_lifted": self.wave_block_rows_lifted,
+                "climb_wave_block_discharged": self.wave_block_discharged,
+                "climb_wave_block_unit_writes": self.wave_block_unit_writes,
+            } if self.wave_blocks_enabled else {}),
         }
 
 
@@ -1436,6 +1450,10 @@ def validate_climb_config(config: BaBConfig) -> None:
     if config.climb_fold != "off" and (not config.climb_tensor_frontier or config.climb_complement_bounding):
         # Complement probes are rows outside the frontier: they need not contain the plan row.
         raise ConfigError("climb_fold requires climb_tensor_frontier and no climb_complement_bounding")
+    if config.climb_wave_blocks > 1 and not config.climb_tensor_lift:
+        raise ConfigError("climb_wave_blocks > 1 requires climb_tensor_lift")
+    if config.climb_wave_overlap and config.climb_wave_blocks < 2:
+        raise ConfigError("climb_wave_overlap requires climb_wave_blocks > 1")
     if config.climb_tensor_frontier and (
         not config.climb_enabled or config.root_bounds_reuse != "plain"
     ):
@@ -1544,6 +1562,7 @@ class ClimbSession:
         self._fold_enabled = config.climb_fold == "columns"
         self._fold: Optional[ColumnFold] = None
         self.metrics.fold_enabled = self._fold_enabled
+        self.metrics.wave_blocks_enabled = config.climb_wave_blocks > 1
 
     @classmethod
     def from_config(
@@ -1598,6 +1617,21 @@ class ClimbSession:
     @property
     def plan_fold(self) -> Optional[ColumnFold]:
         return self._fold
+
+    @property
+    def lift_chunk(self) -> int:
+        return self._propagate_core_chunk
+
+    def block_cores(self, slab: TensorFrontier) -> Optional[CoreTensor]:
+        """The cores a held wave block is lifted against now, or None when no core applies."""
+        if not self._propagation_enabled or self._tensor_lift is None or self.library.core_count == 0:
+            return None
+        return self._tensor_lift.snapshot(self, slab.plan)
+
+    def note_block_restricted(self, literals: torch.Tensor) -> None:
+        """Rows a block Lift restricted (signed literal rows) may merge past the undo guard."""
+        if self._tracks_contents:
+            self._note_fresh(literals)
 
     @torch.profiler.record_function("climb::relations")
     def seed_relations(
@@ -2711,6 +2745,53 @@ if __name__ == "__main__":
         else:
             raise AssertionError("a row disagreeing with the plan row passed I3")
 
+    def _check_wave_blocks(frontier_rows: Callable[..., SubproblemBatch], merge_fixture: Callable[..., ClimbSession],
+                           merge_config: BaBConfig) -> None:
+        """Wave blocks: block b meets the cores of block b - 2, not later ones; removed rows are never returned."""
+        from act.back_end.bab.frontier import FrontierShape, TensorFrontier
+        from act.back_end.bab.frontier_columns import ColumnPlan
+        from act.back_end.bab.frontier_wave import WaveBlocks
+
+        block_config = replace(merge_config, climb_merge_enabled=False, climb_tensor_frontier=True,
+                               climb_tensor_lift=True, climb_wave_blocks=4)
+        for invalid in (replace(block_config, climb_tensor_lift=False),
+                        replace(block_config, climb_wave_blocks=1, climb_wave_overlap=True)):
+            try:
+                validate_climb_config(invalid)
+            except ConfigError:
+                pass
+            else:
+                raise AssertionError("an invalid wave block configuration was accepted")
+        try:
+            replace(block_config, climb_wave_blocks=0)
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError("climb_wave_blocks=0 was accepted")
+        session = merge_fixture(block_config)
+        wave = frontier_rows([[1], [2], [1, -3], [4]])
+        unit = wave.lb.new_ones(1, 6)
+        plan = ColumnPlan.build(session.codec, {2: Bounds(-unit, unit)})
+        slab = TensorFrontier(plan, wave.select(torch.zeros(1, dtype=torch.long)), FrontierShape(4, 1, 1, True), 16)
+        blocks = WaveBlocks(4, False, torch.device("cpu"))
+        assert blocks.split(wave).node_id.tolist() == [1] and blocks.held_rows == 3
+        session._insert_cores(torch.tensor([[1, -3]]))
+        assert blocks.next(session, slab).node_id.tolist() == [2]
+        session._insert_cores(torch.tensor([[4, 5]]))
+        revision = session.library.revision
+        assert not len(blocks.next(session, slab)), "block 2 was not discharged by the core of block 0"
+        # Inserted after block 3's Lift was launched: it would discharge row [4], but block 3 must not see it.
+        session._insert_cores(torch.tensor([[4]]))
+        last = blocks.next(session, slab)
+        assert not blocks.pending and last.node_id.tolist() == [4]
+        assert last.split_signs is not None and last.split_signs[2][0, 0].tolist() == [0., 0., 0., 1., -1., 0.]
+        assert last.propagation_revision is not None and last.propagation_revision.tolist() == [revision]
+        meta = session.metrics.metadata()
+        assert (meta["climb_wave_block_lifts"], meta["climb_wave_block_rows_lifted"],
+                meta["climb_wave_block_discharged"], meta["climb_wave_block_unit_writes"]) == (2, 2, 1, 1)
+        assert blocks.split(frontier_rows([[1], [2], [3]])).batch_size == 1 and blocks.held_rows == 2
+        assert [len(rows) for rows in blocks.drain()] == [1, 1] and not blocks.pending
+
     def _check_core_mask_operand_boxes() -> None:
         """A phase read through a bilinear operand box is not free, so replay keeps it."""
         from act.back_end.net_factory import _lt_assert_le, _lt_input
@@ -3197,6 +3278,7 @@ if __name__ == "__main__":
         assert not rolled._bounded_unresolved and row_sets(rolled_pool, rolled.codec) == {(1, 2), (-1, 2)}
         _check_slab_merge(frontier_rows, merge_fixture, row_sets, merge_config)
         _check_fold(frontier_rows, merge_fixture, merge_config)
+        _check_wave_blocks(frontier_rows, merge_fixture, merge_config)
         # The total gate stops merge; the pre-split gate only defers it to pre-bound.
         for total, presplit, merged_at_split, merged_at_pop in (
             (False, True, 0, 0), (False, False, 0, 0), (True, True, 1, 1), (True, False, 0, 1),

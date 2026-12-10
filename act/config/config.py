@@ -217,6 +217,13 @@ class BaBConfig:
     sign join the plan row m; the root bounds of those neurons are clamped once, Lift ignores
     them, and a core read afterwards is stored as c plus m. Requires climb_tensor_frontier and
     no climb_complement_bounding."""
+    climb_wave_blocks: int = 1
+    """Bound each popped wave in this many blocks, in pop order. Block b is lifted against the
+    cores as they stood after block b - 2 (rows it removes are never bounded); its unresolved
+    rows branch into the frontier for the next wave. Values above 1 require climb_tensor_lift."""
+    climb_wave_overlap: bool = False
+    """Run the wave blocks' Lift on a second CUDA stream, overlapping the bound of the block
+    before; same rows and results as without it. Requires climb_wave_blocks > 1."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True
@@ -404,6 +411,9 @@ class BaBConfig:
             raise ConfigError(
                 f"Invalid climb_fold {self.climb_fold!r}; expected {VALID_CLIMB_FOLDS}"
             )
+        if (isinstance(self.climb_wave_blocks, bool) or not isinstance(self.climb_wave_blocks, int)
+                or self.climb_wave_blocks < 1):
+            raise ConfigError("climb_wave_blocks must be a positive integer")
         if self.top_k < 0:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")
         if not math.isfinite(self.frontier_mem_safety) or not 0.0 <= self.frontier_mem_safety <= 1.0:

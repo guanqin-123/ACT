@@ -52,14 +52,16 @@ def _random_mlp(factory: NetFactory, seed: int) -> Net:
 
     from act.back_end.layer_schema import LayerKind
     from act.back_end.net_factory import _lt_assert_le, _lt_input
+    from act.util.device_manager import get_default_device, get_default_dtype
 
     rng = torch.Generator().manual_seed(seed)
     layers = _lt_input([1, 3], -1.0, 1.0)
     hidden, pairs = MLPS[seed]
     widths = (3, *hidden, 1)
     for index, (n_in, n_out) in enumerate(zip(widths, widths[1:])):
-        weight = torch.randn(n_out, n_in, generator=rng, dtype=torch.float64) / n_in**0.5
-        bias = torch.randn(n_out, generator=rng, dtype=weight.dtype) * 0.04
+        # Drawn on the generator's device, so every device gets the same nets.
+        weight = torch.randn(n_out, n_in, generator=rng, dtype=torch.float64, device=rng.device) / n_in**0.5
+        bias = torch.randn(n_out, generator=rng, dtype=weight.dtype, device=rng.device) * 0.04
         if index == len(hidden) and pairs:
             amplitudes = 0.6 + weight[0, :pairs].abs()
             weight *= 0.04
@@ -70,7 +72,9 @@ def _random_mlp(factory: NetFactory, seed: int) -> Net:
             weight[pairs:2 * pairs] = weight[:pairs]
             bias[pairs:2 * pairs] = bias[:pairs]
         layers.append({"kind": LayerKind.DENSE.value, "params": {
-            "in_features": n_in, "out_features": n_out, "weight": weight, "bias": bias,
+            "in_features": n_in, "out_features": n_out,
+            "weight": weight.to(get_default_device(), get_default_dtype()),
+            "bias": bias.to(get_default_device(), get_default_dtype()),
         }})
         if n_out != 1:
             layers.append({"kind": LayerKind.RELU.value, "params": {}})

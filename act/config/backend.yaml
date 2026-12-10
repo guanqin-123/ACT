@@ -102,6 +102,8 @@ bab_presets:
     climb_relations: "cores+bound"
     climb_tensor_merge: true
     climb_fold: "columns"
+    climb_wave_blocks: 1
+    climb_wave_overlap: false
 
   climb_split:
     solver_tier: "dual_alpha_eta"         # optimize slopes and split multipliers
@@ -405,6 +407,8 @@ backend:
     climb_tensor_merge: false     # merge complementary rows directly on the compact slab (merging itself: climb_merge_enabled)
     climb_merge_guard: "undo"     # undo (no union rebuilding a bounded unresolved row unless restricted since) | revision (core revision grew since either row changed; needs climb_tensor_merge)
     climb_fold: "off"            # off | columns (columns every live row fixes join the plan row: root clamped once, cores read after it stored with the plan literals)
+    climb_wave_blocks: 1          # bound each wave in B blocks; block b is lifted against the cores after block b-2 (needs climb_tensor_lift when > 1)
+    climb_wave_overlap: false     # run the blocks' Lift on a second CUDA stream, overlapping the bound of the block before (needs climb_wave_blocks > 1)
     # Ablation gates default on, preserving the existing CLIMB algorithm.
     climb_coarsening_enabled: true  # false admits full replay-certified literal rows
     climb_propagation_enabled: true # false learns cores but neither prunes, infers nor merges with them

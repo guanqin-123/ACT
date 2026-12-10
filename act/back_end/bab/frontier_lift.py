@@ -105,6 +105,16 @@ class CoreTensor:
             changed = writable.any(dim=1)
         return signs, alive
 
+    def close_folded(
+        self, signs: torch.Tensor, stale: torch.Tensor, chunk_size: int, fold: ColumnFold | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Close ``signs`` with the plan columns left out of the matching and kept as they are."""
+        if not self.plan_version:
+            return self.close(signs, stale, chunk_size)
+        assert fold is not None
+        closed, alive = self.close(signs.masked_fill(fold.folded, 0), stale, chunk_size)
+        return torch.where(fold.folded, signs, closed), alive
+
 
 class SlabLift:
     """Reuse the core snapshot until the canonical library revision changes."""
@@ -112,6 +122,15 @@ class SlabLift:
     def __init__(self, chunk_size: int) -> None:
         self.chunk_size = chunk_size
         self.core: CoreTensor | None = None
+
+    def snapshot(self, session: ClimbSession, plan: ColumnPlan) -> CoreTensor:
+        """The core snapshot of the current library revision and plan version."""
+        fold = session.plan_fold
+        version = fold.version if fold is not None else 0
+        if (self.core is None or self.core.revision != session.library.revision or self.core.plan is not plan
+                or self.core.plan_version != version):
+            self.core = CoreTensor.build(session.library, plan, fold)
+        return self.core
 
     @torch.no_grad()
     @record_function("climb::lift")
@@ -125,11 +144,7 @@ class SlabLift:
         started = time.perf_counter()
         slab = pool.slab
         revision = session.library.revision
-        fold = session.plan_fold
-        version = fold.version if fold is not None else 0
-        if (self.core is None or self.core.revision != revision or self.core.plan is not slab.plan
-                or self.core.plan_version != version):
-            self.core = CoreTensor.build(session.library, slab.plan, fold)
+        core = self.snapshot(session, slab.plan)
         count = len(pool)
         stale = slab.rev[pool.slots] < revision
         pending = torch.arange(count, device=slab.S.device)
@@ -152,19 +167,14 @@ class SlabLift:
         if not len(signs):
             return active, pending
 
-        if version:
-            assert fold is not None
-            closed, alive = self.core.close(signs.masked_fill(fold.folded, 0), work, self.chunk_size)
-            closed = torch.where(fold.folded, signs, closed)
-        else:
-            closed, alive = self.core.close(signs, work, self.chunk_size)
+        closed, alive = core.close_folded(signs, work, self.chunk_size, session.plan_fold)
         writes = ((closed != signs).sum(dim=1) * alive).to(torch.int32)
         # One receipt at this scheduling boundary: survivors, counts, and any
         # layer that the legacy adapter would expose even with all-zero phases.
-        used = (signs.ne(0) & stale[:, None]).any(dim=0) | self.core.used
+        used = (signs.ne(0) & stale[:, None]).any(dim=0) | core.used
         layers = slab.plan.layers
         receipt = torch.cat((
-            (self.core.clen < 0).any().reshape(1).to(torch.int32),
+            (core.clen < 0).any().reshape(1).to(torch.int32),
             stale.to(torch.int32), alive.to(torch.int32), writes,
             torch.stack([used[layer.span].any() for layer in layers.values()]).to(torch.int32)
             if layers else writes[:0],

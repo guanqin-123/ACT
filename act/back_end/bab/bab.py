@@ -49,6 +49,7 @@ from act.back_end.bab.climb_profile import CudaWaveSyncs, FrontierCopies
 from act.back_end.bab.frontier import FrontierShape, PackedPhases, TensorFrontier
 from act.back_end.bab.frontier_columns import ColumnPlan
 from act.back_end.bab.frontier_pool import SlabCheckpoint, SlabTopKBounding
+from act.back_end.bab.frontier_wave import WaveBlocks
 from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui.bab_gui import BaBProgressEmitter
 from act.back_end.bab.frontier_memory import (
@@ -909,6 +910,10 @@ def verify_bab_batched(
             )
             pool = climb_pool = slab_pool
 
+    wave_blocks = (
+        WaveBlocks(config.climb_wave_blocks, config.climb_wave_overlap, root_bounds.lb.device)
+        if climb is not None and config.climb_wave_blocks > 1 else None
+    )
     pool.push(planner.prepare_push(pool, root_batch, allow_evict=True))
     if copies is not None and climb_pool is not None:
         initial_copy_bytes = copies.copied
@@ -1084,6 +1089,9 @@ def verify_bab_batched(
                     if planner.offloaded:
                         original_batch = original_batch.to("cpu")
                     pool.push(original_batch)
+                    for held in wave_blocks.drain() if wave_blocks is not None else ():
+                        held = held.drop_warm_state()
+                        pool.push(held.to("cpu") if planner.offloaded else held)
                     restored = True
             except torch.cuda.OutOfMemoryError:
                 # Retain the domain count even if requeue itself cannot
@@ -1118,7 +1126,7 @@ def verify_bab_batched(
 
     terminal_lane_bases: Dict[tuple[bytes, bytes], Any] = {}
     ramp_split_active = any(layer.kind == LayerKind.CONV2D.value for layer in net.layers)
-    while not pool.empty:
+    while not pool.empty or (wave_blocks is not None and wave_blocks.pending):
         elapsed = _monotonic() - start
         if elapsed >= budget_s or processed >= config.max_nodes:
             break
@@ -1156,16 +1164,25 @@ def verify_bab_batched(
         checkpoint_tensors: tuple[torch.Tensor, ...] = ()
         memory_checkpoint: tuple[bool, int] = planner.offloaded, planner.evicted_nodes
         with (syncs.count() if syncs is not None else nullcontext()), planner.wave():
-            if climb is not None:
+            next_block = wave_blocks is not None and wave_blocks.pending
+            if next_block:
+                # Only Lift runs between the blocks of one wave; Fold and Merge wait for the next wave.
+                assert wave_blocks is not None and climb is not None
+                original_batch = wave_blocks.next(climb, slab_pool.slab if slab_pool is not None else None)
+                if not len(original_batch):
+                    continue
+            elif climb is not None:
                 in_prepop_climb = True
                 climb.before_pop(cast(TopKBounding, pool))
                 node_root_fwd = climb.fold(cast(TopKBounding, pool), node_root_fwd)
                 in_prepop_climb = False
-            if pool.empty:
+            if pool.empty and not next_block:
                 break
 
             remaining_nodes = config.max_nodes - processed
-            k_requested = min(len(pool), effective_batch, remaining_nodes)
+            k_requested = len(original_batch) if original_batch is not None else min(
+                len(pool), effective_batch, remaining_nodes,
+            )
             if k_requested <= 0:
                 break
 
@@ -1187,22 +1204,26 @@ def verify_bab_batched(
                 if _wave_policy.k_requested is not None:
                     k_requested = max(1, min(_wave_policy.k_requested, len(pool), effective_batch, remaining_nodes))
 
-            planned_k = planner.plan_wave(pool, k_requested)
-            if planner.active and 0 < planned_k < k_requested:
-                effective_batch = planned_k
-            k_requested = planned_k
-            if not k_requested or pool.empty:
-                if pool.empty:
-                    if trace is not None:
-                        trace.append(_trace_row(0, _pool_before, 0, 0, None, 0))
-                    break
-                raise torch.cuda.OutOfMemoryError("one wave lane exceeds memory budget")
-            original_batch = pool.pop(batch_size=k_requested)
+            if not next_block:
+                planned_k = planner.plan_wave(pool, k_requested)
+                if planner.active and 0 < planned_k < k_requested:
+                    effective_batch = planned_k
+                k_requested = planned_k
+                if not k_requested or pool.empty:
+                    if pool.empty:
+                        if trace is not None:
+                            trace.append(_trace_row(0, _pool_before, 0, 0, None, 0))
+                        break
+                    raise torch.cuda.OutOfMemoryError("one wave lane exceeds memory budget")
+                original_batch = pool.pop(batch_size=k_requested)
+                if wave_blocks is not None:
+                    original_batch = wave_blocks.split(original_batch)
+            assert original_batch is not None
             k_actual = original_batch.batch_size
             batch_max_depth = int(original_batch.depths.max().item()) if trace is not None else 0
             batch = original_batch.to(root_bounds.lb.device) if planner.active else original_batch
             if climb is not None:
-                climb.after_pop(len(pool) + k_actual)
+                climb.after_pop(len(pool) + k_actual + (wave_blocks.held_rows if wave_blocks is not None else 0))
 
             if input_shape:
                 k_lb = batch.lb.reshape(k_actual, *input_shape)
@@ -1856,7 +1877,7 @@ def verify_bab_batched(
             presolve = None
             if not _recover_wave():
                 break
-    pool_remaining = len(pool) + pending_oom_nodes
+    pool_remaining = len(pool) + pending_oom_nodes + (wave_blocks.held_rows if wave_blocks is not None else 0)
     elapsed_total = _monotonic() - start
     exhausted_time = elapsed_total >= budget_s
     exhausted_nodes = processed >= config.max_nodes

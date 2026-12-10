@@ -1486,3 +1486,302 @@ that v2 and a narrower Lift need. CPU phase times only; no GPU run in this step.
   big-M model of Step 4 is for relation pairs, not core regions.
 - The `climb::fold` range is entered with the flag off as well (0.2 ms over the
   suite, an early return).
+
+## Step 7 — One wave in blocks (7a), then overlap (7b)
+
+`climb_wave_blocks` (int, default 1) and `climb_wave_overlap` (bool, default off)
+are new `BaBConfig` fields. `climb_tensor` lists both at their defaults
+(`climb_wave_blocks: 1`, `climb_wave_overlap: false`), so the preset's behaviour is
+unchanged; how many blocks to use is section 10 Q4. No other preset changed.
+
+- `frontier_wave.py` (new): `WaveBlocks` splits a popped wave into B contiguous
+  blocks in pop order and holds blocks 1..B-1 outside the pool (their slots were
+  released by the pop). When block b starts, it launches the Lift of block b + 1
+  against the cores as they stand then (after block b - 1), and collects block b's
+  own Lift, launched one block earlier against the cores after block b - 2. That
+  is the plan's fixed lag 2. Blocks 0 and 1 meet the wave-start cores, which the
+  pre-pop Lift already applied. The collect does one host read per block
+  (survivors, writes, and the layers the closed signs touch). It removes
+  discharged rows, so they are never bounded, and writes restricted signs. It
+  publishes restricted rows to the undo guard and sets the lifted rows'
+  `propagation_revision` to the snapshot's revision. `drain` hands held rows back.
+  With `climb_wave_overlap`, the launch runs on a second CUDA stream: the stream
+  first waits for the compute stream (the rows and the core snapshot were written
+  there), records an event after the Lift, and the compute stream waits for that
+  event at collect, which `record_stream`s the results. The schedule is the same
+  with and without overlap, so 7b computes exactly 7a's rows. On CPU the flag
+  runs the same code on the current stream.
+- `frontier_lift.py`: `SlabLift.snapshot` (the core snapshot cache of the pre-pop
+  and pre-split Lift, now shared) and `CoreTensor.close_folded` (Lift with plan
+  columns left out, previously inline in `SlabLift.apply`). `apply` uses both; its
+  results are unchanged (gate 3).
+- `climb.py`: `ClimbSession.block_cores` (the snapshot a held block is lifted
+  against, or None when propagation is off or no core exists), `lift_chunk`,
+  `note_block_restricted`. The counters `climb_wave_block_lifts`, `_rows_lifted`,
+  `_discharged` and `_unit_writes` appear in the metadata only when B > 1.
+  `validate_climb_config` requires `climb_tensor_lift` for B > 1 and B > 1 for
+  overlap. The new self-test is `_check_wave_blocks`.
+- `bab.py`: while blocks are held, a loop iteration takes the next block instead
+  of running `before_pop`, Fold and the pop. Fold and the pre-pop Merge therefore
+  run only at wave start. Lift, Bound, Learn, the pre-split Lift/Merge and Branch
+  run per block, as in the wave body today. Each block's children go into free
+  slots and wait for the next wave. Held rows count as remaining for the
+  CERTIFIED test and the UNKNOWN metadata. On an out-of-memory rollback they are
+  requeued with the failed block. The loop runs while the pool or the held queue
+  is non-empty. With B = 1 no `WaveBlocks` exists and the loop is the previous one
+  (gate 3).
+- `config.py`, `backend.yaml`: the two fields (validated positive integer), YAML
+  defaults and preset entries.
+- `climb_ab.py`: random MLP weights are drawn on the CPU generator's device and
+  then moved to the managed device and dtype. Before this, the A/B tool could not
+  run its random nets on CUDA ("Expected a 'cuda' device type for generator") or
+  in float32. On CPU float64 the move is a no-op (gate 4 is IDENTICAL).
+
+### CPU float64 gate
+
+Artifacts are under `/home/guanqin/data/climb-bench/`: `ab/step7_*`, `logs/step7/`,
+`ci_step7/` and `defpath_step7_*`. The gate script is
+`/tmp/ulw-climb-run.uDU8GZ/gate7a.sh`; the sampled check is `step7_corecheck.py`.
+
+```bash
+root=/home/guanqin/Downloads/ACT; prev=/home/guanqin/Downloads/ACT-bisect   # 43f5fad, nets cmp-identical (87/87)
+tmp=/tmp/ulw-climb-run.uDU8GZ; data=/home/guanqin/data/climb-bench; ab=$data/ab
+py=/home/guanqin/envs/act-py312/bin/python
+cpu() { cd $root && env CUDA_VISIBLE_DEVICES= PYTHONPATH=$root TMPDIR=$tmp PYTHONDONTWRITEBYTECODE=1 taskset -c 0-3 $py "$@"; }
+run() { cpu -m act.back_end.bab.climb_ab run --device cpu --dtype float64 "$@"; }
+run --out $ab/step7_b1 --config climb_tensor
+run --out $ab/step7_b2 --config climb_tensor --set climb_wave_blocks=2
+run --out $ab/step7_b4 --config climb_tensor --set climb_wave_blocks=4
+run --out $ab/step7_plain --config climb_plain
+run --out $ab/step7_b{1,2,4}_merge --config climb_tensor --set climb_merge_enabled=true [--set climb_wave_blocks=2|4]
+run --out $ab/step7_k16_{b1,b2,b4,plain} --batch-size 16 ...            # same configs at K = 16
+run --out $ab/step7_norel_b{1,2,4} --config climb_tensor --set climb_relations=off [--set climb_wave_blocks=2|4]
+run --out $ab/step7_default
+cpu -m act.back_end.bab.climb_ab compare $ab/step6_on $ab/step7_b1
+cpu -m act.back_end.bab.climb_ab compare $ab/step6_merge_on $ab/step7_b1_merge
+cpu -m act.back_end.bab.climb_ab compare $ab/step0_ref2 $ab/step7_default
+cpu $tmp/step7_corecheck.py $root 2,4 4; cpu $tmp/step7_corecheck.py $root 2,4 16
+cpu -m act.back_end.bab.climb_running; cpu -m act.back_end.bab.bab; cpu -m act.back_end.bab.climb
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash $tmp/ci_climb.sh $root $data/ci_step7
+$py -I $tmp/defpath.py run --act-root $prev --nets-dir $tmp/nets_fixed --out $data/defpath_step7_prev
+$py -I $tmp/defpath.py run --act-root $root --nets-dir $tmp/nets_fixed --out $data/defpath_step7_mine
+$py -I $tmp/defpath.py compare $data/defpath_step7_prev $data/defpath_step7_mine
+```
+
+1. **Verdict equality, blocks off vs on** (`climb_tensor`, 27 runs each): B = 1, 2
+   and 4 give the same verdicts on every run at K = 4 (`step7_b*`), K = 16
+   (`step7_k16_b*`) and with merge on (`step7_b*_merge`, also equal to
+   `step6_merge_on`): 17 CERTIFIED / 5 FALSIFIED / 5 UNKNOWN. Bounds and traces
+   differ, as the plan expects (the search changes). The first difference
+   `compare` reports is the CI conv net's `best_lower_bound`.
+2. **Verdict equality with `climb_plain`.** `climb_tensor` (B = 1, 2, 4) differs from
+   `climb_plain` on 2/27 runs, at both K. These are the running example, variants
+   0 and 2, where `climb_plain` gives UNKNOWN and `climb_tensor` CERTIFIED. B = 1
+   (the previous step) differs there too. With `climb_relations=off`
+   (`step7_norel_b{1,2,4}`), all 27 verdicts equal `climb_plain` for B = 1, 2 and
+   4 (15 CERTIFIED / 5 FALSIFIED / 7 UNKNOWN). The two extra proofs therefore come
+   from Step 4's relations, not from blocks. No run returned CERTIFIED where a
+   reference returned FALSIFIED.
+3. **Flag at default equals the previous step:** `step6_on` vs `step7_b1`
+   **IDENTICAL**; `step6_merge_on` vs `step7_b1_merge` **IDENTICAL**.
+4. **Default suite** vs `step0_ref2` (the e5a2c18 reference): **IDENTICAL** (81 runs;
+   the `B only` trace counters are the ones added after that reference).
+5. **Sampled check (8.3) of every admitted core.** Each run records every row
+   passed to `CoreLibrary.insert`, after the fold extension and including relation
+   cores. Each core region is sampled with 100,001 root inputs per net.
+   - K = 4, B = 2 and 4: 54 runs, 610 distinct cores, 3,247,593 samples inside them,
+     **0 violations**.
+   - K = 16, B = 2 and 4: 54 runs, 608 distinct cores, 3,269,842 samples,
+     **0 violations**.
+
+   Relation cores have empty regions by construction (0 samples). Logs:
+   `logs/step7/step7_corecheck_k{4,16}.log`.
+6. **Self-tests.** `python -m act.back_end.bab.climb` exits 0 with
+   `_check_wave_blocks`:
+   - config validation;
+   - split order;
+   - block 2 discharged (emptied) by a core inserted after block 0;
+   - block 3 restricted by a core inserted after block 1, and **not** discharged by
+     a core inserted after its Lift was launched (the lag);
+   - the lifted row's revision;
+   - the counters;
+   - `drain`.
+
+   With the lag removed (block b re-lifted against the current cores at collect)
+   the test fails at the lag assertion. `python -m act.back_end.bab.bab` and
+   `python -m act.back_end.bab.climb_running` exit 0.
+7. **CLIMB CI**, all `rc=0`:
+
+```text
+CI parity rc=0 3.5s
+CI climb_selftest rc=0 10.4s
+CI climb_mlp rc=0 117.1s
+CI climb_mlp_nocoarsen rc=0 20.2s
+CI reuse_climb rc=0 4.0s
+CI reuse_climb_refined rc=0 3.9s
+CI reuse_climb_split rc=0 3.8s
+CI reuse_climb_split_lin rc=0 3.8s
+CI_CLIMB_DONE
+```
+
+8. **Default paths** (25 cases, `43f5fad` clean worktree vs this tree, frozen nets):
+   **IDENTICAL**.
+
+### GPU 0 gate (7b), float32, TF32 off
+
+GPU 0 was shared with another job during every run here (its memory and
+utilisation appear in the telemetry). The CPU cores were also shared. All GPU
+timings and utilisation numbers below are from that shared GPU. **All CUDA runs use
+`climb_relations=off`**: the committed step-4 relation search draws on a CPU
+generator without a device argument and fails under the CUDA default device. That
+fix is a separate commit. Script: `/tmp/ulw-climb-run.uDU8GZ/gpu7b.sh`.
+
+```bash
+gpu() { cd $root && env CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$root TMPDIR=$tmp PYTHONDONTWRITEBYTECODE=1 taskset -c 0-3 $py "$@"; }
+gpu -m act.back_end.bab.climb_ab run --device cuda --dtype float32 --config climb_tensor --batch-size 16 \
+  --set climb_relations=off [--set climb_wave_blocks=2|4] [--set climb_wave_overlap=true] --out $ab/step7_gpu_...
+cpu -m act.back_end.bab.climb_ab compare $ab/step7_gpu_b2_off $ab/step7_gpu_b2_off_rep   # determinism control
+cpu -m act.back_end.bab.climb_ab compare $ab/step7_gpu_b2_off $ab/step7_gpu_b2_on
+cpu -m act.back_end.bab.climb_ab compare $ab/step7_gpu_b4_off $ab/step7_gpu_b4_on
+gpu $tmp/gpu7b_resnet.py $ab/step7_gpu_resnet 64 128 1:off 2:off 2:on 4:off 4:on   # cifar100 prop 8420, node cap 128
+gpu $tmp/gpu7b_resnet.py $ab/step7_gpu_resnet_timed 64 128 1:off 2:off 4:off --timed
+```
+
+1. **Determinism control:** two runs of B = 2 without overlap are **IDENTICAL**, so a
+   bitwise gate is meaningful on this GPU.
+2. **7b bitwise equal to 7a** (A/B suite, 27 runs, K = 16): B = 2 overlap off vs on
+   **IDENTICAL**; B = 4 overlap off vs on **IDENTICAL**. Verdicts are 15 CERTIFIED /
+   5 FALSIFIED / 7 UNKNOWN for every B, the same as CPU `climb_plain` (relations off).
+3. **Larger instance:** `CIFAR100_resnet_medium` `prop_idx_8420`, `climb_tensor`, K = 64,
+   128 nodes. Overlap off vs on gives the same verdict, metadata and every trace row
+   for B = 2 and B = 4, with wall time and the CUDA sync count excluded. The only
+   difference is in host syncs: at B = 4 one wave counts one fewer
+   (66,061 vs 66,059 in total).
+
+### Measurements
+
+**Blocks drop no rows inside the wave on any instance run here.**
+
+| Suite | B | Rows lifted inside waves | Discharged | Restricted |
+|---|---:|---:|---:|---:|
+| CPU A/B suite, K = 4 | 4 | 70 | 0 | 0 |
+| CPU A/B suite, K = 16 | 4 | 70 | 0 | 0 |
+| GPU A/B suite, K = 16 | 4 | 36 | 0 | 0 |
+| ResNet | 4 | 12 lifts | 0 | 0 |
+
+With B = 2 the lag reaches no block at all (block 1 meets the wave-start cores).
+With blocks, the pre-pop Lift discharged 2 rows on the CPU suite (0 at B = 1):
+earlier blocks' cores reach the next wave's pending rows sooner. Main bound rows
+drop 233 → 229 and ν rows 260 → 256, the only work saved.
+
+The cost is the plan's open trade-off: every block runs its own n_iters Adam
+passes.
+
+CPU float64, K = 16, `climb_tensor`, thread time over the `climb::` ranges, separate
+timed runs (`step7_timed_k16_b{1,2,4}`, each **IDENTICAL** to its untimed twin; logs
+`logs/step7/measure_step7_k16_b*.log`). Milliseconds summed over the suite:
+
+| Range | B = 1 | B = 2 | B = 4 |
+|---|---:|---:|---:|
+| Bound | 5,584 | 8,268 | 11,136 |
+| ν | 194 | 281 | 379 |
+| Core | 238 | 391 | 495 |
+| Lift (pre-pop/pre-split) | 123 | 164 | 204 |
+| Block Lift | 0 | 0 | 55 |
+| Branch | 51 | 72 | 100 |
+| Pool | 82 | 96 | 108 |
+| Fold | 18.7 | 18.4 | 18.2 |
+| Merge | 1.3 | 1.9 | 2.9 |
+
+| Count (K = 16) | B = 1 | B = 2 | B = 4 |
+|---|---:|---:|---:|
+| Bound calls | 79 | 130 | 180 |
+| Adam iterations | 1,272 | 1,884 | 2,484 |
+| Main bound rows | 233 | 229 | 229 |
+| Bound time per row (ms) | 24.0 | 36.1 | 48.6 |
+| Bound time per Adam iteration (ms) | 4.39 | 4.39 | 4.48 |
+
+Bound time per Adam iteration does not depend on the number of rows in the call.
+On these nets one iteration costs the same at K/B rows as at K rows, so the GEMM
+work is far from width-bound, and time per row grows almost linearly with B.
+
+The same holds on GPU 0. On the ResNet instance, timed with a CUDA sync around each
+bound call:
+
+| B | Bound calls | Mean rows per call | Bound time | Time per row | Adam iterations |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 11 | 11.7 | 51.0 s | 395 ms | 1,100 |
+| 2 | 20 | 6.5 | 95.8 s | 743 ms | 2,000 |
+| 4 | 32 | 4.0 | 156.1 s | 1,210 ms | 3,200 |
+
+The rows bound are the same (129) in all three. A call costs 4.6–4.9 s whatever its
+width. Rows per bound-second at K/B rows relative to K rows (the GEMM efficiency
+the plan asks for) is 0.53 at B = 2 and 0.33 at B = 4.
+
+Other counts:
+- **Bytes per row by field:** unchanged for every B (S 960, alpha 7,680, eta 7,680,
+  lam 512, decisions 36, scalars as in Step 6). Held blocks are the rows the pop
+  already gathered; no per-row field was added.
+- **Bound rows by kind:** replay, recheck and complement are 0 for every B.
+- **Cores by source:** 70 / 67 / 67 bound sources at K = 16 (B = 1 / 2 / 4); relation
+  cores as in Step 4.
+- **Host syncs:** the CPU counter reads 0 per wave. On GPU the counter sees about
+  183–185 syncs per bound call on the A/B suite and about 2,100 on the ResNet
+  instance, almost all in the solver and status path. The block Lift adds one read
+  per block.
+
+**GPU 0 telemetry** (1 s samples from `telemetry/gpu.csv`, shared GPU; the other
+job's memory and utilisation are included):
+
+| Run | Window s | util mean % | util p10 % | peak mem MiB | mean power W |
+|---|---:|---:|---:|---:|---:|
+| A/B suite B = 1 | 21 | 5.7 | 0 | 608 | 74.3 |
+| A/B suite B = 2 off | 31 | 53.7 | 0 | 6,380 | 117.0 |
+| A/B suite B = 2 on | 30 | 59.4 | 5 | 6,412 | 121.0 |
+| A/B suite B = 4 off | 43 | 85.9 | 51 | 6,626 | 188.4 |
+| A/B suite B = 4 on | 39 | 71.9 | 7 | 6,666 | 136.0 |
+| ResNet B = 1 | 65 | 76.7 | 15 | 14,902 | 184.6 |
+| ResNet B = 2 off | 106 | 85.6 | 18 | 23,236 | 181.0 |
+| ResNet B = 2 on | 87 | 89.3 | 90 | 17,776 | 174.9 |
+| ResNet B = 4 off | 151 | 92.8 | 94 | 23,640 | 179.3 |
+| ResNet B = 4 on | 145 | 85.5 | 15 | 23,642 | 181.6 |
+
+These numbers do not isolate CLIMB. This process allocated at most 4.9 GiB
+(`max_memory_allocated`) on the ResNet instance, against 15–23 GiB used on the
+device. The A/B suite nets are tiny, and the jump from 608 MiB to over 6 GiB
+between the first two windows is the other job starting. Power is listed only as a
+saturation signal. No saturation claim follows from these windows. In particular,
+the p10 changes between overlap off and on track the other job, not idle gaps
+between our waves.
+
+### Deviations and coverage
+
+- **No host read inside a wave is not reached (7b).** The plan asks for the row
+  mask and core count on the device, no `.item()` inside a wave, and one host read
+  at the wave end. The block Lift keeps its mask on the device until the block
+  starts and reads it once there, because compacting the block needs its size on
+  the host. The bound itself does about 183 (A/B suite) to about 2,100 (ResNet)
+  host syncs per call, in the existing solver, the status list and branching.
+  Removing those needs `DualSolver` changes beyond the ones the plan names, which
+  is a section 11 stop condition, so they are not attempted. Branch also stays on
+  the compute stream (split selection reads decisions on the host); only Lift moves
+  to the schedule stream.
+- **Optional CUDA graph capture** of one Adam iteration: not done. Its precondition
+  (a sync-free iteration) is the item above.
+- **Rows dropped inside the wave are zero** on every instance run here. 7a's gain
+  needs cores that arrive within a wave and apply to rows still waiting. With
+  K = 4 to 64 and lag 2, only blocks 2 and later can gain, and the cores read on
+  these instances never matched a waiting row. Meanwhile the extra Adam passes cost
+  1.5–3× bound time per row (tables above). On this evidence B = 1 stays the right
+  setting (section 10 Q4). Blocks need larger waves, where later blocks are many
+  and cores arrive often, before they can pay off.
+- **Coverage.** Discharge, restrict, the lag and `drain` inside a wave are covered
+  by `_check_wave_blocks` only; no suite run discharged or restricted a held row.
+  The out-of-memory requeue of held rows did not run (the planner is inactive on
+  CPU, and no GPU run hit OOM). Overlap's stream ordering is exercised end to end on
+  GPU 0: A/B suite B = 4 (26 block Lifts) and ResNet B = 4 (12 block Lifts). B = 2
+  launches no block Lift by construction.
+- **CUDA runs use `climb_relations=off`** (reason above). The CPU gates use the
+  preset as committed.
+- `climb_ab.py` changed (random MLP device and dtype), so its random nets run on
+  CUDA and in float32. CPU dumps are unchanged (gate 4).
