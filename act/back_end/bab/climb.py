@@ -17,12 +17,13 @@ from __future__ import annotations
 import bisect
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
 from act.back_end.bab.branching.bounding import TopKBounding
 from act.back_end.bab.branching.branching import BranchingScores
+from act.back_end.bab.literal_rowset import LiteralRowSet
 from act.back_end.bab.node import (
     SubproblemBatch,
     _encode_literal_tensor,
@@ -664,6 +665,16 @@ def apply_literal_assignments(
     return batch
 
 
+def _drop_released_eta(batch: SubproblemBatch) -> None:
+    """Zero split multipliers of conditions a union no longer carries."""
+    if batch.incremental_eta is not None:
+        signs = batch.split_signs or {}
+        batch.incremental_eta = {
+            lid: eta * signs[lid].ne(0).to(eta) if lid in signs else torch.zeros_like(eta)
+            for lid, eta in batch.incremental_eta.items()
+        }
+
+
 def _replace_literal_assignments(
     batch: SubproblemBatch, literals: torch.Tensor, codec: LiteralCodec,
 ) -> None:
@@ -676,11 +687,6 @@ def _replace_literal_assignments(
     columns = torch.searchsorted(variables, literals[lanes, slots].abs() - 1)
     dense[lanes, columns] = literals[lanes, slots].sign().to(torch.int8)
     apply_literal_assignments(batch, dense, variables, codec)
-
-
-def _literal_keys(rows: torch.Tensor) -> List[bytes]:
-    """Exact canonical identities of signed literal rows, independent of layout."""
-    return [row[row != 0].tobytes() for row in _canonical_rows(rows).cpu().numpy()]
 
 
 def _row_literal_counts(batch: SubproblemBatch) -> torch.Tensor:
@@ -697,15 +703,52 @@ def _merge_hash_weights(count: int, device: torch.device) -> torch.Tensor:
     return (torch.randint(0, 1 << 62, (count,), generator=generator, device="cpu") | 1).to(device)
 
 
-def _complementary_pairs(
-    dense: torch.Tensor, variables: torch.Tensor, eligible: torch.Tensor,
-    fresh: torch.Tensor, undo: Collection[bytes],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Choose disjoint rows equal except one opposed column, lexicographically.
+class _UndoGuard:
+    """ACT's merge guard over row contents.
 
     A pair rebuilding an already bounded unresolved literal set would only undo
     its split, unless propagation has since given either side a new condition.
     """
+
+    def __init__(self, bounded: LiteralRowSet, fresh: torch.Tensor, variables: torch.Tensor) -> None:
+        self.bounded = bounded
+        self.fresh = fresh.clone()
+        self.variables = variables
+
+    def admit(
+        self, dense: torch.Tensor, left: torch.Tensor, right: torch.Tensor, pivots: torch.Tensor,
+    ) -> torch.Tensor:
+        if not len(self.bounded):
+            return torch.ones_like(left, dtype=torch.bool)
+        projected = dense[left].to(torch.long) * (self.variables + 1)
+        projected[torch.arange(left.numel(), device=dense.device), pivots] = 0
+        rebuilds = self.bounded.contains(_canonical_rows(projected))
+        return ~rebuilds | self.fresh[left] | self.fresh[right]
+
+    def merged(self, left: torch.Tensor, right: torch.Tensor) -> None:
+        self.fresh[left] |= self.fresh[right]
+
+
+class _RevisionGuard:
+    """The deck's merge guard (P1): neither row changed since the core revision last grew."""
+
+    def __init__(self, stamps: torch.Tensor, revision: int) -> None:
+        self.stamps = stamps.clone()
+        self.revision = revision
+
+    def admit(
+        self, dense: torch.Tensor, left: torch.Tensor, right: torch.Tensor, pivots: torch.Tensor,
+    ) -> torch.Tensor:
+        return (self.stamps[left] < self.revision) & (self.stamps[right] < self.revision)
+
+    def merged(self, left: torch.Tensor, right: torch.Tensor) -> None:
+        self.stamps[left] = self.revision
+
+
+def _complementary_pairs(
+    dense: torch.Tensor, eligible: torch.Tensor, guard: _UndoGuard | _RevisionGuard,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Choose disjoint rows equal except one opposed column, lexicographically."""
     rows, columns = torch.nonzero(dense * eligible[:, None].to(dense), as_tuple=True)
     empty = rows[:0]
     if not rows.numel():
@@ -740,11 +783,8 @@ def _complementary_pairs(
     for key in (pivots, right, left):
         order = key.argsort(stable=True)
         left, right, pivots = left[order], right[order], pivots[order]
-    if undo and left.numel():
-        projected = dense[left].to(torch.long) * (variables + 1)
-        projected[torch.arange(left.numel(), device=dense.device), pivots] = 0
-        rebuilds = torch.tensor([key in undo for key in _literal_keys(projected)], device=dense.device)
-        keep = ~rebuilds | fresh[left] | fresh[right]
+    if left.numel():
+        keep = guard.admit(dense, left, right, pivots)
         left, right, pivots = left[keep], right[keep], pivots[keep]
     # Iterating locally minimal edges equals scanning sorted edges greedily.
     chosen = []
@@ -768,12 +808,12 @@ def _complementary_pairs(
 class _FrontierMerge:
     """Rows surviving a merge fixed point; ``merged`` rows need a fresh bound.
 
-    ``literals`` holds only surviving merged rows, in row order.
+    ``signs`` holds every row's final signs over the input columns.
     """
 
     alive: torch.Tensor
     merged: torch.Tensor
-    literals: torch.Tensor
+    signs: torch.Tensor
     depths: torch.Tensor
     lower_bounds: Optional[torch.Tensor]
     parent_margins: Optional[torch.Tensor]
@@ -784,10 +824,9 @@ class _FrontierMerge:
 
 
 def _merge_frontier(
-    packed: torch.Tensor, eligible: torch.Tensor, fresh: torch.Tensor,
+    dense: torch.Tensor, eligible: torch.Tensor, guard: _UndoGuard | _RevisionGuard,
     depths: torch.Tensor, decisions: Optional[torch.Tensor],
     node_ids: Optional[torch.Tensor], parent_ids: Optional[torch.Tensor],
-    undo: Collection[bytes],
     lower_bounds: Optional[torch.Tensor] = None, parent_margins: Optional[torch.Tensor] = None,
 ) -> _FrontierMerge:
     """Replace complementary rows by their union until no pair remains.
@@ -798,15 +837,10 @@ def _merge_frontier(
     side's bound only ranks the union for its mandatory fresh bound; it is no
     proof, and an infinite rank would erase every other row's normalized rank.
     """
-    count = packed.shape[0]
-    device = packed.device
-    values = packed[packed != 0]
-    variables, columns = torch.unique(values.abs() - 1, sorted=True, return_inverse=True)
-    dense = torch.zeros((count, variables.numel()), dtype=torch.int8, device=device)
-    dense[torch.nonzero(packed, as_tuple=True)[0], columns] = values.sign().to(torch.int8)
-    alive = torch.ones(count, dtype=torch.bool, device=device)
+    dense = dense.clone()
+    alive = torch.ones(dense.shape[0], dtype=torch.bool, device=dense.device)
     merged = torch.zeros_like(alive)
-    fresh, depths = fresh.clone(), depths.clone()
+    depths = depths.clone()
     decisions = None if decisions is None else decisions.clone()
     node_ids = None if node_ids is None else node_ids.clone()
     parent_ids = None if parent_ids is None else parent_ids.clone()
@@ -814,14 +848,14 @@ def _merge_frontier(
     parent_margins = None if parent_margins is None else parent_margins.clone()
     pairs = 0
     while True:
-        left, right, pivots = _complementary_pairs(dense, variables, eligible & alive, fresh, undo)
+        left, right, pivots = _complementary_pairs(dense, eligible & alive, guard)
         if not left.numel():
             break
         pairs += left.numel()
         dense[left, pivots] = 0
         alive[right] = False
         merged[left] = True
-        fresh[left] |= fresh[right]
+        guard.merged(left, right)
         depths[left] = (torch.minimum(depths[left], depths[right]) - 1).clamp(min=0)
         for rank in (lower_bounds, parent_margins):
             if rank is not None:
@@ -834,7 +868,7 @@ def _merge_frontier(
             node_ids[left] = torch.where(revived, parent_ids[left], node_ids[left])
             parent_ids[left] = -1
     return _FrontierMerge(
-        alive, merged, dense[alive & merged].to(torch.long) * (variables + 1), depths,
+        alive, merged, dense, depths,
         lower_bounds, parent_margins, decisions, node_ids, parent_ids, pairs,
     )
 
@@ -1380,6 +1414,10 @@ def validate_climb_config(config: BaBConfig) -> None:
         raise ConfigError("climb_tensor_lift requires climb_tensor_frontier")
     if config.climb_tensor_lift and config.climb_propagate_core_chunk < 1:
         raise ConfigError("climb_tensor_lift requires a positive climb_propagate_core_chunk")
+    if config.climb_tensor_merge and not config.climb_tensor_frontier:
+        raise ConfigError("climb_tensor_merge requires climb_tensor_frontier")
+    if config.climb_merge_guard == "revision" and not config.climb_tensor_merge:
+        raise ConfigError("climb_merge_guard='revision' requires climb_tensor_merge")
     if config.climb_tensor_frontier and (
         not config.climb_enabled or config.root_bounds_reuse != "plain"
     ):
@@ -1438,13 +1476,21 @@ class ClimbSession:
         self._steer = config.climb_steer
         self._merge_enabled = config.climb_merge_enabled
         self._merge_min_proof_rate = config.climb_merge_min_proof_rate
+        self._merge_guard = config.climb_merge_guard
         self._merge_pending = torch.empty(0, dtype=torch.long)
         # Every core ever considered, independent of later subsumption/eviction.
-        self._seen_cores: set[tuple[int, ...]] = set()
+        self._seen_cores = LiteralRowSet()
         self._merge_armed = False
-        self._bounded_unresolved: set[bytes] = set()
-        self._fresh_rows: set[bytes] = set()
-        self._frontier_undo: Optional[Tuple[set[bytes], set[bytes], set[bytes]]] = None
+        # The undo guard's contents: bounded unresolved rows, and rows restricted since.
+        self._bounded_unresolved = LiteralRowSet()
+        self._fresh_rows = LiteralRowSet()
+        # This wave's (bounded added, fresh added, fresh cleared) rows.
+        self._frontier_undo: Optional[Tuple[List[torch.Tensor], ...]] = None
+        self._slab_merge = None
+        if config.climb_tensor_merge:
+            from act.back_end.bab.frontier_merge import SlabMerge
+
+            self._slab_merge = SlabMerge()
         self._theta = config.climb_theta
         self._delta_abs = config.climb_delta_abs
         self._delta_rel = config.climb_delta_rel
@@ -1572,25 +1618,25 @@ class ClimbSession:
         return inserted
 
     def _consider_cores(self, rows: torch.Tensor) -> None:
-        if not self._merge_enabled:
-            return
-        for row in _canonical_rows(rows).tolist():
-            core = tuple(literal for literal in row if literal)
-            if core not in self._seen_cores:
-                self._seen_cores.add(core)
-                self._merge_armed = True
+        if self._merge_enabled and len(self._seen_cores.add(_canonical_rows(rows))):
+            self._merge_armed = True
+
+    @property
+    def _tracks_contents(self) -> bool:
+        """Only the undo guard reads bounded and restricted row contents."""
+        return self._merge_enabled and self._merge_guard == "undo"
 
     def _remember_unresolved(self, rows: SubproblemBatch) -> None:
         """Record bounded unresolved sets; a merge must not simply rebuild them."""
         root_rows = rows.select(torch.where(self._on_root_domain(rows))[0])
-        keys = set(_literal_keys(pack_split_matrix(
+        keys = _canonical_rows(pack_split_matrix(
             root_rows.split_signs, root_rows.batch_size, self.codec, device=rows.lb.device,
-        )))
+        ))
+        added = self._bounded_unresolved.add(keys)
+        cleared = self._fresh_rows.discard(keys)
         if self._frontier_undo is not None:
-            self._frontier_undo[0].update(keys - self._bounded_unresolved)
-            self._frontier_undo[2].update(keys & self._fresh_rows)
-        self._bounded_unresolved |= keys
-        self._fresh_rows -= keys
+            self._frontier_undo[0].append(added)
+            self._frontier_undo[2].append(cleared)
 
     def _note_propagation(
         self, before: SubproblemBatch, kept: torch.Tensor, after: SubproblemBatch,
@@ -1600,18 +1646,16 @@ class ClimbSession:
             return
         writes = _row_literal_counts(after) - _row_literal_counts(before).index_select(0, kept)
         self.metrics.unit_writes += int(writes.sum())
-        if not self._merge_enabled:
+        if not self._tracks_contents:
             return
         rows = after.select(torch.where(writes > 0)[0])
-        self._note_fresh_keys(set(_literal_keys(pack_split_matrix(
-            rows.split_signs, rows.batch_size, self.codec, device=rows.lb.device,
-        ))))
+        self._note_fresh(pack_split_matrix(rows.split_signs, rows.batch_size, self.codec, device=rows.lb.device))
 
-    def _note_fresh_keys(self, keys: set[bytes]) -> None:
-        """Publish newly restricted row identities to the merge guard."""
+    def _note_fresh(self, literals: torch.Tensor) -> None:
+        """Publish newly restricted rows (signed literal rows) to the undo guard."""
+        added = self._fresh_rows.add(_canonical_rows(literals))
         if self._frontier_undo is not None:
-            self._frontier_undo[1].update(keys - self._fresh_rows)
-        self._fresh_rows |= keys
+            self._frontier_undo[1].append(added)
 
     @torch.profiler.record_function("climb::merge")
     def _merge(
@@ -1629,6 +1673,13 @@ class ClimbSession:
         )
         if not self._merge_armed:
             return active, keep_active
+        direct = self._slab_merge.apply(self, pool, active) if self._slab_merge is not None else None
+        if direct is not None:
+            return direct
+        if self._merge_guard == "revision":
+            # Rows outside the slab carry no change stamps to guard a merge.
+            self._merge_armed = False
+            return active, keep_active
         resident = pool.checkpoint()
         parts = [part for part in (resident, active) if part is not None and part.batch_size]
         if not parts:
@@ -1640,15 +1691,14 @@ class ClimbSession:
             joint = joint.concat(parts[1].drop_warm_state())
         device = joint.lb.device
         packed = pack_split_matrix(joint.split_signs, joint.batch_size, self.codec, device=device)
-        fresh = torch.tensor(
-            [key in self._fresh_rows for key in _literal_keys(packed)] if self._fresh_rows
-            else [False] * joint.batch_size,
-            dtype=torch.bool, device=device,
-        )
+        values = packed[packed != 0]
+        variables, columns = torch.unique(values.abs() - 1, sorted=True, return_inverse=True)
+        dense = torch.zeros((joint.batch_size, variables.numel()), dtype=torch.int8, device=device)
+        dense[torch.nonzero(packed, as_tuple=True)[0], columns] = values.sign().to(torch.int8)
+        guard = _UndoGuard(self._bounded_unresolved, self._fresh_rows.contains(_canonical_rows(packed)), variables)
         plan = _merge_frontier(
-            packed, self._on_root_domain(joint), fresh, joint.depths, joint.decision_literals,
-            joint.node_id, joint.parent_id, self._bounded_unresolved,
-            joint.lower_bound, joint.parent_margins,
+            dense, self._on_root_domain(joint), guard, joint.depths, joint.decision_literals,
+            joint.node_id, joint.parent_id, joint.lower_bound, joint.parent_margins,
         )
         if not plan.pairs:
             self._merge_armed = False
@@ -1665,13 +1715,8 @@ class ClimbSession:
             if owned.numel():
                 merged_parts.append(part.select(owned))
         merged = merged_parts[0] if len(merged_parts) == 1 else merged_parts[0].concat(merged_parts[1])
-        _replace_literal_assignments(merged, plan.literals, self.codec)
-        if merged.incremental_eta is not None:
-            signs = merged.split_signs or {}
-            merged.incremental_eta = {
-                lid: eta * signs[lid].ne(0).to(eta) if lid in signs else torch.zeros_like(eta)
-                for lid, eta in merged.incremental_eta.items()
-            }
+        _replace_literal_assignments(merged, plan.signs[rows].to(torch.long) * (variables + 1), self.codec)
+        _drop_released_eta(merged)
         merged.depths = plan.depths[rows]
         merged.decision_literals = plan.decisions[rows] if plan.decisions is not None else None
         merged.node_id = plan.node_ids[rows] if plan.node_ids is not None else None
@@ -1689,14 +1734,19 @@ class ClimbSession:
         if active is not None:
             keep_active = torch.where(untouched[n_pending:])[0].to(active.lb.device)
             active = active.select(keep_active)
+        self._commit_merge(plan, rows)
+        return active, keep_active
+
+    def _commit_merge(self, plan: _FrontierMerge, rows: torch.Tensor) -> None:
+        """Disarm, and track the unions (``rows`` of ``plan``) until their bound settles."""
         self._merge_armed = False
-        if merged.node_id is not None:
-            self._merge_pending = torch.cat((self._merge_pending.to(merged.node_id), merged.node_id))
+        if plan.node_ids is not None:
+            merged_ids = plan.node_ids[rows]
+            self._merge_pending = torch.cat((self._merge_pending.to(merged_ids), merged_ids))
         self.metrics.merged_pairs += plan.pairs
         self.metrics.merge_calls += 1
         self.metrics.merge_rows += rows.numel()
-        self.metrics.merge_literals += int(_row_literal_counts(merged).sum())
-        return active, keep_active
+        self.metrics.merge_literals += int(plan.signs[rows].ne(0).sum())
 
     def _settle_merged_rows(self, batch: SubproblemBatch, statuses: Sequence[str]) -> None:
         """Stop merging once bounded unions rarely prove, as they then only split again."""
@@ -1717,7 +1767,7 @@ class ClimbSession:
 
     def checkpoint_frontier(self) -> Tuple[bool, Tuple[int, ...]]:
         """Open an undo journal for this wave's uncommitted frontier bookkeeping."""
-        self._frontier_undo = (set(), set(), set())
+        self._frontier_undo = ([], [], [])
         return self._merge_armed, tuple(getattr(self.metrics, name) for name in _FRONTIER_COUNTERS)
 
     def restore_frontier(self, state: Tuple[bool, Tuple[int, ...]]) -> None:
@@ -1732,9 +1782,12 @@ class ClimbSession:
         self._merge_armed |= armed
         assert self._frontier_undo is not None
         bounded, fresh, cleared = self._frontier_undo
-        self._bounded_unresolved -= bounded
-        self._fresh_rows -= fresh
-        self._fresh_rows |= cleared
+        for rows in bounded:
+            self._bounded_unresolved.discard(rows)
+        for rows in fresh:
+            self._fresh_rows.discard(rows)
+        for rows in cleared:
+            self._fresh_rows.add(rows)
         self._frontier_undo = None
 
     def after_pop(self, frontier_rows: int) -> None:
@@ -2281,7 +2334,7 @@ class ClimbSession:
         if not self._propagation_enabled:
             self.metrics.observe_frontier(len(pool) + unresolved.batch_size)
             return unresolved, original_rows
-        if self._merge_enabled:
+        if self._tracks_contents:
             self._remember_unresolved(unresolved)
         if not self._presplit_propagation_enabled:
             self.metrics.observe_frontier(len(pool) + unresolved.batch_size)
@@ -2411,6 +2464,123 @@ if __name__ == "__main__":
         assert torch.equal(closed[alive], expected)
 
     _check_slab_lift_fixpoint()
+
+    def _check_slab_merge(
+        frontier_rows: Callable[..., SubproblemBatch], merge_fixture: Callable[..., ClimbSession],
+        row_sets: Callable[[TopKBounding, LiteralCodec], set[tuple[int, ...]]], merge_config: BaBConfig,
+    ) -> None:
+        """Slab merge equals the legacy merge under the undo guard; P1 differs as stated."""
+        from act.back_end.bab.frontier import FrontierShape, TensorFrontier
+        from act.back_end.bab.frontier_columns import ColumnPlan
+        from act.back_end.bab.frontier_pool import SlabTopKBounding
+
+        tensor_config = replace(merge_config, climb_tensor_frontier=True, climb_tensor_merge=True)
+        revision_config = replace(tensor_config, climb_merge_guard="revision")
+
+        def slab_of(session: ClimbSession, rows: SubproblemBatch) -> SlabTopKBounding:
+            unit = rows.lb.new_ones(1, 6)
+            plan = ColumnPlan.build(session.codec, {2: Bounds(-unit, unit)})
+            shape = FrontierShape(4, 1, 1, True, stamps=session._merge_guard == "revision")
+            slab = TensorFrontier(plan, rows.select(torch.zeros(1, dtype=torch.long)), shape, 16)
+            planner: Any = SimpleNamespace(active=True)
+            frontier = SlabTopKBounding(
+                TopKBounding(), slab, planner, search_limit=16, revision=lambda: session.library.revision,
+            )
+            frontier.push(rows)
+            return frontier
+
+        def state(session: ClimbSession, frontier: TopKBounding) -> tuple[Any, ...]:
+            rows = frontier.view_all()
+            assert rows.node_id is not None and rows.parent_id is not None and rows.decision_literals is not None
+            return row_sets(frontier, session.codec), session.metrics.merged_pairs, session.metrics.merge_literals, sorted(
+                (node, parent, depth, tuple(sorted(d for d in decided if d)))
+                for node, parent, depth, decided in zip(
+                    rows.node_id.tolist(), rows.parent_id.tolist(), rows.depths.tolist(),
+                    rows.decision_literals.tolist(), strict=True,
+                )
+            )
+
+        def scenario(name: str, session: ClimbSession, frontier: TopKBounding) -> tuple[Any, ...]:
+            empty = frontier_rows([[1]]).select(torch.empty(0, dtype=torch.long))
+            match name:
+                case "paper":
+                    session._insert_cores(torch.tensor([[-6], [3]]))
+                    session.before_split(frontier, empty)
+                case "pending_active" | "both_active":
+                    active = frontier.pop(1 if name == "pending_active" else 2)
+                    session.before_split(frontier, active)
+                    session._insert_cores(torch.tensor([[-3, -2]]))
+                    session.before_split(frontier, active)
+                case "undo_refused" | "undo_lifted":
+                    lifted = name == "undo_lifted"
+                    session._remember_unresolved(frontier_rows([[2, -4] if lifted else [2]]))
+                    session._insert_cores(torch.tensor([[4]]) if lifted else torch.tensor([[-3, -2]]))
+                    session.before_split(frontier, empty)
+            return state(session, frontier)
+
+        fixtures = {
+            "paper": [[-1, 6], [1, -2], [1, 2, -3, -6], [1, 2, -3, 6]],
+            "pending_active": [[1, 2], [-1, 2]], "both_active": [[1, 2], [-1, 2]],
+            "undo_refused": [[1, 2], [-1, 2]], "undo_lifted": [[1, 2], [-1, 2]],
+        }
+        for name, literals in fixtures.items():
+            fields = {"parent_id": torch.tensor([7, 7]), "decision_literals": torch.tensor(literals)} if len(literals) == 2 else {}
+            legacy = merge_fixture()
+            legacy_pool = TopKBounding()
+            legacy_pool.push(frontier_rows(literals, **fields))
+            expected = scenario(name, legacy, legacy_pool)
+            tensor = merge_fixture(tensor_config)
+            frontier = slab_of(tensor, frontier_rows(literals, **fields))
+            assert scenario(name, tensor, frontier) == expected, name
+            assert frontier.slab is not None, f"{name}: the merge left the slab"
+            assert len(tensor._bounded_unresolved) == len(legacy._bounded_unresolved), name
+            assert len(tensor._fresh_rows) == len(legacy._fresh_rows), name
+        assert expected[1] == 1, "the lifted undo guard admits its pair"
+
+        # P1: rows stamped before the newest core merge; rows changed since it do not.
+        for core_first, pop_active, merges in ((False, False, 1), (True, False, 0), (False, True, 1)):
+            deck = merge_fixture(revision_config)
+            if core_first:
+                deck._insert_cores(torch.tensor([[-3, -2]]))
+            frontier = slab_of(deck, frontier_rows([[1, 2], [-1, 2]]))
+            if not core_first:
+                deck._insert_cores(torch.tensor([[-3, -2]]))
+            active = frontier.pop() if pop_active else frontier_rows([[1]]).select(torch.empty(0, dtype=torch.long))
+            deck.before_split(frontier, active)
+            assert deck.metrics.merged_pairs == merges and not deck._merge_armed, (core_first, pop_active)
+            assert not deck._bounded_unresolved and not deck._fresh_rows
+        # Where the guards differ the other way: P1 merges a bounded unresolved union.
+        deck = merge_fixture(revision_config)
+        frontier = slab_of(deck, frontier_rows([[1, 2], [-1, 2]]))
+        deck._remember_unresolved(frontier_rows([[2]]))
+        deck._insert_cores(torch.tensor([[-3, -2]]))
+        deck.before_split(frontier, frontier_rows([[1]]).select(torch.empty(0, dtype=torch.long)))
+        assert deck.metrics.merged_pairs == 1
+        try:
+            validate_climb_config(replace(merge_config, climb_merge_guard="revision"))
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError("the revision guard ran without stamps")
+
+        # A failed wave restores rewritten slots, released slots and the free stack.
+        rolled = merge_fixture(tensor_config)
+        frontier = slab_of(rolled, frontier_rows([[1, 2], [-1, 2], [3, 4]]))
+        rolled._insert_cores(torch.tensor([[-5, -2]]))
+        slab = frontier.slab
+        assert slab is not None
+        before = (slab.S.clone(), slab.depth.clone(), slab.node_id.clone(), slab.nfree, frontier.slots.clone())
+        checkpoint = frontier.begin_transaction()
+        wave = rolled.checkpoint_frontier()
+        rolled.before_split(frontier, frontier_rows([[-3]]))
+        assert rolled.metrics.merged_pairs == 1 and len(frontier) == 2
+        frontier.restore(checkpoint)
+        rolled.restore_frontier(wave)
+        assert rolled._merge_armed and rolled.metrics.merged_pairs == 0 and not rolled._bounded_unresolved
+        assert all(torch.equal(x, y) for x, y in zip(
+            before[:3] + before[4:], (slab.S, slab.depth, slab.node_id, frontier.slots), strict=True,
+        )) and slab.nfree == before[3]
+        assert row_sets(frontier, rolled.codec) == {(1, 2), (-1, 2), (3, 4)}
 
     def _check_core_mask_operand_boxes() -> None:
         """A phase read through a bilinear operand box is not free, so replay keeps it."""
@@ -2863,7 +3033,7 @@ if __name__ == "__main__":
         assert not permanent._merge_armed
         resolvent = merge_fixture()
         resolvent._insert_cores(torch.tensor([[5, 6], [5, -6]]))
-        assert (5,) in resolvent._seen_cores
+        assert bool(resolvent._seen_cores.contains(torch.tensor([[5]])).item())
         # An allocation failure leaves frontier, trigger and counts untouched.
         failing_merge = merge_fixture()
         failing_rows = frontier_rows([[1, 2], [-1, 2]])
@@ -2896,6 +3066,7 @@ if __name__ == "__main__":
         rolled.restore_frontier(wave_state)
         assert rolled._merge_armed and rolled.metrics.merged_pairs == 0
         assert not rolled._bounded_unresolved and row_sets(rolled_pool, rolled.codec) == {(1, 2), (-1, 2)}
+        _check_slab_merge(frontier_rows, merge_fixture, row_sets, merge_config)
         # The total gate stops merge; the pre-split gate only defers it to pre-bound.
         for total, presplit, merged_at_split, merged_at_pop in (
             (False, True, 0, 0), (False, False, 0, 0), (True, True, 1, 1), (True, False, 0, 1),

@@ -26,6 +26,8 @@ class FrontierShape:
     provenance: bool
     relations: int = 0
     """Root relation multipliers per spec row; their rows follow ``alpha_rows``."""
+    stamps: bool = False
+    """Keep the core revision at which each row's signs last changed (merge guard P1)."""
 
     def row_bytes(self, plan: ColumnPlan) -> int:
         scalar = plan.col_break.element_size()
@@ -33,7 +35,7 @@ class FrontierShape:
             plan.padded_width * (1 + scalar * (self.alpha_rows + self.eta_rows))
             + scalar * self.alpha_rows * self.relations
             + self.decisions * plan.col_literal.element_size() + 2 * scalar + 2 * 4 + 2 + 16 * self.provenance
-            + 4 + 8
+            + 4 + 8 + 4 * self.stamps
         )
 
 
@@ -69,6 +71,7 @@ class TensorFrontier:
         self.decisions = plan.col_literal.new_empty((capacity, shape.decisions))
         self.node_id = torch.empty(capacity if shape.provenance else 0, device=device, dtype=torch.long)
         self.parent_id = torch.empty_like(self.node_id)
+        self.stamp = torch.empty(capacity if shape.stamps else 0, device=device, dtype=torch.int32)
         self.sign_keys: dict[int, int] = {}
         self.eta_keys: dict[int, int] = {}
         self.alpha_keys: dict[int, int] = {}
@@ -82,6 +85,8 @@ class TensorFrontier:
             yield name, getattr(self, name)
         if self.shape.relations:
             yield "lam", self.lam
+        if self.shape.stamps:
+            yield "stamp", self.stamp
 
     def grow(self, capacity: int) -> int:
         """Replace the backing tensors without moving any existing slot."""

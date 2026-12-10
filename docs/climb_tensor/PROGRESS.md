@@ -1043,3 +1043,231 @@ wall-clock results.
   worktree of HEAD); it is not in the CLIMB CI list and is unrelated to this
   step.
 - No GPU run in this step.
+
+## Step 5 — Merge on the slab
+
+`climb_tensor_merge` (off by default, requires `climb_tensor_frontier`) runs the
+existing merge directly on slab rows; whether to merge at all stays with
+`climb_merge_enabled`. `climb_merge_guard` selects the guard: `undo` (default,
+ACT's guard) or `revision` (the deck's P1 guard, requires `climb_tensor_merge`).
+`climb_tensor` now sets `climb_tensor_merge: true` (merge itself stays off there,
+as in `climb_plain`); no other preset changed.
+
+- `frontier_merge.py` (new): `SlabMerge.apply` reads pending rows from `S`
+  (plus this wave's active rows), keeps only the columns some row assigns, in
+  literal order, and runs the shared `_merge_frontier` on them. The hash, the
+  candidate order, the exact comparison and the greedy choice are the legacy
+  code, so the pairs are the same. A union whose surviving row is pending is
+  written in place into its slot (`S`, `eta` masked to the union's signs,
+  `rev = -1`, depth, rank fields, shared decisions, revived node id); the other
+  row's slot is released. A union whose surviving row is active is staged into a
+  free slot through `push`. The pool keeps its slab; before this step the first
+  merge converted it to the legacy pool (`replace_all`).
+- `literal_rowset.py` (new): `LiteralRowSet`, an exact set of canonical signed
+  literal rows held as tensors (an order-independent row hash proposes members,
+  exact row comparison decides). It replaces the three host-side byte-key sets
+  `_seen_cores`, `_bounded_unresolved` and `_fresh_rows` on both the legacy and
+  the slab path, and the wave journal now stores row tensors.
+- `climb.py`: `_complementary_pairs` / `_merge_frontier` take dense rows and a
+  guard object (`_UndoGuard`, `_RevisionGuard`) instead of byte keys;
+  `_merge` tries the slab merge first; `_drop_released_eta` and `_commit_merge`
+  are shared by both paths; `validate_climb_config` checks the two new fields;
+  the bounded/restricted contents are tracked only for the undo guard.
+- `frontier_pool.py`: the transaction undo log is generic (`SlotUndo`: prior
+  values of the fields written at some slots, and the released slots), so a
+  failed wave also restores merged rows; `journal`, `stamp`, the `revision`
+  source and `popped` (the last pop's slots) are new.
+- `frontier.py`: `FrontierShape.stamps` and `TensorFrontier.stamp [cap] int32`,
+  allocated only for the revision guard (+4 bytes per row).
+- `frontier_lift.py`: restricted rows reach the undo guard as tensors; the
+  literal codes no longer travel in the host receipt.
+- `bab.py`: the slab shape gets stamps under the revision guard; the pool gets
+  the core revision.
+
+Guards. ACT's guard refuses a pair whose union rebuilds a literal set that was
+bounded and stayed unresolved, unless propagation restricted either side since.
+It is keyed by row *contents* over the whole run, so per-row stamps cannot
+reproduce it bitwise: a restricted row that is merged away and later reappears
+(its union bounded again and split on the same column) is still "fresh" to the
+content guard but would be a new row to a stamp. The undo guard therefore uses
+the content sets above (device tensors, no byte keys). The P1 guard uses per-row
+stamps: a row's stamp is the core revision at which its signs last changed
+(stage, Lift write, merge); a pair may merge only if the current revision is
+greater than both stamps (plan version is 0 until Fold). An active row takes the
+stamp of the slot it was popped from (matched by node id; asserted), or the
+current revision if Lift wrote it at this hook. A union is itself a change, so
+P1 never chains merges within one fixed point. Outside the slab (after an
+overflow conversion) P1 has no stamps and does not merge.
+
+### CPU float64 gate
+
+```bash
+root=/home/guanqin/Downloads/ACT
+tmp=/tmp/ulw-climb-run.uDU8GZ
+py=/home/guanqin/envs/act-py312/bin/python
+ab="$root/.omo/climb-bench/ab"
+cpu() {
+  env CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+    taskset -c 0-3 "$py" "$@"
+}
+run() { cpu -m act.back_end.bab.climb_ab run --device cpu --dtype float64 "$@"; }
+IGN="--ignore climb_replay_rows --ignore climb_recheck_row_passes --ignore climb_recheck_calls --ignore climb_mandatory_admissions"
+run --out "$ab/step5_off" --config climb_tensor --set climb_merge_enabled=true --set climb_tensor_merge=false
+run --out "$ab/step5_on" --config climb_tensor --set climb_merge_enabled=true
+cpu -m act.back_end.bab.climb_ab compare "$ab/step5_off" "$ab/step5_on"
+cpu -m act.back_end.bab.climb_ab compare "$ab/step5_pre_tensor_merge" "$ab/step5_off"
+run --out "$ab/step5_plain_merge" --config climb_plain --set climb_merge_enabled=true
+cpu -m act.back_end.bab.climb_ab compare "$ab/step5_pre_plain_merge" "$ab/step5_plain_merge"
+run --out "$ab/step5_plain_slab" --config climb_plain --set climb_merge_enabled=true \
+  --set climb_tensor_frontier=true --set climb_tensor_lift=true --set climb_core_source=mask \
+  --set climb_tensor_merge=true
+cpu -m act.back_end.bab.climb_ab compare "$ab/step5_plain_merge" "$ab/step5_plain_slab" $IGN
+run --out "$ab/step5_revision" --config climb_tensor --set climb_merge_enabled=true --set climb_merge_guard=revision
+run --out "$ab/step5_tensor_nomerge" --config climb_tensor
+cpu -m act.back_end.bab.climb_ab compare "$ab/step4_bound" "$ab/step5_tensor_nomerge"
+run --out "$ab/step5_default"
+cpu -m act.back_end.bab.climb_ab compare "$ab/step0_ref2" "$ab/step5_default"
+cpu -m act.back_end.bab.climb
+cpu -m act.back_end.bab.bab
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash "$tmp/ci_climb.sh" "$root" "$tmp/ci_step5"
+```
+
+`step5_pre_*` are the same runs at `4863ec8` (before this step).
+
+1. **Slab merge vs legacy merge, `climb_tensor` + merge** (`step5_off` →
+   `step5_on`, 27 runs): **IDENTICAL**, including hex bounds, metadata and
+   wave traces. Merge fires in two runs: CI conv variant 1 (13 pairs, 5 unions,
+   one call) and Random 71 variant 1 (6 pairs, 4 unions, two calls).
+2. **Row sets replace the byte-key sets exactly:** `step5_pre_tensor_merge` vs
+   `step5_off` **IDENTICAL**; `step5_pre_plain_merge` vs `step5_plain_merge`
+   (legacy pool, no slab) **IDENTICAL**. Merge fires there in running example
+   variants 0 and 2 (5 pairs each) and Random 71 variant 1 (4 pairs).
+3. **Against `climb_plain` + merge** (`step5_plain_merge` vs
+   `step5_plain_slab`, slab + Lift + mask + slab merge, relations off):
+   26 of 27 runs bitwise equal; all 27 verdicts equal. The one difference is CI
+   conv variant 1 (`best_lower_bound` 0x1.531ae9d538c40p-7 vs
+   0x1.0a507d00f30c0p-7, both UNKNOWN at 24 nodes). It is not the merge: the
+   same slab base with the legacy merge (`step5_plain_slab_legacymerge`) gives
+   the slab merge's result bitwise (only byte counters differ), and a bisection
+   on that net (`step5_bisect_{frontier,frontier_lift,mask}`) shows the slab and
+   Lift match `climb_plain`, while `climb_core_source=mask` alone changes it.
+   This is the row Step 3 documented: the optimizer certifies it, the replay
+   does not, so `mask` admits its full conditions as a second core (2 cores vs
+   1, also with merge off in `step3_mask`/`step3_replay`). With merge off the
+   extra core changes nothing; with merge on, an unseen core arms a merge
+   (13 pairs) that `replay` never triggers. Per section 11 this comparison is
+   reported as verdict equality; the gate that isolates this step (1) is bitwise.
+4. **`climb_tensor` without merge** vs `step4_bound`: **IDENTICAL**
+   (`climb_tensor_merge: true` in the preset changes nothing while merge is off).
+5. **Default suite** vs `step0_ref2`: **IDENTICAL** (81 runs; the `B only`
+   trace counters are the ones added after that reference, as in Step 4).
+6. **Self-tests.** `python -m act.back_end.bab.climb` exits 0. The new
+   `_check_slab_merge` runs five scenarios (the paper's four-row frontier, a
+   pending+active pair, two active rows, the undo guard refusing and lifted) on
+   a legacy pool and on a slab pool and asserts equal row sets, pairs, literal
+   counts, node/parent ids, depths, shared decisions and guard set sizes, and
+   that the slab survives; P1 cases (rows older than the newest core merge,
+   rows changed after it do not, a popped active row, and a bounded unresolved
+   union that P1 merges and the undo guard refuses); config validation; and a
+   transaction rollback that restores `S`, depth, node ids, slot order and the
+   free stack. With the slab path's undo guard patched to admit every pair the
+   test fails (`AssertionError: undo_refused`). `python -m act.back_end.bab.bab`
+   exits 0.
+7. **CLIMB CI**, all `rc=0` (climb_mlp's wall time reflects shared cores):
+
+```text
+CI parity rc=0 5.5s
+CI climb_selftest rc=0 18.2s
+CI climb_mlp rc=0 424.7s
+CI climb_mlp_nocoarsen rc=0 41.1s
+CI reuse_climb rc=0 6.5s
+CI reuse_climb_refined rc=0 6.8s
+CI reuse_climb_split rc=0 8.8s
+CI reuse_climb_split_lin rc=0 8.0s
+CI_CLIMB_DONE
+```
+
+### Coverage
+
+Counted by wrapping the slab merge during a `climb_tensor` + merge suite run
+(`$tmp/step5_coverage.py`):
+
+| Guard | Merging calls | With active rows | Pending unions rewritten | Active unions staged | Slots released | Slab kept | In a transaction |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| undo | 3 | 3 | 7 | 2 | 17 | 3 | 0 |
+| revision | 3 | 3 | 15 | 0 | 8 | 3 | 0 |
+
+On CPU the planner is inactive, so no merge ran inside a wave transaction end
+to end; rollback is covered by the self-test only. No run overflowed the slab,
+so the P1 "no stamps outside the slab" branch is also self-test only.
+
+### Undo guard vs P1 guard (`step5_on` vs `step5_revision`)
+
+Verdicts, node counts and bound rows are equal on all 27 runs (17 CERTIFIED /
+5 FALSIFIED / 5 UNKNOWN, 234 nodes, 233 main bound rows). Only the two merging
+runs differ in the merge itself:
+
+| Run | undo: pairs / unions / literals | revision: pairs / unions / literals |
+|---|---:|---:|
+| CI conv variant 1 | 13 / 5 / 15 | 9 / 9 / 33 |
+| Random 71 variant 1 | 6 / 4 / 7 | 6 / 6 / 12 |
+
+P1 never chains merges inside one fixed point (a union has just changed), so it
+leaves more, longer unions. In the other direction, P1 admits a union that
+rebuilds a bounded unresolved row when a core arrived after both rows changed
+(self-test). `climb_merge_memo_rows` drops (497 → 331 over the suite) because P1
+keeps no content sets. No merged row was proved in either mode
+(`climb_merge_proved_rows` 0; the open rows were bounded again and split).
+
+### CPU measurements (`climb_tensor` + merge, legacy merge → slab merge)
+
+Bound rows by kind are unchanged (main 233, ν 260, replay/recheck/complement 0;
+95 waves; 71 bound core sources); discharges and unit writes unchanged; CPU host
+syncs 0 in every wave.
+
+Peak resident bytes per row: with the legacy merge, the first merge converts the
+pool, and the peaks include the legacy fields (`split_signs` 16,896,
+`incremental_alpha` 18,432, `lb`/`ub` 512 each, `incremental_eta` 512). With the
+slab merge only slab fields remain (S 960, alpha 7,680, eta 7,680, lam 512,
+decisions 36, ids 8 each, scalars as in Step 4); the revision guard adds
+`stamp` 4. Pool bytes copied, summed over the suite: 4,088,053 → 3,297,575
+(CI conv 3,239,918 → 2,446,151; Random 71 77,543 → 80,832, where the slab
+counts a full row per rewritten union).
+
+Phase CPU time, thread time over the `climb::` ranges, separate runs
+(`step5_timed_{false,true}`, both IDENTICAL to their untimed twins; logs
+`$tmp/measure_step5_{false,true}.log`), milliseconds summed over the suite:
+
+| Range | legacy merge | slab merge |
+|---|---:|---:|
+| Merge | 66.8 | 51.3 |
+| Pool | 129.9 | 100.8 |
+| Lift | 184.9 | 164.3 |
+| Branch | 65.3 | 57.7 |
+| Core | 338 | 329 |
+| Bound | 6,873 | 6,361 |
+| ν | 239 | 215 |
+
+Per merging run: Random 71 variant 1 merge 25.3 → 17.3 ms, pool 26.8 → 9.5 ms;
+CI conv variant 1 merge 12.7 → 12.0 ms, pool 16.2 → 12.5 ms. The merge range
+also runs on armed calls that find no pair (eight more runs). The pool and Lift
+gains come from keeping the slab after a merge (no conversion, compact pops and
+in-place Lift afterwards); Bound and ν moved within run-to-run variation on
+shared cores and are not attributed to this step. CPU phase times only; no GPU
+run in this step.
+
+### Deviations
+
+- **Content sets, not per-row stamps, for ACT's guard** (plan: "replace the
+  byte-key sets by per-row stamps"). The undo guard is keyed by contents across
+  the whole run, so stamps would change which pairs merge (example above) and
+  break the bitwise gate. The sets are now tensors with exact comparison; their
+  membership queries still read counts on the host at merge, Lift and wave
+  boundaries (one read per call). Stamps back the P1 guard.
+- **P1 reading.** "the revision grew since either row last changed" is read as
+  "current revision > both rows' stamps"; merged rows are stamped, so P1 does
+  not chain merges within one call. Plan version is 0 (no Fold yet).
+- **Cross-base gate** (gate 3) is verdict equality for CI conv variant 1, for
+  the Step 3 reason above.
+- `frontier_pool.py` is 315 non-blank, non-comment lines (about 290 before this
+  step); splitting it is left for a separate change.

@@ -40,6 +40,7 @@ VALID_ROOT_BOUNDS_REUSE: Final[tuple[str, ...]] = (
 )
 VALID_CLIMB_CORE_SOURCES: Final[tuple[str, ...]] = ("replay", "mask", "mask+check")
 VALID_CLIMB_RELATIONS: Final[tuple[str, ...]] = ("off", "cores", "cores+bound")
+VALID_CLIMB_MERGE_GUARDS: Final[tuple[str, ...]] = ("undo", "revision")
 # BaB subproblem-pool selection strategies (``--bab-bounding``).
 #
 #   value                | pool class          | order function                       | --bab-top-k | reference
@@ -203,6 +204,13 @@ class BaBConfig:
     Requires CLIMB with root_bounds_reuse='plain'."""
     climb_relation_pairs_cap: int = 64
     """Candidate pairs bounded per activation layer after the interval and root-sample filters."""
+    climb_tensor_merge: bool = False
+    """Merge complementary rows directly on the tensor frontier's columns; requires
+    climb_tensor_frontier. Whether to merge at all stays with climb_merge_enabled."""
+    climb_merge_guard: str = "undo"
+    """Pairs allowed to merge: 'undo' refuses a union that rebuilds a bounded unresolved row
+    unless propagation restricted a side since; 'revision' requires that the core revision
+    grew since either row last changed (requires climb_tensor_merge)."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True
@@ -381,6 +389,11 @@ class BaBConfig:
                 or not isinstance(self.climb_relation_pairs_cap, int)
                 or self.climb_relation_pairs_cap < 1):
             raise ConfigError("climb_relation_pairs_cap must be a positive integer")
+        if self.climb_merge_guard not in VALID_CLIMB_MERGE_GUARDS:
+            raise ConfigError(
+                f"Invalid climb_merge_guard {self.climb_merge_guard!r}; "
+                f"expected {VALID_CLIMB_MERGE_GUARDS}"
+            )
         if self.top_k < 0:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")
         if not math.isfinite(self.frontier_mem_safety) or not 0.0 <= self.frontier_mem_safety <= 1.0:

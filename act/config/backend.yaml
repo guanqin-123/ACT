@@ -100,6 +100,7 @@ bab_presets:
     climb_tensor_lift: true
     climb_core_source: "mask"
     climb_relations: "cores+bound"
+    climb_tensor_merge: true
 
   climb_split:
     solver_tier: "dual_alpha_eta"         # optimize slopes and split multipliers
@@ -400,6 +401,8 @@ backend:
     climb_core_source: "replay"   # replay | mask (read the plain-mode branching pass) | mask+check (both, asserted equal)
     climb_relations: "off"        # off | cores (root relation pairs as t=0 cores) | cores+bound (also lambda in every bound); plain mode
     climb_relation_pairs_cap: 64  # candidate pairs bounded per activation layer after the interval and sample filters
+    climb_tensor_merge: false     # merge complementary rows directly on the compact slab (merging itself: climb_merge_enabled)
+    climb_merge_guard: "undo"     # undo (no union rebuilding a bounded unresolved row unless restricted since) | revision (core revision grew since either row changed; needs climb_tensor_merge)
     # Ablation gates default on, preserving the existing CLIMB algorithm.
     climb_coarsening_enabled: true  # false admits full replay-certified literal rows
     climb_propagation_enabled: true # false learns cores but neither prunes, infers nor merges with them

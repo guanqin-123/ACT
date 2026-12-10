@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -22,20 +22,29 @@ if TYPE_CHECKING:
     from act.back_end.bab.frontier_memory import FrontierMemoryPlanner
 
 
+@dataclass(frozen=True, slots=True)
+class SlotUndo:
+    """Prior values of the fields a change wrote at ``slots``, and the slots it released."""
+
+    slots: torch.Tensor
+    fields: dict[str, torch.Tensor]
+    released: torch.Tensor
+
+
 @dataclass
 class SlabCheckpoint:
-    """Keep a slot map and an undo log of changed phases, not the warm payload."""
+    """Keep a slot map and an undo log of rewritten rows, not the whole payload."""
 
     slab: TensorFrontier
     order: torch.Tensor
     nfree: int
     capacity: int
     sign_keys: dict[int, int]
-    undo: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = field(default_factory=list)
+    undo: list[SlotUndo] = field(default_factory=list)
 
     def tensors(self) -> Iterator[torch.Tensor]:
-        for slots, signs, rev, released in self.undo:
-            yield from (slots, signs, rev, released)
+        for entry in self.undo:
+            yield from (entry.slots, *entry.fields.values(), entry.released)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +63,7 @@ class SlabTopKBounding(DiverseTopKBounding):
 
     def __init__(
         self, base: TopKBounding, slab: TensorFrontier, planner: FrontierMemoryPlanner, *, search_limit: int,
+        revision: Callable[[], int] | None = None,
     ) -> None:
         super().__init__(base.order, base.select_probe, k=base.k)
         self.climb_copies = base.climb_copies
@@ -66,6 +76,10 @@ class SlabTopKBounding(DiverseTopKBounding):
         self.row_bytes = slab.shape.row_bytes(slab.plan)
         self.initial_capacity = self.peak_capacity = slab.capacity
         self.growth_events = self.overflow_count = 0
+        # The core revision that stamps changed rows when the slab keeps stamps.
+        self.revision = revision
+        # Slots of the last pop; released, but not reused before the wave's merge.
+        self.popped = self.slots
 
     def __len__(self) -> int:
         return self.slots.numel() if self.slab is not None else super().__len__()
@@ -166,10 +180,10 @@ class SlabTopKBounding(DiverseTopKBounding):
         match state:
             case SlabCheckpoint():
                 slab = state.slab
-                for slots, signs, rev, released in reversed(state.undo):
-                    slab.S[slots] = signs
-                    slab.rev[slots] = rev
-                    slab.live[released] = True
+                for entry in reversed(state.undo):
+                    for name, values in entry.fields.items():
+                        getattr(slab, name)[entry.slots] = values
+                    slab.live[entry.released] = True
                 slab.nfree = state.nfree + slab.capacity - state.capacity
                 slab.sign_keys = state.sign_keys
                 self.slab, self.slots = slab, state.order
@@ -194,6 +208,7 @@ class SlabTopKBounding(DiverseTopKBounding):
             super().push(batch)
             return
         slots = slab.stage(batch, phases)
+        self.stamp(slots)
         order = torch.cat((self.slots, slots))
         slab.publish(batch, slots, phases)
         self.slots = order
@@ -237,6 +252,7 @@ class SlabTopKBounding(DiverseTopKBounding):
         if self.select_probe is not None:
             self.select_probe(result)
         slab.release(selected)
+        self.popped = selected
         self.slots = remaining
         if not len(self):
             slab.reset_schema()
@@ -306,9 +322,10 @@ class SlabTopKBounding(DiverseTopKBounding):
         slab = self.slab
         assert slab is not None
         survivors, dropped = update.survivors, update.dropped
-        if self.transaction is not None:
-            self.transaction.undo.append((survivors, slab.S[survivors], slab.rev[survivors], dropped))
+        self.journal(survivors, ("S", "rev"), dropped)
         slab.release(dropped)
+        if slab.shape.stamps:
+            self.stamp(survivors[(slab.S[survivors] != update.phases.signs).any(1)])
         slab.S[survivors] = update.phases.signs
         slab.rev[survivors] = update.revision
         for lid, rows in update.phases.keys.items():
@@ -317,8 +334,24 @@ class SlabTopKBounding(DiverseTopKBounding):
         if self.climb_copies is not None:
             self.climb_copies.copied += update.phases.signs.numel() + 4 * survivors.numel()
 
+    def journal(self, slots: torch.Tensor, names: tuple[str, ...], released: torch.Tensor) -> None:
+        """Log the rows about to be rewritten, so a failed wave can restore them."""
+        slab = self.slab
+        if self.transaction is None or slab is None:
+            return
+        if slab.shape.stamps:
+            names = (*names, "stamp")
+        self.transaction.undo.append(SlotUndo(slots, {name: getattr(slab, name)[slots] for name in names}, released))
+
+    def stamp(self, slots: torch.Tensor) -> None:
+        """Record that these rows' signs changed at the current core revision."""
+        slab = self.slab
+        if slab is not None and slab.shape.stamps:
+            assert self.revision is not None, "CLIMB invariant violated: stamped slab without a core revision"
+            slab.stamp[slots] = self.revision()
+
     def replace_all(self, batch: SubproblemBatch) -> None:
-        """Keep legacy merge semantics until merge itself operates on columns."""
+        """Legacy merge output: leave the slab for the compatibility pool."""
         super().replace_all(batch)
         self.slab = None
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from struct import pack
 from typing import TYPE_CHECKING
 
 import torch
@@ -145,8 +144,6 @@ class SlabLift:
             stale.to(torch.int32), alive.to(torch.int32), writes,
             torch.stack([used[layer.span].any() for layer in layers.values()]).to(torch.int32)
             if layers else writes[:0],
-            (closed.to(torch.long)[:, :slab.plan.col_literal.numel()] * slab.plan.col_literal).flatten()
-            if session._merge_enabled else writes[:0],
         )).tolist()
         invalid, *receipt = receipt
         assert not invalid, "CLIMB invariant violated: a core literal is outside the column plan"
@@ -161,14 +158,9 @@ class SlabLift:
         session.metrics.propagation_rows_scanned += sum(checked)
         session.metrics.prebound_discharged += len(dropped)
         session.metrics.unit_writes += sum(units)
-        if session._merge_enabled:
-            codes = receipt[3 * size + len(layers):]
-            width = slab.plan.col_literal.numel()
-            session._note_fresh_keys({
-                pack(f"={len(row)}q", *row)
-                for i, unit_count in enumerate(units) if unit_count
-                for row in [[v for v in codes[i * width:(i + 1) * width] if v]]
-            })
+        if session._tracks_contents and any(units):
+            restricted = closed[writes > 0, :slab.plan.col_literal.numel()]
+            session._note_fresh(restricted.to(torch.long) * slab.plan.col_literal)
 
         if selected:
             keep = torch.tensor(surviving, dtype=torch.long, device=device)

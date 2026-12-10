@@ -893,6 +893,7 @@ def verify_bab_batched(
             min(config.max_depth + max_split + config.presplit_levels, column_plan.padded_width),
             specs, specs if dual_config.per_class_alpha else 1, provenance,
             relations.count if relations is not None else 0,
+            stamps=config.climb_merge_guard == "revision",
         )
         root_rows = len(root_batch)
         # Free slots are stored as signed 32-bit indices.
@@ -904,7 +905,7 @@ def verify_bab_batched(
         if capacity >= root_rows:
             slab_pool = SlabTopKBounding(
                 climb_pool, TensorFrontier(column_plan, root_batch, slab_shape, capacity),
-                planner, search_limit=search_limit,
+                planner, search_limit=search_limit, revision=lambda: climb.library.revision,
             )
             pool = climb_pool = slab_pool
 
