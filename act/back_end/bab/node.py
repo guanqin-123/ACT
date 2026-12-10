@@ -508,6 +508,7 @@ def _selected_parent_sign_conflicts(
     return conflicts
 
 
+@torch.profiler.record_function("climb::branch")
 def split_neurons(
     batch: SubproblemBatch,
     net: Net,

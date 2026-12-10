@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from contextlib import nullcontext
 from functools import wraps
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Union, cast
@@ -43,7 +44,8 @@ from act.back_end.bab.node import (
     split_neurons,
     tensor_storage_bytes,
 )
-from act.back_end.bab.climb import ClimbSession
+from act.back_end.bab.climb import ClimbMetrics, ClimbSession
+from act.back_end.bab.climb_profile import CudaWaveSyncs, FrontierCopies
 from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui.bab_gui import BaBProgressEmitter
 from act.back_end.bab.frontier_memory import (
@@ -246,6 +248,7 @@ def _terminal_input_axes(batch: SubproblemBatch) -> tuple[torch.Tensor, torch.Te
     return valid.any(1), widths.argmax(1)
 
 
+@torch.profiler.record_function("climb::bound")
 def _solve_dual_batch(
     *,
     net: Net,
@@ -261,6 +264,7 @@ def _solve_dual_batch(
     round_policy: Optional[Any] = None,
     time_cap: Optional[float] = None,
     memory_planner: Optional[FrontierMemoryPlanner] = None,
+    climb_metrics: Optional[ClimbMetrics] = None,
 ) -> DualBatchResult:
     """Prepare BaB-specific bounds/state policy, then call ``DualSolver``."""
     solver = DualSolver()
@@ -432,6 +436,9 @@ def _solve_dual_batch(
         reuse_bounds_for_branching=use_root_dict,
         forward_frame=forward_frame,
     )
+    if climb_metrics is not None:
+        climb_metrics.adam_iterations += solver.last_alpha_iterations
+        climb_metrics.nu_pass_rows += solver.last_nu_pass_rows
     result = replace(result, base_reference_bounds=base_reference_bounds)
     if optimize:
         batch.incremental_alpha = result.alpha_state
@@ -615,6 +622,7 @@ def verify_bab_batched(
             )
         if climb is not None:
             meta.update(climb.metadata())
+            meta.update(_climb_storage_metadata())
         return meta
 
     pool = _build_bounding(
@@ -657,6 +665,21 @@ def verify_bab_batched(
 
     spec_layers = gather_input_spec_layers(net)
     root_bounds = seed_from_input_specs(spec_layers)
+    climb_pool = cast(TopKBounding, pool) if climb is not None else None
+    copies = FrontierCopies() if climb_pool is not None else None
+    syncs = CudaWaveSyncs() if climb is not None and root_bounds.lb.device.type == "cuda" else None
+    if climb_pool is not None:
+        climb_pool.climb_copies = copies
+
+    def _climb_storage_metadata() -> Dict[str, Any]:
+        assert copies is not None
+        return {
+            "climb_pool_bytes_copied": copies.copied - initial_copy_bytes,
+            "climb_bytes_per_row_by_field": dict(copies.peak_by_field),
+            "climb_host_syncs": syncs.total_current if syncs is not None else 0,
+        }
+
+    initial_copy_bytes = 0
     planner = FrontierMemoryPlanner(
         root_bounds.lb.device, config.frontier_mem_safety, config.frontier_offload,
         4 * max(1, _net_bound_elements(net)) * 256,
@@ -755,6 +778,7 @@ def verify_bab_batched(
                 optimize=presolve_tier in ("dual_alpha", "dual_alpha_eta"),
                 root_bounds_dict=root_fwd,
                 time_cap=_root_time_cap(),
+                climb_metrics=climb.metrics if climb is not None else None,
             )
         except TimeoutError:
             presolve = None
@@ -785,6 +809,7 @@ def verify_bab_batched(
                         "spec_rows_kept": 0,
                         "resolved_by": "root_presolve",
                         **(climb.metadata() if climb is not None else {}),
+                        **(_climb_storage_metadata() if climb is not None else {}),
                     },
                 )
             keep = torch.where(unproven)[0]
@@ -829,6 +854,9 @@ def verify_bab_batched(
         presolve = None
 
     pool.push(planner.prepare_push(pool, root_batch, allow_evict=True))
+    if copies is not None and climb_pool is not None:
+        initial_copy_bytes = copies.copied
+        climb_pool.observe_climb_storage()
     del root_batch
     presplit = presolve_bounds = presolve_sensitivities = None
     any_dropped_frontier_cap = False
@@ -850,7 +878,7 @@ def verify_bab_batched(
         falsified_lane: Optional[int],
         max_depth: int,
     ) -> Dict[str, Any]:
-        return {
+        row: dict[str, int | float | None | dict[str, float]] = {
             "iter": iteration,
             "K": k,
             "pool_before": pool_before,
@@ -864,6 +892,19 @@ def verify_bab_batched(
             ),
             "elapsed_s": _monotonic() - start,
         }
+        if climb is not None and copies is not None and climb_pool is not None:
+            row.update({
+                key: value - wave_pass_start[key]
+                for key, value in climb.metrics.pass_counts().items()
+            })
+            row.update(
+                climb_pool_bytes_copied=copies.copied - wave_copy_start,
+                climb_bytes_per_row_by_field=dict(copies.wave_by_field),
+                climb_host_syncs=syncs.wave if syncs is not None else 0,
+            )
+            if syncs is not None:
+                syncs.trace_row = row
+        return row
 
     any_dropped_max_depth = False
     any_retired_no_relu_candidate = False
@@ -1024,6 +1065,11 @@ def verify_bab_batched(
         batch_max_depth = 0
         iteration_before = iteration
         trace_before = len(trace) if trace is not None else 0
+        if climb is not None and copies is not None and climb_pool is not None:
+            wave_pass_start = climb.metrics.pass_counts()
+            wave_copy_start = copies.copied
+            copies.wave_by_field.clear()
+            climb_pool.observe_climb_storage()
         pending_children.clear()
         if progress_emitter is not None:
             progress_emitter.begin_wave()
@@ -1040,7 +1086,7 @@ def verify_bab_batched(
         climb_checkpoint: Optional[tuple[bool, int, int, int]] = None
         checkpoint_tensors: tuple[torch.Tensor, ...] = ()
         memory_checkpoint: tuple[bool, int] = planner.offloaded, planner.evicted_nodes
-        with planner.wave():
+        with (syncs.count() if syncs is not None else nullcontext()), planner.wave():
             if climb is not None:
                 in_prepop_climb = True
                 climb.before_pop(cast(TopKBounding, pool))
@@ -1138,6 +1184,7 @@ def verify_bab_batched(
                                 round_policy=_wave_policy,
                                 time_cap=dual_time_cap,
                                 memory_planner=planner,
+                                climb_metrics=climb.metrics if climb is not None else None,
                             )
                         except TimeoutError:
                             continue
@@ -1239,6 +1286,7 @@ def verify_bab_batched(
                         k_actual=candidate.batch_size, batch=candidate, config=config,
                         dual_config=dual_config, optimize=True, keep_rows=spec_keep_rows,
                         root_bounds_dict=node_root_fwd, time_cap=cap,
+                        climb_metrics=climb.metrics,
                     ),
                     _remaining, min(effective_batch, config.max_nodes - processed - k_actual),
                 )

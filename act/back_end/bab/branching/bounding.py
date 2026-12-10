@@ -68,7 +68,9 @@ from typing import Protocol
 from collections.abc import Callable, Iterator, Sequence
 
 import torch
+from torch.profiler import record_function
 
+from act.back_end.bab.climb_profile import FrontierCopies
 from act.back_end.bab.node import SubproblemBatch, _state_spec_row_count, tensor_storage_bytes
 from act.back_end.solver.solver_base import SolveStatus
 from act.back_end.solver.solver_dual import AlphaState
@@ -392,7 +394,9 @@ class TopKBounding(BoundingStrategy):
         self._decision_literals: torch.Tensor | None = None
         self._warm_state_present: torch.Tensor | None = None
         self._propagation_revision: torch.Tensor | None = None
+        self.climb_copies: FrontierCopies | None = None
 
+    @record_function("climb::pool")
     def push(self, batch: SubproblemBatch) -> None:
         if not batch.batch_size:
             return
@@ -412,8 +416,12 @@ class TopKBounding(BoundingStrategy):
             if resident is None else resident.concat(incoming)
         )
         self._assign(staged)
+        if self.climb_copies is not None:
+            self.climb_copies.copy(staged)
+            self.climb_copies.observe(staged)
         self._assert_push_transition(size_before, n_new)
 
+    @record_function("climb::pool")
     def pop(self, batch_size: int = 1) -> SubproblemBatch:
         """Pop a capped wave using this pool's ordered-index selection."""
         lb = self._lb
@@ -485,9 +493,11 @@ class TopKBounding(BoundingStrategy):
     def replace_all(self, batch: SubproblemBatch) -> None:
         """Replace without scoring; each lane keeps its own warm-state presence."""
         staged = TopKBounding()
+        staged.climb_copies = self.climb_copies
         staged.push(batch)
         self._assign(staged._resident_batch())
 
+    @record_function("climb::pool")
     def propagation_batch(self, revision: int) -> tuple[torch.Tensor, SubproblemBatch] | None:
         """Return rows not yet at a fixed point with ``revision``, without warm state.
 
@@ -502,8 +512,14 @@ class TopKBounding(BoundingStrategy):
             stale = torch.arange(resident.batch_size, device=resident.lb.device)
         else:
             stale = torch.where(checked != revision)[0]
-        return (stale, resident.drop_warm_state().select(stale)) if stale.numel() else None
+        if not stale.numel():
+            return None
+        batch = resident.drop_warm_state().select(stale)
+        if self.climb_copies is not None:
+            self.climb_copies.copy(batch)
+        return stale, batch
 
+    @record_function("climb::pool")
     def apply_propagation(
         self, selected: torch.Tensor, kept: torch.Tensor,
         propagated: SubproblemBatch, revision: int,
@@ -531,6 +547,10 @@ class TopKBounding(BoundingStrategy):
             if resident.propagation_revision is None else resident.propagation_revision.clone()
         )
         revisions[survivors] = revision
+        if self.climb_copies is not None:
+            self.climb_copies.copied += tensor_storage_bytes(
+                (revisions, *(signs[lid] for lid in (propagated.split_signs or {})))
+            )
         staged = replace(
             resident, split_signs=signs or None, propagation_revision=revisions,
             decision_literals=(resident.decision_literals if resident.decision_literals is not None
@@ -541,7 +561,11 @@ class TopKBounding(BoundingStrategy):
             retain[selected] = False
             retain[survivors] = True
             staged = staged.select(torch.where(retain)[0]) if retain.any() else None
+            if staged is not None and self.climb_copies is not None:
+                self.climb_copies.copy(staged)
         self._assign(staged)
+        if staged is not None and self.climb_copies is not None:
+            self.climb_copies.observe(staged)
 
     def _priority_scores(self, *, next_wave: bool = False) -> torch.Tensor:
         depths_t, lb = self._depths, self._lower_bound
@@ -556,7 +580,16 @@ class TopKBounding(BoundingStrategy):
     def _build(self, idx: torch.Tensor) -> SubproblemBatch:
         batch = self._resident_batch()
         assert batch is not None
-        return batch.select(idx)
+        result = batch.select(idx)
+        if self.climb_copies is not None:
+            self.climb_copies.copy(result)
+        return result
+
+    def observe_climb_storage(self) -> None:
+        if self.climb_copies is not None:
+            batch = self._resident_batch()
+            if batch is not None:
+                self.climb_copies.observe(batch)
 
     def _resident_batch(self) -> SubproblemBatch | None:
         if self._lb is None:

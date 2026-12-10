@@ -2320,6 +2320,27 @@ def _lt_spec_climb_reuse() -> Dict[str, Any]:
     ]}
 
 
+def _lt_spec_climb_running() -> Dict[str, Any]:
+    """Six ReLUs with property 3*r5 - 2*r6 <= 1e-6."""
+    device, dtype = get_default_device(), get_default_dtype()
+    layers = _lt_input([1, 2], -1.0, 1.0)
+    for weight, bias in (
+        ([[1.0, 1.0], [1.0, -1.0]], [0.0, 0.0]),
+        ([[1.0, -1.0], [1.0, -1.0]], [-1.0, 1.0]),
+        ([[1.0, 1.0], [1.0, 1.0]], [-2.0, -1.0]),
+        ([[3.0, -2.0]], [0.0]),
+    ):
+        layers.append({"kind": LayerKind.DENSE.value, "params": {
+            "in_features": 2, "out_features": len(bias),
+            "weight": torch.tensor(weight, device=device, dtype=dtype),
+            "bias": torch.tensor(bias, device=device, dtype=dtype),
+        }})
+        if len(bias) == 2:
+            layers.append({"kind": LayerKind.RELU.value, "params": {}})
+    layers.append(_lt_assert_le([1.0], 1e-6))
+    return {"layers": layers}
+
+
 def _lt_spec_bab_deep() -> Dict[str, Any]:
     # MLP with RELU activations + tight LINEAR_LE constraint engineered so
     # interval certification at the seed box cannot prove the property
@@ -2687,6 +2708,7 @@ LAYER_TESTING_SPECS: Dict[str, Any] = {
     f"{LAYER_TESTING_NAME_PREFIX}bab_deep":       _lt_spec_bab_deep,
     f"{LAYER_TESTING_NAME_PREFIX}climb_admission": _lt_spec_climb_admission,
     f"{LAYER_TESTING_NAME_PREFIX}climb_reuse":    _lt_spec_climb_reuse,
+    f"{LAYER_TESTING_NAME_PREFIX}climb_running":  _lt_spec_climb_running,
     # InKind / OutKind coverage examples: deterministic 1-net-per-kind so
     # CI's --generate + --validate-soundness + --verify --bab exercise every
     # branch in the verifier's seed / ASSERT-encoding / MILP-negation paths.

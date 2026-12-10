@@ -220,6 +220,9 @@ class ClimbMetrics:
     generated_children: int = 0
     main_bound_row_passes: int = 0
     main_bound_calls: int = 0
+    adam_iterations: int = 0
+    nu_pass_rows: int = 0
+    replay_rows: int = 0
     peak_frontier_rows: int = 0
     prebound_discharged: int = 0
     presplit_discharged: int = 0
@@ -262,17 +265,26 @@ class ClimbMetrics:
     def observe_frontier(self, pending_plus_active_rows: int) -> None:
         self.peak_frontier_rows = max(self.peak_frontier_rows, pending_plus_active_rows)
 
+    def pass_counts(self) -> Dict[str, int]:
+        return {
+            "climb_main_bound_row_passes": self.main_bound_row_passes,
+            "climb_adam_iterations": self.adam_iterations,
+            "climb_nu_pass_rows": self.nu_pass_rows,
+            "climb_replay_rows": self.replay_rows,
+            "climb_recheck_row_passes": self.recheck_row_passes,
+            "climb_complement_row_passes": self.complement_row_passes,
+        }
+
     def metadata(self) -> Dict[str, int | float]:
         if not self.enabled:
             return {}
         return {
             "climb_generated_children": self.generated_children,
-            "climb_main_bound_row_passes": self.main_bound_row_passes,
+            **self.pass_counts(),
             "climb_main_bound_calls": self.main_bound_calls,
             "climb_peak_frontier_rows": self.peak_frontier_rows,
             "climb_prebound_discharged": self.prebound_discharged,
             "climb_presplit_discharged": self.presplit_discharged,
-            "climb_recheck_row_passes": self.recheck_row_passes,
             "climb_recheck_calls": self.recheck_calls,
             "climb_recheck_time_s": self.recheck_time_s,
             "climb_coarsen_time_s": self.coarsen_time_s,
@@ -282,7 +294,6 @@ class ClimbMetrics:
             "climb_cores_inserted": self.cores_inserted,
             "climb_merged_pairs": self.merged_pairs,
             "climb_complement_calls": self.complement_calls,
-            "climb_complement_row_passes": self.complement_row_passes,
             "climb_complement_time_s": self.complement_time_s,
             "climb_steered_candidates": self.steered_candidates,
             "climb_cores_subsumed": self.library.subsumed if self.library is not None else 0,
@@ -814,6 +825,7 @@ def _merge_frontier(
 
 
 @torch.no_grad()
+@torch.profiler.record_function("climb::lift")
 def propagate(
     batches: Sequence[SubproblemBatch],
     library: CoreLibrary,
@@ -1505,6 +1517,7 @@ class ClimbSession:
             self._frontier_undo[1].update(keys - self._fresh_rows)
         self._fresh_rows |= keys
 
+    @torch.profiler.record_function("climb::merge")
     def _merge(
         self, pool: TopKBounding, active: Optional[SubproblemBatch] = None,
     ) -> Tuple[Optional[SubproblemBatch], torch.Tensor]:
@@ -1639,6 +1652,7 @@ class ClimbSession:
         """Record unresolved lanes that cannot use CLIMB's neuron-only splits."""
         self.metrics.retired_unknown_lanes += retired
 
+    @torch.profiler.record_function("climb::core")
     def learn(
         self,
         batch: SubproblemBatch,
@@ -1720,6 +1734,7 @@ class ClimbSession:
             refresh_rows_cap=self._refresh_rows_cap,
             forward_lin_max_perturbed=self._forward_lin_max_perturbed,
         )
+        self.metrics.replay_rows += replay_batch.batch_size
         if replay is not None:
             slack, costs = replay
             valid = is_certified(slack, self._out_kind)

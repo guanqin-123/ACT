@@ -520,6 +520,7 @@ class DualSolver(Solver):
         self._last_bounds: Bounds | None = None
         self.last_forward_bounds: dict[int, Bounds] | None = None
         self.last_alpha_iterations = 0
+        self.last_nu_pass_rows = 0
         self.last_alpha_stop_reason = "fixed"
 
     def capabilities(self) -> SolverCaps:
@@ -583,6 +584,7 @@ class DualSolver(Solver):
                 f"[K, *shape]; got dim={sample_bounds.lb.dim()}"
             )
         k_actual = int(sample_bounds.lb.shape[0])
+        self.last_nu_pass_rows = 0
 
         assert_layers = [
             layer
@@ -747,28 +749,32 @@ class DualSolver(Solver):
             branch_bounds = bounds_dict
             branch_nu = dual_result.nu_per_layer
             if branch_nu is None:
-                nu_pass = self.compute_certified_bound(
+                with torch.profiler.record_function("climb::nu"):
+                    nu_pass = self.compute_certified_bound(
+                        net,
+                        bounds_dict,
+                        c_rows,
+                        M=m_specs,
+                        alpha=dual_result.alpha_state,
+                        eta=dual_result.eta_state if split_signs is not None else None,
+                        split_signs=split_signs,
+                        return_nu_per_layer=True,
+                    )
+                branch_nu = nu_pass.nu_per_layer
+                self.last_nu_pass_rows = k_actual
+        elif return_nu:
+            with torch.profiler.record_function("climb::nu"):
+                branch_bounds, branch_nu = self.recompute_bounds_and_nu(
                     net,
                     bounds_dict,
                     c_rows,
-                    M=m_specs,
-                    alpha=dual_result.alpha_state,
-                    eta=dual_result.eta_state if split_signs is not None else None,
+                    m_specs,
+                    alpha_state=dual_result.alpha_state,
+                    eta_state=dual_result.eta_state if split_signs is not None else None,
                     split_signs=split_signs,
-                    return_nu_per_layer=True,
+                    per_class_alpha=dual_config.per_class_alpha,
                 )
-                branch_nu = nu_pass.nu_per_layer
-        elif return_nu:
-            branch_bounds, branch_nu = self.recompute_bounds_and_nu(
-                net,
-                bounds_dict,
-                c_rows,
-                m_specs,
-                alpha_state=dual_result.alpha_state,
-                eta_state=dual_result.eta_state if split_signs is not None else None,
-                split_signs=split_signs,
-                per_class_alpha=dual_config.per_class_alpha,
-            )
+            self.last_nu_pass_rows = k_actual
 
         witness_input = (
             x_candidate[:, input_ids].reshape(k_actual, *input_shape).detach()
