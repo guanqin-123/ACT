@@ -35,6 +35,7 @@ from act.config.config import BaBConfig, DualConfig
 from act.back_end.bab.branching.branching import BranchingScores, SplitDecision
 from act.back_end.bab.node import (
     SubproblemBatch,
+    _gather_box,
     _gather_optional_dict,
     _layer_neuron_count,
     _state_spec_row_count,
@@ -310,8 +311,8 @@ def gain_tested_decision(
                 signs[layer_id][row + 1, :, neuron] = -1.0
 
     probe = SubproblemBatch(
-        lb=branch_batch.lb.index_select(0, repeated_indices),
-        ub=branch_batch.ub.index_select(0, repeated_indices),
+        lb=_gather_box(branch_batch.lb, repeated_indices),
+        ub=_gather_box(branch_batch.ub, repeated_indices),
         depths=branch_batch.depths.index_select(0, repeated_indices),
         incremental_alpha=cast(
             Optional[AlphaState],

@@ -1833,6 +1833,71 @@ did. The draw now names the CPU; samples move to the bounds' device as before.
   (CPU) on `e5a2c18`, on `4863ec8` (steps 0-4 and the step 0 fix) and on
   `a0465fb` (steps 0-7 and both fixes): all 52 steps return 0 on each.
 
+## Root: one input box for neuron-split rows
+
+A neuron split changes a row's activation literals, never its input box
+X = [lb, ub]. Before this change the legacy pool of `climb_plain` stored one
+lb/ub row per subproblem: `_child_lanes` gathered lb and ub for every child
+with `index_select`, and every push concatenated the whole resident pool, X
+included. The slab (`climb_tensor`) already stored X once and expanded it on
+pop, but `split_neurons` still gathered a temporary X per child through
+`_child_lanes`.
+
+- `node.py`: `_shared_box(row, rows)` is `rows` views (row stride 0) of one
+  stored row. `_gather_box`, `_concat_box` and `_move_box` keep such a box as
+  that one row in `select`, `concat`, `to` and `_child_lanes`; a materialized
+  box takes the old `index_select`, `cat` and `to`. Two shared boxes
+  concatenate without a copy only when they view the same storage.
+  `split_input` and `split_input_nary` write their children's box, so they
+  make it contiguous first: input-split children own their rows and the shared
+  row is never written.
+- `bab.py`: `verify_bab_batched` stores the root box as one shared row when
+  the run branches on neurons (`_neuron_branching_supported`) and starts from
+  one root lane; input-domain runs keep per-row boxes.
+  `SubproblemBatch.from_bounds` is unchanged.
+- `multi_split.py`: the FSB/gain probe batch gathers its box with
+  `_gather_box`.
+- No `BaBConfig` field: the layout change leaves every result identical (gate
+  below) and applies to every neuron-branching run, so no preset changes.
+
+### CPU float64 gate (and one GPU run)
+
+- One X: a probe wraps `push` and `pop` of both pools (legacy and slab) and
+  `_child_lanes` (node and frontier) and checks that every batch holds lb and
+  ub as row-stride-0 views of the root's stored row. `climb_plain` and
+  `climb_tensor` on `mlp_plain_3x8_64x64`, `cnn2d_plain_4x1x8x8`,
+  `layer_testing_bab_deep` and `layer_testing_climb_reuse`: 214 batches,
+  0 violations, no input split. GPU float32, the VNN-COMP runner on
+  `TinyImageNet_resnet_medium` `prop_idx_4409` (30 s): 14 batches,
+  0 violations.
+- `climb_ab --config climb_plain` and `--config climb_tensor` with merge on,
+  against `5b1df57`: IDENTICAL. The default A/B suite against `step0_ref2`
+  (`e5a2c18`): IDENTICAL. The 25 non-CLIMB default paths against `5b1df57`:
+  IDENTICAL. The comparisons ignore `climb_pool_bytes_copied` and
+  `climb_bytes_per_row_by_field`, the counters this change moves.
+- bab, climb and climb_running self-tests, `check_parity` and the eight CLIMB
+  CI commands: rc 0.
+- Input splits: children of a shared-box parent through `split_input` and
+  `split_input_nary` are contiguous and cut at the expected coordinates, and
+  the shared row is unchanged (scratch check). The four input-split steps of
+  `act-bab.yml` ("BaB on VNNLIB — acasxu input splitting", "… safenlp
+  LP_EMBEDDING input splitting", "BaB split — input split (ACT nets)", "BaB
+  split + bounding — N-ary split + SA order"), run with the workflow's
+  environment, return 0 on this change and on `5b1df57`, with the same
+  verdict lines (1, 13, 2 and 2).
+
+### Measurement
+
+- `climb_pool_bytes_copied` over the CPU A/B suite (27 cases): `climb_plain`
+  5,469,938 → 5,084,114 bytes (−7.1%; MLP −13.8%, conv −3.2%, the lb/ub
+  share of a row there); `climb_tensor` with merge 3,297,575 unchanged (the
+  slab already stored X once; the removed copy is the per-child gather, which
+  this counter does not count).
+- On the VNN-COMP ResNets X is 2 × 12 KiB per row (CIFAR100, float32) or
+  2 × 48 KiB (TinyImageNet). On `prop_idx_4409` the `climb_plain` pool held
+  460 to 670 rows, so each push re-copied 43 to 63 MiB of X before this
+  change.
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,

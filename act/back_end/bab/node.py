@@ -127,8 +127,8 @@ class SubproblemBatch:
     def select(self, indices: torch.Tensor) -> SubproblemBatch:
         """Return the lanes at ``indices`` with every per-lane field preserved."""
         return SubproblemBatch(
-            lb=self.lb.index_select(0, indices.to(self.lb.device)),
-            ub=self.ub.index_select(0, indices.to(self.ub.device)),
+            lb=_gather_box(self.lb, indices),
+            ub=_gather_box(self.ub, indices),
             depths=self.depths.index_select(0, indices.to(self.depths.device)),
             incremental_alpha=cast(
                 Optional[AlphaState],
@@ -173,8 +173,8 @@ class SubproblemBatch:
             )
             presence.append(batch.warm_state_present & complete)
         return SubproblemBatch(
-            lb=torch.cat([self.lb, other.lb.to(self.lb.device)], dim=0),
-            ub=torch.cat([self.ub, other.ub.to(self.ub.device)], dim=0),
+            lb=_concat_box(self.lb, other.lb),
+            ub=_concat_box(self.ub, other.ub),
             depths=torch.cat([self.depths, other.depths.to(self.depths.device)], dim=0),
             incremental_alpha=cast(Optional[AlphaState], alpha),
             incremental_eta=_concat_padded_dict(
@@ -204,11 +204,11 @@ class SubproblemBatch:
 
     def to(self, device: torch.device | str) -> SubproblemBatch:
         """Return all state on ``device``, leaving this batch intact on failure."""
-        return replace(self, **{
+        return replace(self, lb=_move_box(self.lb, device), ub=_move_box(self.ub, device), **{
             field.name: _alpha_tree_map(
                 getattr(self, field.name), lambda tensor: tensor.to(device=device)
             )
-            for field in fields(self)
+            for field in fields(self) if field.name not in ("lb", "ub")
         })
 
     def drop_warm_state(self) -> SubproblemBatch:
@@ -230,6 +230,41 @@ class SubproblemBatch:
 # ---------------------------------------------------------------------------
 # Lane gather / bounds slicing / concat helpers
 # ---------------------------------------------------------------------------
+
+def _shared_box(row: torch.Tensor, rows: int) -> torch.Tensor:
+    """``rows`` input-box rows that all view the one stored ``row``."""
+    flat = row.reshape(-1)
+    return flat.as_strided((rows, flat.numel()), (0, 1))
+
+
+def _is_shared_box(box: torch.Tensor) -> bool:
+    """Whether every row of ``box`` views one stored row (row stride 0)."""
+    return box.dim() == 2 and box.shape[0] > 0 and box.stride(0) == 0
+
+
+def _gather_box(box: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Input-box rows at ``indices``; a shared box stays one stored row."""
+    if _is_shared_box(box):
+        return _shared_box(box[0], indices.numel())
+    return box.index_select(0, indices.to(box.device))
+
+
+def _concat_box(head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+    """Stack two input boxes; views of one stored row stay that one row."""
+    tail = _move_box(tail, head.device)
+    if _is_shared_box(tail) and (head.shape[0] == 0 or (
+        _is_shared_box(head) and head.data_ptr() == tail.data_ptr()
+    )):
+        return _shared_box(tail[0], head.shape[0] + tail.shape[0])
+    return torch.cat([head, tail], dim=0)
+
+
+def _move_box(box: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """``box`` on ``device``; a shared box moves its one stored row."""
+    if _is_shared_box(box):
+        return _shared_box(box[0].to(device=device), box.shape[0])
+    return box.to(device=device)
+
 
 def tensor_storage_bytes(
     tensors: Iterable[torch.Tensor], device: torch.device | str | None = None
@@ -467,8 +502,8 @@ def _child_lanes(
 ) -> SubproblemBatch:
     """Gather child lanes while leaving provenance for the BaB engine to assign."""
     return SubproblemBatch(
-        lb=batch.lb.index_select(0, parent_index.to(batch.lb.device)),
-        ub=batch.ub.index_select(0, parent_index.to(batch.ub.device)),
+        lb=_gather_box(batch.lb, parent_index),
+        ub=_gather_box(batch.ub, parent_index),
         depths=(
             batch.depths.index_select(0, parent_index.to(batch.depths.device))
             + depth_inc
@@ -500,6 +535,8 @@ def split_input(
     parent_index = torch.arange(n, device=device).repeat(2)
 
     children = _child_lanes(batch, parent_index, 1)
+    # Input splits write the box, so the children get rows of their own.
+    children.lb, children.ub = children.lb.contiguous(), children.ub.contiguous()
     children.ub[:n].scatter_(1, dims2, split_vals)
     children.lb[n:].scatter_(1, dims2, split_vals)
     return children, parent_index
@@ -635,6 +672,8 @@ def split_input_nary(
     section = torch.arange(k, device=device).repeat_interleave(n)
 
     children = _child_lanes(batch, parent_index, math.ceil(math.log2(k)))
+    # Input splits write the box, so the children get rows of their own.
+    children.lb, children.ub = children.lb.contiguous(), children.ub.contiguous()
     cut_c = cut_dim.to(device=device, dtype=torch.long).index_select(0, parent_index)
     cut_c2 = cut_c.unsqueeze(1)
     lb_at = children.lb.gather(1, cut_c2)

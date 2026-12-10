@@ -37,6 +37,7 @@ from act.config.config import (
     VALID_SOLVER_TIERS,
 )
 from act.back_end.bab.node import (
+    _shared_box,
     slice_bounds_dict,
     SubproblemBatch,
     slice_branching_state,
@@ -744,6 +745,10 @@ def verify_bab_batched(
         )
 
     root_batch = SubproblemBatch.from_bounds(root_bounds)
+    if root_batch.batch_size == 1 and _neuron_branching_supported(config):
+        # Neuron splits never change the input box: every row views this one.
+        root_batch.lb = _shared_box(root_batch.lb[0], 1)
+        root_batch.ub = _shared_box(root_batch.ub[0], 1)
     if climb is not None:
         root_batch.decision_literals = torch.empty((1, 0), dtype=torch.long, device=root_batch.lb.device)
     if provenance:
