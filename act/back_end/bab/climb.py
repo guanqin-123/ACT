@@ -1338,6 +1338,10 @@ def coarsen(
 
 def validate_climb_config(config: BaBConfig) -> None:
     """Fail before solving when CLIMB's soundness prerequisites are absent."""
+    if config.climb_tensor_frontier and (
+        not config.climb_enabled or config.root_bounds_reuse != "plain"
+    ):
+        raise ConfigError("climb_tensor_frontier requires CLIMB with root_bounds_reuse='plain'")
     if not config.climb_enabled:
         return
     failures: List[str] = []

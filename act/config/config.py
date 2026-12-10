@@ -186,6 +186,8 @@ class BaBConfig:
 
     climb_enabled: bool = False
     """Enable query-local CLIMB certificate replay and core propagation."""
+    climb_tensor_frontier: bool = False
+    """Store plain CLIMB frontier rows in a compact activation-column slab."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True

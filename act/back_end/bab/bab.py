@@ -46,6 +46,8 @@ from act.back_end.bab.node import (
 )
 from act.back_end.bab.climb import ClimbMetrics, ClimbSession
 from act.back_end.bab.climb_profile import CudaWaveSyncs, FrontierCopies
+from act.back_end.bab.frontier import ColumnPlan, FrontierShape, PackedPhases, TensorFrontier
+from act.back_end.bab.frontier_pool import SlabCheckpoint, SlabTopKBounding
 from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui.bab_gui import BaBProgressEmitter
 from act.back_end.bab.frontier_memory import (
@@ -853,6 +855,24 @@ def verify_bab_batched(
     if spec_keep_rows is not None or bool((root_batch.depths > 0).any().item()):
         presolve = None
 
+    slab_pool: SlabTopKBounding | None = None
+    if config.climb_tensor_frontier:
+        assert node_root_fwd is not None and climb is not None and climb_pool is not None
+        column_plan = ColumnPlan.build(climb.codec, node_root_fwd)
+        specs = int(spec_keep_rows.numel()) if spec_keep_rows is not None else int(assert_layer.params["M"])
+        max_split = max(1, config.multi_split_levels, config.ramp_split_levels)
+        slab_shape = FrontierShape(
+            config.max_depth + max_split + config.presplit_levels,
+            specs, specs if dual_config.per_class_alpha else 1, provenance,
+        )
+        capacity = planner.slab_capacity(
+            slab_shape.row_bytes(column_plan),
+            max(len(root_batch), config.max_nodes * (2**max_split - 1) + len(root_batch)),
+        )
+        if capacity >= len(root_batch):
+            slab_pool = SlabTopKBounding(climb_pool, TensorFrontier(column_plan, root_batch, slab_shape, capacity))
+            pool = climb_pool = slab_pool
+
     pool.push(planner.prepare_push(pool, root_batch, allow_evict=True))
     if copies is not None and climb_pool is not None:
         initial_copy_bytes = copies.copied
@@ -913,13 +933,17 @@ def verify_bab_batched(
     pending_oom_nodes = 0
     dropped_max_depth_nodes = 0
     pending_children: List[SubproblemBatch] = []
+    pending_phases: PackedPhases | None = None
+    pending_phase_owner: TensorFrontier | None = None
     _last_input_widths: Optional[list[float]] = None
 
     def _enqueue_children(
         parents: SubproblemBatch, children: SubproblemBatch, parent_index: torch.Tensor,
+        *, phases: PackedPhases | None = None,
     ) -> None:
         """Share provenance, frontier caps and CLIMB accounting for every split."""
         nonlocal node_counter, any_dropped_frontier_cap, dropped_frontier_cap_nodes
+        nonlocal pending_phases, pending_phase_owner
         if provenance:
             assert parents.node_id is not None
             children.parent_id = parents.node_id.index_select(
@@ -931,13 +955,21 @@ def verify_bab_batched(
             )
             node_counter += nc
         if progress_emitter is not None:
+            assert phases is None
             progress_emitter.record_children(parents, children, parent_index)
         # Commit terminal fallback and ordinary children together. A later
         # allocation failure must never requeue parents of already-pushed rows.
         if planner.active:
             pending_children.append(children)
+            if phases is not None:
+                assert slab_pool is not None and slab_pool.slab is not None
+                pending_phases, pending_phase_owner = phases, slab_pool.slab
         else:
-            pool.push(children)
+            if phases is None:
+                pool.push(children)
+            else:
+                assert slab_pool is not None
+                slab_pool.push(children, phases)
             if climb is not None:
                 climb.after_children(children.batch_size, len(pool))
             if frontier_cap > 0 and len(pool) > frontier_cap:
@@ -1071,6 +1103,7 @@ def verify_bab_batched(
             copies.wave_by_field.clear()
             climb_pool.observe_climb_storage()
         pending_children.clear()
+        pending_phases = pending_phase_owner = None
         if progress_emitter is not None:
             progress_emitter.begin_wave()
         # Optimizer output may mutate warm state, never domain geometry.
@@ -1082,7 +1115,7 @@ def verify_bab_batched(
         terminal_before: Dict[str, Any] = dict(terminal_stats) if planner.active else {}
         if planner.active and terminal_stats:
             terminal_before["terminal_failure_reasons"] = dict(terminal_stats["terminal_failure_reasons"])
-        frontier_checkpoint: Optional[SubproblemBatch] = None
+        frontier_checkpoint: SubproblemBatch | SlabCheckpoint | None = None
         climb_checkpoint: Optional[tuple[bool, int, int, int]] = None
         checkpoint_tensors: tuple[torch.Tensor, ...] = ()
         memory_checkpoint: tuple[bool, int] = planner.offloaded, planner.evicted_nodes
@@ -1299,12 +1332,17 @@ def verify_bab_batched(
                 if climb is not None:
                     if planner.active:
                         memory_checkpoint = planner.offloaded, planner.evicted_nodes
-                        frontier_checkpoint = cast(TopKBounding, pool).checkpoint()
+                        frontier_checkpoint = (
+                            slab_pool.begin_transaction() if slab_pool is not None
+                            else cast(TopKBounding, pool).checkpoint()
+                        )
                         climb_checkpoint = climb.checkpoint_frontier()
                         checkpoint_tensors = (
                             tuple(frontier_checkpoint.tensors()) if frontier_checkpoint is not None else ()
                         )
                     unresolved, kept_rows = climb.before_split(cast(TopKBounding, pool), unresolved)
+                    if isinstance(frontier_checkpoint, SlabCheckpoint):
+                        checkpoint_tensors = tuple(frontier_checkpoint.tensors())
                     unresolved_idx = unresolved_idx.index_select(0, kept_rows)
                 if config.terminal_lp_enabled and unresolved.batch_size:
                     from act.back_end.solver.solver_torchlp import solve_terminal_batch
@@ -1448,6 +1486,7 @@ def verify_bab_batched(
                                 dual_config,
                             )
                         multi = None
+                        phases: PackedPhases | None = None
                         multi_k = int(config.multi_split_levels)
                         if ramp_split_active and branch_batch.batch_size < config.ramp_split_lanes:
                             multi_k = max(multi_k, int(config.ramp_split_levels))
@@ -1590,7 +1629,14 @@ def verify_bab_batched(
                             if branch_batch is not None and decision is not None:
                                 if decision.kind == "input_axis":
                                     decision.fanout = fanout
-                                children, parent_index = decision.apply(branch_batch, net)
+                                slab = slab_pool.slab if slab_pool is not None else None
+                                if slab is not None and decision.kind == "neuron" and progress_emitter is None:
+                                    assert decision.layer_id is not None and decision.neuron_idx is not None
+                                    layers = decision.layer_id.reshape(-1, 1).expand(len(branch_batch), 1)
+                                    neurons = decision.neuron_idx.reshape(-1, 1).expand(len(branch_batch), 1)
+                                    children, parent_index, phases = slab.split_neurons(branch_batch, layers, neurons)
+                                else:
+                                    children, parent_index = decision.apply(branch_batch, net)
                     else:
                         scores = brancher.compute_scores(branch_batch, net)
                         legacy_decision = cast(Any, brancher).select(scores)
@@ -1627,9 +1673,16 @@ def verify_bab_batched(
                     if children is not None:
                         assert branch_batch is not None
                         branched_lanes += branch_batch.batch_size
-                        _enqueue_children(branch_batch, children, parent_index)
+                        _enqueue_children(
+                            branch_batch, children, parent_index,
+                            phases=phases if neuron_branching_supported else None,
+                        )
 
             if pending_children:
+                if pending_phases is not None and len(pending_children) > 1:
+                    assert pending_phase_owner is not None
+                    pending_children[-1] = pending_phase_owner.materialize(pending_children[-1], pending_phases)
+                    pending_phases = None
                 incoming = pending_children[0]
                 for extra_children in pending_children[1:]:
                     # Both sources and the concat destination coexist at peak.
@@ -1645,11 +1698,20 @@ def verify_bab_batched(
                     pool, incoming, (*batch.tensors(), *checkpoint_tensors),
                     allow_evict=effective_batch == 1,
                 )
-                pool.push(incoming)
+                if pending_phases is not None:
+                    assert slab_pool is not None and pending_phase_owner is not None
+                    if slab_pool.slab is None:
+                        dense = pending_phase_owner.materialize(incoming, pending_phases)
+                        pool.push(dense.to(incoming.lb.device))
+                    else:
+                        slab_pool.push(incoming, pending_phases)
+                else:
+                    pool.push(incoming)
                 wave_committed = True
                 if climb is not None:
                     climb.after_children(incoming.batch_size, len(pool))
                 pending_children.clear()
+                pending_phases = pending_phase_owner = None
             if frontier_cap > 0 and len(pool) > frontier_cap:
                 before_ids = pool.node_ids() if progress_emitter is not None else []
                 dropped = pool.evict_to(frontier_cap)
@@ -1737,6 +1799,8 @@ def verify_bab_batched(
                 k_lb = k_ub = node_lower_bound = None
                 frontier_checkpoint = climb_checkpoint = None
                 checkpoint_tensors = ()
+                if slab_pool is not None:
+                    slab_pool.transaction = None
 
         if planner.wave_oom:
             # Leave the exception handler before allocating during recovery:

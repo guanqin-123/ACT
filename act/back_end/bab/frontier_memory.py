@@ -177,6 +177,14 @@ class FrontierMemoryPlanner:
         """Leave half of currently available host RAM for unrelated work."""
         return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * .5)
 
+    def slab_capacity(self, row_bytes: int, search_limit: int) -> int:
+        """Reserve at most half of current CUDA headroom for persistent rows."""
+        if not self.active:
+            return search_limit
+        free = max(0, int(_cuda_budget_bytes(self.safety, self.device))
+                   - torch.cuda.memory_allocated(self.device))
+        return min(search_limit, free // (2 * row_bytes))
+
     def _relieve(self, pool: BoundingStrategy) -> None:
         """Offload complete storage if affordable, otherwise discard warm state."""
         if (self.offload and not self.offloaded and len(pool)
@@ -197,6 +205,11 @@ class FrontierMemoryPlanner:
         payload covers padding/selection scratch; ranking uses linear indices.
         """
         target = torch.device(device) if device is not None else self.device
+        from act.back_end.bab.frontier_pool import SlabTopKBounding
+
+        if isinstance(pool, SlabTopKBounding) and pool.slab is not None:
+            # Resident payload stays in its slots; wave adapters are per lane.
+            return 64 * len(pool) if pool.slots.device.type == target.type else 0
         tensors = tuple(t for t in pool.resident_tensors() if t.device.type == target.type)
         if not tensors:
             return 0

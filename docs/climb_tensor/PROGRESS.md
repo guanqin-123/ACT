@@ -256,3 +256,161 @@ mode is already active, it is left intact. GPU profiling was not run.
 - Existing large engine files were kept intact to limit Step 0 to
   instrumentation; the new CLI, profiling state and example self-test are in
   separate modules.
+
+## Step 1 — Column plan and int8 frontier slab
+
+`climb_tensor_frontier` is off by default and enabled in `climb_tensor`.
+Plain root-bound reuse, CLIMB, a neuron brancher and a TopK pool are required.
+`frontier.py` plans unstable ReLU columns against the final root bounds,
+stores one root box and compact per-slot state, and adapts selected rows to
+the unchanged solver. `frontier_pool.py` preserves ranking, tie/input order
+and TopK caps with slot indices; propagation updates phases and revisions in
+place. `bab.py` wires the pool and compact child phases into the wave.
+`frontier_memory.py` budgets slab allocation and rank scratch separately from
+legacy pop copies. `climb.py`, `config.py` and `backend.yaml` validate and
+configure the flag. `climb_ab.py` accepts a selected preset and overrides;
+no-argument run selection remains the Step 0 suite.
+
+### CPU float64 gates
+
+```bash
+root=/home/guanqin/Downloads/ACT
+tmp=/tmp/ulw-climb-run.uDU8GZ
+py=/home/guanqin/envs/act-py312/bin/python
+ab="$root/.omo/climb-bench/ab"
+cpu() {
+  env CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+    taskset -c 0-3 "$py" "$@"
+}
+cpu -m act.back_end.bab.climb_ab run --out "$ab/step1_off" --config climb_plain --device cpu --dtype float64
+cpu -m act.back_end.bab.climb_ab run --out "$ab/step1_on" --config climb_plain --set climb_tensor_frontier=true --device cpu --dtype float64
+cpu -m act.back_end.bab.climb_ab compare "$ab/step1_off" "$ab/step1_on"
+CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 bash "$tmp/ci_climb.sh" "$root" "$tmp/ci_step1"
+```
+
+Each variant produced 27 runs, with 11 branching random MLP cases and four
+distinct threshold-0 seed shapes. `compare`: **IDENTICAL**. The suite had
+15 CERTIFIED, 5 FALSIFIED and 7 UNKNOWN outcomes. Each variant took 104 waves:
+267 main bound rows, 1,572 Adam iterations, 294 ν rows, 78 replay rows,
+6 recheck rows, zero complement rows and zero CPU CUDA host-sync events.
+Lift scanned 175 rows, skipped 93, wrote 4 units and discharged 0 rows at
+either hook. There were 75 core insertions; neither relation nor terminal
+sources were enabled on this suite.
+
+```text
+CI parity rc=0
+CI climb_selftest rc=0
+CI climb_mlp rc=0
+CI climb_mlp_nocoarsen rc=0
+CI reuse_climb rc=0
+CI reuse_climb_refined rc=0
+CI reuse_climb_split rc=0
+CI reuse_climb_split_lin rc=0
+CI_CLIMB_DONE
+```
+
+Supplemental CPU checks: random MLP 71 at three thresholds with
+`bounding=diverse_split_signs` and `top_k=2` also compared `IDENTICAL`.
+`cpu "$tmp/check_step1_slots.py"` returned `SLOT_ROLLBACK_AND_CONVERSION_OK`
+after a slot discharge, a phase write, rollback and lossless conversion to
+the legacy pool.
+
+| Fixture (three thresholds) | Waves | Main rows | Pool copy bytes off → on |
+|---|---:|---:|---:|
+| CI conv | 12 | 33 | 3,819,244 → 1,510,619 |
+| CI reuse | 6 | 9 | 1,383 → 7,965 |
+| Running example | 17 | 49 | 72,979 → 103,949 |
+| CI MLP | 24 | 72 | 1,476,642 → 484,224 |
+| Random 11 | 5 | 7 | 1,475 → 5,647 |
+| Random 29 | 7 | 15 | 6,051 → 17,367 |
+| Random 47 | 9 | 23 | 15,675 → 31,283 |
+| Random 71 | 17 | 44 | 67,534 → 80,386 |
+| Random 113 | 7 | 15 | 8,955 → 18,927 |
+| Total | 104 | 267 | 5,469,938 → 2,260,367 |
+
+Median copy bytes/wave increased from 2,857 to 5,330; maximum fell from
+863,402 to 210,580. Median copy bytes/run were 2,949 → 8,603. Small
+frontiers can lose because padded dense storage charges all slab columns
+up front; the two largest fixtures account for the total reduction.
+Peak bytes per resident row by field, independently across fixtures:
+
+| Field | Off | On |
+|---|---:|---:|
+| Input lower / upper (each) | 512 | 0 (shared) |
+| Split signs | 512 | 960 |
+| Alpha | 18,432 | 7,680 |
+| Eta | 512 | 7,680 |
+| Decisions | 64 | 72 |
+| Depth / revision (each) | 8 | 4 |
+| Lower bound / parent margin (each) | 8 | 8 |
+| Warm-state presence | 1 | 1 |
+| Live flag / free slot | — | 1 / 4 |
+| Node and parent IDs | 0 | 0 |
+
+Pool copy counts cover destination payloads, not physical traffic. Push and
+pop move only incoming/selected **row payloads** instead of repacking the
+remaining frontier; ranking and ordered slot metadata still scale with
+frontier length. Legacy Lift adapters still visit all stale rows, potentially
+all `N`, before `K` is chosen. Thus payload cost including those adapters is
+`O(K + stale rows)`, not unconditionally `O(K)`; direct Lift is Step 2.
+
+CPU profiler range totals for the three random-71 cases (milliseconds,
+inclusive; ν nests under bound): bound 2,030 → 1,458, ν 89.6 → 60.4,
+core 251.8 → 209.3, Lift 103.9 → 121.7, merge 0.62 → 0.47,
+pool 28.2 → 40.3, branch 42.8 → 20.3. These are profiled ranges on shared
+cores, not a throughput claim. The full-suite profile was stopped after
+collection grew to about 8 GB; exactness was run without it.
+
+### GPU 0 float32, TF32 off
+
+```bash
+nets=(mlp_plain_3x8_64x64_3962224133 cnn2d_plain_4x1x8x8_32x8x16_4023708073)
+for i in 0 1; do
+  for tag in off on; do
+    flag=false; if [ "$tag" = on ]; then flag=true; fi
+    env CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
+      taskset -c 0-3 "$py" "$tmp/measure_step1.py" gpu run \
+      --out "$ab/step1_gpu_${tag}_${i}" --config climb_plain --device cuda --dtype float32 \
+      --net "${nets[$i]}" --batch-size 1024 --set max_nodes=48 --set frontier_mem_safety=0.8 \
+      --set "climb_tensor_frontier=$flag" > "$tmp/step1_gpu_${tag}_${i}.log" 2>&1
+  done
+done
+```
+
+All four runs exited 0. Verdicts, node counts and hex bound summaries
+matched in all six paired cases. MLP: UNKNOWN at 48 nodes for every threshold.
+Conv: CERTIFIED at 9, UNKNOWN at 48, CERTIFIED at 1.
+
+| Fixture/path | Slab `N_cap` | Max estimated memory-only K | Max planned K | ACT peak allocated MiB | Device peak MiB | Mean GPU util | Mean W |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MLP off | — | 144,201 | 17 | 16.93 | 17,888 | 85.3% | 211.3 |
+| MLP on | 49 | 147,897 | 17 | 16.94 | 17,888 | 66.4% | 166.7 |
+| Conv off | — | 29,324 | 17 | 44.28 | 17,940 | 59.8% | 154.0 |
+| Conv on | 49 | 29,173 | 17 | 44.28 | 17,956 | 46.6% | 141.5 |
+
+The memory-only estimate is the maximum pre-relief
+`(available - measured budget + common budget) // lane_bytes`, not an
+attempted wave size. The common budget is the lowest observed in the
+paired windows: 5,923,661,414 bytes for MLP and 5,902,899,609 for conv.
+`N_cap` was bounded by the search limit, not that budget.
+GPU CSV windows on December 10, 2026 were 23:28:47.477–23:28:58.884,
+23:29:03.358–23:29:09.073, 23:29:11.932–23:29:17.933 and
+23:29:21.493–23:29:29.751 local time, in table order (11, 5, 6, 8 samples).
+Device memory, utilization and power are device-wide saturation signals;
+they include unrelated GPU 0 activity. The ACT allocator peaks are
+per-process. These short searches were work-limited, not memory-limited,
+and do not demonstrate saturation or a larger achievable wave. No separate
+sampler or kernel profiler was started.
+
+### Scope and deviations
+
+- Legacy merge, offload and unsupported warm payloads (e.g. mixed alpha
+  cohorts or non-ReLU alpha trees) use the compatibility pool so neither
+  domains nor optimizer state are silently discarded. Retirement and
+  certification rules are unchanged. Dividing available headroom between
+  slab and wave avoids reserving the entire budget in a non-reclaimable
+  slab. No memory-pressure fallback fired on these GPU runs.
+- The compact branch path covers the normal binary decision. Joint,
+  presplit, terminal-fallback and progress-observed branch construction
+  still use their existing child adapter before packing into free slots.
+  No `DualSolver` changes. No commit.

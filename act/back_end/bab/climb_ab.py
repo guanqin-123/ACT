@@ -139,8 +139,12 @@ class _BoundTrace(list[dict[str, Json]]):
         popped: list[float] = []
         evaluated: list[float] = []
         effective: list[float] = []
-        frontier = frame.f_locals["pool"].checkpoint()
-        frontier_lb = None if frontier is None else float(frontier.lower_bound.min())
+        pool = frame.f_locals["pool"]
+        if hasattr(pool, "frontier_lower_bound"):
+            frontier_lb = pool.frontier_lower_bound()
+        else:
+            frontier = pool.checkpoint()
+            frontier_lb = None if frontier is None else float(frontier.lower_bound.min())
         if count:
             wave = frame.f_locals
             batch: SubproblemBatch = wave["original_batch"]
@@ -178,7 +182,7 @@ def _byte_counts(fields: dict[str, Json]) -> dict[str, Json]:
     return {key: value for key, value in fields.items() if "bytes" in key}
 
 
-def _run(root: Path, out: Path) -> int:
+def _run(root: Path, args: argparse.Namespace) -> int:
     # Direct script execution has imported no ACT modules yet. With -m, the
     # active package is already selected and cannot be replaced in-process.
     if root != SOURCE_ROOT and "act" in sys.modules:
@@ -201,22 +205,34 @@ def _run(root: Path, out: Path) -> int:
     if act.__file__ is None or not Path(act.__file__).resolve().is_relative_to(root / "act"):
         print(f"ACT did not import from {root}")
         return 2
-    initialize_device("cpu", "float64")
+    initialize_device(args.device, args.dtype)
     torch.set_num_threads(1)
-    torch.use_deterministic_algorithms(True)
+    if args.device == "cpu":
+        torch.use_deterministic_algorithms(True)
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    out = args.out
     out.mkdir(parents=True, exist_ok=True)
     presets = load_bab_presets()
     presets.setdefault("climb_plain", presets["climb_refined"] | PLAIN_OVERRIDES)
+    selected_presets = (args.config,) if args.config else PRESETS
+    if any(name not in presets for name in selected_presets):
+        print(f"Unknown BaB preset: {args.config}")
+        return 2
+    overrides = dict(args.set)
     dual = DualConfig(n_iters=12)
     print(f"ACT checkout: {root}", flush=True)
     with TemporaryDirectory(prefix="act-climb-ab-") as directory:
         factory = NetFactory(BackendConfig.from_yaml().generation.net_factory,
                              output_dir=directory, write_manifest=False)
-        nets = [(f"random_mlp_{seed}", _random_mlp(factory, seed)) for seed in MLPS]
+        nets = [(f"random_mlp_{seed}", _random_mlp(factory, seed)) for seed in MLPS
+                if not args.net or f"random_mlp_{seed}" in args.net]
         nets += [(name, slice_net_to_sample(load_net_from_file(
-            str(root / "act/back_end/examples/nets" / f"{name}.json"), target_device="cpu",
-        ), 0)) for name in NETS]
-        nets.append(("layer_testing_climb_running", _running_example(factory)))
+            str(root / "act/back_end/examples/nets" / f"{name}.json"), target_device=args.device,
+        ), 0)) for name in NETS if not args.net or name in args.net]
+        if not args.net or "layer_testing_climb_running" in args.net:
+            nets.append(("layer_testing_climb_running", _running_example(factory)))
         count = branched_random = 0
         seed_shapes = {}
         for name, net in nets:
@@ -226,13 +242,13 @@ def _run(root: Path, out: Path) -> int:
             for variant, offset in enumerate(offsets):
                 params["d"] = original_d + offset
                 params["thresholds"] = original_thresholds + offset
-                for preset in PRESETS:
+                for preset in selected_presets:
                     torch.manual_seed(42)
                     random.seed(42)
-                    config = BaBConfig(**(presets[preset] | {"max_nodes": 24, "max_depth": 8}))
+                    config = BaBConfig(**(presets[preset] | {"max_nodes": 24, "max_depth": 8} | overrides))
                     trace = _BoundTrace()
                     with patch.object(bab, "_solve_dual_batch", trace.observe_root(bab._solve_dual_batch)):
-                        result = bab.verify_bab_batched(net, DualSolver, config, max_batch_size=4,
+                        result = bab.verify_bab_batched(net, DualSolver, config, max_batch_size=args.batch_size,
                                                         time_budget_s=600, dual_config=dual, trace=trace)
                     meta = result.metadata or {}
                     if meta.get("exhausted_budget_time"):
@@ -259,6 +275,8 @@ def _run(root: Path, out: Path) -> int:
                     )
                     count += 1
     print(f"Runs: {count}; branching random MLP runs: {branched_random}", flush=True)
+    if args.net or "climb_plain" not in selected_presets:
+        return 0
     distinct = len(set(seed_shapes.values()))
     print(f"Distinct branching shapes: {distinct}/{len(MLPS)} (climb_plain, threshold 0)")
     for name, shape in seed_shapes.items():
@@ -311,19 +329,39 @@ def _compare(a: Path, b: Path) -> int:
     return 0
 
 
+def _override(raw: str) -> tuple[str, Json]:
+    """Parse a BaBConfig override with JSON booleans and numbers."""
+    name, sep, text = raw.partition("=")
+    if not sep or not name or not text:
+        raise argparse.ArgumentTypeError("expected FIELD=VALUE")
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        value = text
+    if isinstance(value, (list, dict)):
+        raise argparse.ArgumentTypeError("expected a scalar configuration value")
+    return name, value
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--act-root", type=Path, default=SOURCE_ROOT)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--out", type=Path, required=True)
-    run.add_argument("--device", choices=("cpu",), default="cpu")
-    run.add_argument("--dtype", choices=("float64",), default="float64")
+    run.add_argument("--config", help="run just this BaB preset")
+    run.add_argument("--set", action="append", type=_override, default=[], metavar="FIELD=VALUE")
+    run.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    run.add_argument("--dtype", choices=("float64", "float32"), default="float64")
+    run.add_argument("--net", action="append", choices=(
+        *NETS, *(f"random_mlp_{seed}" for seed in MLPS), "layer_testing_climb_running",
+    ))
+    run.add_argument("--batch-size", type=int, default=4)
     compare = sub.add_parser("compare")
     compare.add_argument("a", type=Path)
     compare.add_argument("b", type=Path)
     args = parser.parse_args()
-    return _run(args.act_root.resolve(), args.out) if args.command == "run" else _compare(args.a, args.b)
+    return _run(args.act_root.resolve(), args) if args.command == "run" else _compare(args.a, args.b)
 
 
 if __name__ == "__main__":
