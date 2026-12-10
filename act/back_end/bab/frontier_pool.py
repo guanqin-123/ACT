@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from copy import copy
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 from torch.profiler import record_function
@@ -16,6 +17,9 @@ from torch.profiler import record_function
 from act.back_end.bab.branching.bounding import DiverseTopKBounding, TopKBounding, _advance_order_schedule
 from act.back_end.bab.frontier import PackedPhases, TensorFrontier
 from act.back_end.bab.node import SubproblemBatch
+
+if TYPE_CHECKING:
+    from act.back_end.bab.frontier_memory import FrontierMemoryPlanner
 
 
 @dataclass
@@ -25,6 +29,7 @@ class SlabCheckpoint:
     slab: TensorFrontier
     order: torch.Tensor
     nfree: int
+    capacity: int
     sign_keys: dict[int, int]
     undo: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = field(default_factory=list)
 
@@ -36,13 +41,20 @@ class SlabCheckpoint:
 class SlabTopKBounding(DiverseTopKBounding):
     """Use compact pending rows until the planner needs ordinary offload."""
 
-    def __init__(self, base: TopKBounding, slab: TensorFrontier) -> None:
+    def __init__(
+        self, base: TopKBounding, slab: TensorFrontier, planner: FrontierMemoryPlanner, *, search_limit: int,
+    ) -> None:
         super().__init__(base.order, base.select_probe, k=base.k)
         self.climb_copies = base.climb_copies
         self.diverse = isinstance(base, DiverseTopKBounding)
         self.slab: TensorFrontier | None = slab
         self.slots = slab.free.new_empty(0, dtype=torch.long)
         self.transaction: SlabCheckpoint | None = None
+        self.planner = planner
+        self.search_limit = search_limit
+        self.row_bytes = slab.shape.row_bytes(slab.plan)
+        self.initial_capacity = self.peak_capacity = slab.capacity
+        self.growth_events = self.overflow_count = 0
 
     def __len__(self) -> int:
         return self.slots.numel() if self.slab is not None else super().__len__()
@@ -94,18 +106,42 @@ class SlabTopKBounding(DiverseTopKBounding):
     def projected_push_bytes(self, batch: SubproblemBatch) -> int:
         slab = self.slab
         if slab is not None and len(batch) <= slab.nfree and slab.can_store(batch):
-            return 2 * len(batch) * slab.shape.row_bytes(slab.plan)
+            return 2 * len(batch) * self.row_bytes
         if slab is not None:
             return self.storage_bytes() + 2 * (len(self) + len(batch)) * (
-                slab.shape.row_bytes(slab.plan) + 2 * batch.input_dim * batch.lb.element_size()
+                self.row_bytes + 2 * batch.input_dim * batch.lb.element_size()
             )
         return super().projected_push_bytes(batch)
+
+    def reserve(self, batch: SubproblemBatch) -> None:
+        """Grow for a compatible push, or leave it to the existing overflow path."""
+        slab = self.slab
+        if slab is None or len(batch) <= slab.nfree or not slab.can_store(batch):
+            return
+        required = slab.capacity - slab.nfree + len(batch)
+        copied = self.planner.grow_slab(slab, required, self.search_limit)
+        if copied is None:
+            self.overflow_count += 1
+            return
+        self.peak_capacity = slab.capacity
+        self.growth_events += 1
+        if self.climb_copies is not None:
+            self.climb_copies.copied += copied
+
+    def slab_metadata(self) -> dict[str, int]:
+        return {
+            "climb_slab_initial_capacity": self.initial_capacity,
+            "climb_slab_peak_capacity": self.peak_capacity,
+            "climb_slab_growth_events": self.growth_events,
+            "climb_slab_overflow_count": self.overflow_count,
+            "climb_slab_bytes_per_row": self.row_bytes,
+        }
 
     def begin_transaction(self) -> SubproblemBatch | SlabCheckpoint | None:
         slab = self.slab
         if slab is None:
             return super().checkpoint()
-        self.transaction = SlabCheckpoint(slab, self.slots, slab.nfree, dict(slab.sign_keys))
+        self.transaction = SlabCheckpoint(slab, self.slots, slab.nfree, slab.capacity, dict(slab.sign_keys))
         return self.transaction
 
     def frontier_lower_bound(self) -> float | None:
@@ -123,7 +159,7 @@ class SlabTopKBounding(DiverseTopKBounding):
                     slab.S[slots] = signs
                     slab.rev[slots] = rev
                     slab.live[released] = True
-                slab.nfree = state.nfree
+                slab.nfree = state.nfree + slab.capacity - state.capacity
                 slab.sign_keys = state.sign_keys
                 self.slab, self.slots = slab, state.order
                 self._assign(None)
@@ -133,9 +169,11 @@ class SlabTopKBounding(DiverseTopKBounding):
 
     @record_function("climb::pool")
     def push(self, batch: SubproblemBatch, phases: PackedPhases | None = None) -> None:
-        slab = self.slab
         if not len(batch):
             return
+        if not self.planner.active:
+            self.reserve(batch)
+        slab = self.slab
         if slab is None or len(batch) > slab.nfree or not slab.can_store(batch):
             if phases is not None:
                 assert slab is not None, "CLIMB invariant violated: packed signs lost their plan"
@@ -149,7 +187,7 @@ class SlabTopKBounding(DiverseTopKBounding):
         slab.publish(batch, slots, phases)
         self.slots = order
         if self.climb_copies is not None:
-            self.climb_copies.copied += len(batch) * slab.shape.row_bytes(slab.plan)
+            self.climb_copies.copied += len(batch) * self.row_bytes
             self.observe_climb_storage()
 
     def pop_slots(self, size: int) -> tuple[torch.Tensor, torch.Tensor]:

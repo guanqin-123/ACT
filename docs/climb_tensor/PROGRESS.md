@@ -414,3 +414,93 @@ sampler or kernel profiler was started.
   presplit, terminal-fallback and progress-observed branch construction
   still use their existing child adapter before packing into free slots.
   No `DualSolver` changes. No commit.
+
+## Step 1 fix — Memory-bounded slab growth
+
+The initial slab is limited to four planned batches (or all root rows if
+larger), the search limit and the current memory allowance. A compatible push
+that would fill the slab doubles its capacity, or requests enough for the
+whole push if larger. The budget must fit the full replacement alongside the
+old allocation: half of unallocated CUDA budget (safety 1.0 when the wave
+planner is disabled) or the existing host-memory allowance. When it cannot fit,
+the pool follows its existing legacy conversion and memory-relief path.
+Growth preserves resident slot indices, the order vector and reuse order.
+Slab growth is included in memory-peak reporting, but not in the per-lane
+solver calibration.
+
+Decision storage is limited by both the configured depth and the padded
+root-unstable width. The slab stores `int32` for codecs whose signed literal
+IDs fit, and widens to `int64` at the existing batch boundary. A codec whose
+IDs exceed `int32` retains `int64` storage.
+
+### CPU float64 gate commands
+
+```bash
+root=/home/guanqin/Downloads/ACT-smoke
+tmp=/tmp/ulw-climb-run.uDU8GZ
+py=/home/guanqin/envs/act-py312/bin/python
+ab=/home/guanqin/Downloads/ACT/.omo/climb-bench/ab
+cd "$root"
+export CUDA_VISIBLE_DEVICES= PYTHONPATH="$root" TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1
+cpu() { taskset -c 0-3 "$py" "$@"; }
+climb_ab() { cpu -m act.back_end.bab.climb_ab "$@"; }
+
+# (a)
+cpu -u "$tmp/climb_resnet_smoke.py"
+# (b)
+climb_ab run --out "$ab/fix1_default" --device cpu --dtype float64
+climb_ab compare "$ab/step0_ref2" "$ab/fix1_default"
+# (c)
+climb_ab run --out "$ab/fix1_off" --config climb_plain --device cpu --dtype float64
+climb_ab run --out "$ab/fix1_on" --config climb_plain --set climb_tensor_frontier=true --device cpu --dtype float64
+climb_ab compare "$ab/fix1_off" "$ab/fix1_on"
+cpu "$tmp/climb_ab_tiny.py" run --out "$ab/fix1_tiny" --config climb_plain --set climb_tensor_frontier=true --device cpu --dtype float64
+climb_ab compare "$ab/fix1_off" "$ab/fix1_tiny"
+# (d)
+bash "$tmp/ci_climb.sh" "$root" "$tmp/ci_fix1"
+
+cpu "$tmp/check_fix1_slots.py"
+```
+
+Default presets versus `step0_ref2`: 81 paired runs, 30 branching random
+MLP cases, and `IDENTICAL` on verdicts, exact bounds and search traces.
+
+The CIFAR100 ResNet smoke command exited 0. Both configurations returned
+`UNKNOWN` under the 60-second CPU budget (`climb_plain`: 61.3 s elapsed;
+`climb_plain` with the slab: 64.7 s). Both recorded zero main-bound rows.
+The slab initialized at 64 rows and peaked at 64, with zero growths and zero
+overflows. The planner's estimate fell from **10,028,846 to 2,033,958
+bytes/row**: decision storage went from 1,000,001 `int64` entries to 1,280
+`int32` entries; the other per-row terms are unchanged. This was an
+allocation smoke test, not a search-throughput measurement.
+
+Both `climb_plain` comparisons printed `IDENTICAL`. Each arm ran 27 cases
+and took 104 waves: 15 CERTIFIED, 5 FALSIFIED, and 7 UNKNOWN. One case
+finished at root presolve without a slab. The remaining 26 started at 16
+slots in automatic mode or one slot in tiny mode; both peaked at 25 slots
+across the suite (the search limit in this gate). Automatic mode grew four
+times across four cases. Tiny mode grew 55 times across 21 cases, with up
+to five growths in one case. Neither mode overflowed. The tiny run overrides
+only initial capacity; there is no new production configuration option.
+
+The separate slot check forced growth between checkpoint and rollback and
+forced the host budget below the next push's requirement:
+
+```text
+GROWTH_ROLLBACK_OK
+BUDGET_OVERFLOW_ORDER_OK
+```
+
+CPU CLIMB CI exited 0:
+
+```text
+CI parity rc=0 4.7s
+CI climb_selftest rc=0 14.4s
+CI climb_mlp rc=0 187.5s
+CI climb_mlp_nocoarsen rc=0 7.2s
+CI reuse_climb rc=0 4.0s
+CI reuse_climb_refined rc=0 3.8s
+CI reuse_climb_split rc=0 3.8s
+CI reuse_climb_split_lin rc=0 3.8s
+CI_CLIMB_DONE
+```

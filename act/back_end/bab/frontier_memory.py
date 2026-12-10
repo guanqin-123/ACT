@@ -19,6 +19,7 @@ import torch
 
 if TYPE_CHECKING:
     from act.back_end.bab.branching.bounding import BoundingStrategy
+    from act.back_end.bab.frontier import TensorFrontier
     from act.back_end.bab.node import SubproblemBatch
     from act.config.config import BaBConfig
 
@@ -96,7 +97,7 @@ class MemoryBudget:
 class FrontierMemoryPlanner:
     """Manage storage pressure while the BaB loop owns its single effective K.
 
-    CPU and safety=0 never inspect allocator state or move tensor payloads.
+    CPU and safety=0 do not apply wave planning or move tensor payloads.
     Host offload retains complete domains; only a last-resort eviction loses
     coverage, and its count must veto an empty-frontier certificate.
     """
@@ -111,6 +112,7 @@ class FrontierMemoryPlanner:
         self.offload = offload
         self.lane_bytes = max(1, estimated_lane_bytes)
         self._observed_lane_bytes = 0
+        self._pre_growth_wave_peak: int | None = None
         self.peak_allocated_bytes = 0
         self.peak_reserved_bytes = 0
         self.offloaded = False
@@ -178,12 +180,23 @@ class FrontierMemoryPlanner:
         return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * .5)
 
     def slab_capacity(self, row_bytes: int, search_limit: int) -> int:
-        """Reserve at most half of current CUDA headroom for persistent rows."""
-        if not self.active:
-            return search_limit
-        free = max(0, int(_cuda_budget_bytes(self.safety, self.device))
-                   - torch.cuda.memory_allocated(self.device))
-        return min(search_limit, free // (2 * row_bytes))
+        """Budget the full replacement while the current slab is still live."""
+        if self.device.type != "cuda":
+            budget = self._host_available()
+        else:
+            limit = int(_cuda_budget_bytes(self.safety if self.active else 1.0, self.device))
+            budget = max(0, limit - torch.cuda.memory_allocated(self.device)) // 2
+        return min(search_limit, budget // row_bytes)
+
+    def grow_slab(self, slab: TensorFrontier, required: int, search_limit: int) -> int | None:
+        """Return copied bytes, or decline a replacement that cannot fit."""
+        target = min(search_limit, max(2 * slab.capacity, required))
+        capacity = self.slab_capacity(slab.shape.row_bytes(slab.plan), target)
+        if capacity < required:
+            return None
+        if self.active:
+            self._pre_growth_wave_peak = torch.cuda.max_memory_allocated(self.device)
+        return slab.grow(capacity)
 
     def _relieve(self, pool: BoundingStrategy) -> None:
         """Offload complete storage if affordable, otherwise discard warm state."""
@@ -287,6 +300,10 @@ class FrontierMemoryPlanner:
         if not allow_warm_state(warm_bytes, incoming.batch_size):
             incoming = incoming.drop_warm_state()
             self.warm_drop_count += 1
+        from act.back_end.bab.frontier_pool import SlabTopKBounding
+
+        if isinstance(pool, SlabTopKBounding):
+            pool.reserve(incoming)
         extra = pool.projected_push_bytes(incoming)
         budget = self.snapshot(pool, incoming, held, extra)
         if not budget.fits:
@@ -332,9 +349,18 @@ class FrontierMemoryPlanner:
         if not self.active:
             return 0
         self._record_peak()
+        self._pre_growth_wave_peak = None
         baseline = torch.cuda.memory_allocated(self.device)
         torch.cuda.reset_peak_memory_stats(self.device)
         return baseline
+
+    def end_bound(self, baseline: int, lanes: int) -> None:
+        """Do not calibrate K from the transient overlap of two slabs."""
+        if self.active:
+            peak = self._pre_growth_wave_peak
+            if peak is None:
+                peak = torch.cuda.max_memory_allocated(self.device)
+            self.observe_wave(peak - baseline, lanes)
 
     def observe_wave(self, peak_bytes: int, lanes: int) -> None:
         """Replace the startup estimate with observed incremental bytes per lane."""

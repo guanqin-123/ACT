@@ -46,7 +46,8 @@ from act.back_end.bab.node import (
 )
 from act.back_end.bab.climb import ClimbMetrics, ClimbSession
 from act.back_end.bab.climb_profile import CudaWaveSyncs, FrontierCopies
-from act.back_end.bab.frontier import ColumnPlan, FrontierShape, PackedPhases, TensorFrontier
+from act.back_end.bab.frontier import FrontierShape, PackedPhases, TensorFrontier
+from act.back_end.bab.frontier_columns import ColumnPlan
 from act.back_end.bab.frontier_pool import SlabCheckpoint, SlabTopKBounding
 from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui.bab_gui import BaBProgressEmitter
@@ -602,6 +603,7 @@ def verify_bab_batched(
         "terminal_failure_reasons": {},
     } if config.terminal_lp_enabled else {}
     planner: Optional[FrontierMemoryPlanner] = None
+    slab_pool: SlabTopKBounding | None = None
 
     def _branching_metadata() -> Dict[str, Any]:
         _assert_multi_split_invariants(multi_split_stats)
@@ -609,6 +611,8 @@ def verify_bab_batched(
         meta.update(terminal_stats)
         if planner is not None:
             meta.update(planner.metadata())
+        if slab_pool is not None:
+            meta.update(slab_pool.slab_metadata())
         meta.update(
             any_dropped_max_depth=any_dropped_max_depth,
             dropped_max_depth_nodes=dropped_max_depth_nodes,
@@ -855,22 +859,27 @@ def verify_bab_batched(
     if spec_keep_rows is not None or bool((root_batch.depths > 0).any().item()):
         presolve = None
 
-    slab_pool: SlabTopKBounding | None = None
     if config.climb_tensor_frontier:
         assert node_root_fwd is not None and climb is not None and climb_pool is not None
         column_plan = ColumnPlan.build(climb.codec, node_root_fwd)
         specs = int(spec_keep_rows.numel()) if spec_keep_rows is not None else int(assert_layer.params["M"])
         max_split = max(1, config.multi_split_levels, config.ramp_split_levels)
         slab_shape = FrontierShape(
-            config.max_depth + max_split + config.presplit_levels,
+            min(config.max_depth + max_split + config.presplit_levels, column_plan.padded_width),
             specs, specs if dual_config.per_class_alpha else 1, provenance,
         )
+        root_rows = len(root_batch)
+        # Free slots are stored as signed 32-bit indices.
+        search_limit = min(2**31, root_rows + config.max_nodes * (2**max_split - 1))
         capacity = planner.slab_capacity(
             slab_shape.row_bytes(column_plan),
-            max(len(root_batch), config.max_nodes * (2**max_split - 1) + len(root_batch)),
+            min(search_limit, max(root_rows, 4 * effective_batch)),
         )
-        if capacity >= len(root_batch):
-            slab_pool = SlabTopKBounding(climb_pool, TensorFrontier(column_plan, root_batch, slab_shape, capacity))
+        if capacity >= root_rows:
+            slab_pool = SlabTopKBounding(
+                climb_pool, TensorFrontier(column_plan, root_batch, slab_shape, capacity),
+                planner, search_limit=search_limit,
+            )
             pool = climb_pool = slab_pool
 
     pool.push(planner.prepare_push(pool, root_batch, allow_evict=True))
@@ -1755,10 +1764,7 @@ def verify_bab_batched(
                     pool.frontier_parent_visit_histogram(),
                 )
 
-            if planner.active:
-                planner.observe_wave(
-                    torch.cuda.max_memory_allocated(planner.device) - wave_start_bytes, k_actual,
-                )
+            planner.end_bound(wave_start_bytes, k_actual)
             if (auto_batch or planner.active) and root_bounds.lb.device.type == "cuda":
                 max_k_seen = max(max_k_seen, k_actual)
                 effective_batch = auto_recalibrate_batch(

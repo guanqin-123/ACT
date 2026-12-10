@@ -6,74 +6,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
 import torch
 
-from act.back_end.bab.climb import LiteralCodec
+from act.back_end.bab.frontier_columns import ColumnPlan
 from act.back_end.bab.node import SubproblemBatch, _child_lanes, _state_spec_row_count
-from act.back_end.core import Bounds
 from act.back_end.solver.solver_dual import AlphaState, MixedAlpha
-
-
-@dataclass(frozen=True, slots=True)
-class LayerColumns:
-    """A contiguous group of columns sharing an activation and breakpoint."""
-
-    span: slice
-    neurons: torch.Tensor
-    neuron_to_col: torch.Tensor
-    literal_offset: int
-
-
-@dataclass(frozen=True, slots=True)
-class ColumnPlan:
-    """Fixed activation literals over the final root intervals.
-
-    The current brancher supplies zero-breakpoint ReLU literals through the
-    canonical codec. The slab and its adapters operate on column indices.
-    """
-
-    layers: Mapping[int, LayerColumns]
-    col_layer: torch.Tensor
-    col_neuron: torch.Tensor
-    col_kind: torch.Tensor
-    col_break: torch.Tensor
-    col_literal: torch.Tensor
-    padded_width: int
-    plan_version: int = 0
-
-    @classmethod
-    def build(cls, codec: LiteralCodec, root: Mapping[int, Bounds]) -> ColumnPlan:
-        """Number the unstable root neurons in canonical literal order."""
-        lower = next(iter(root.values())).lb
-        device = lower.device
-        layers: dict[int, LayerColumns] = {}
-        cursor = 0
-        for lid, width, offset in zip(codec.layer_ids, codec.widths, codec.offsets, strict=True):
-            bounds = root[lid]
-            lb, ub = bounds.lb.reshape(-1), bounds.ub.reshape(-1)
-            assert lb.numel() == width, "CLIMB invariant violated: root column width mismatch"
-            neurons = torch.where((lb < 0) & (ub > 0))[0]
-            end = cursor + neurons.numel()
-            reverse = torch.full((width,), -1, dtype=torch.long, device=device)
-            reverse[neurons] = torch.arange(cursor, end, device=device)
-            layers[lid] = LayerColumns(slice(cursor, end), neurons, reverse, offset)
-            cursor = end
-        index = torch.empty(0, dtype=torch.long, device=device)
-        return cls(
-            layers=layers,
-            col_layer=torch.cat([torch.full_like(layer.neurons, lid, dtype=torch.int32)
-                                 for lid, layer in layers.items()]) if layers else index.to(torch.int32),
-            col_neuron=torch.cat([layer.neurons for layer in layers.values()]) if layers else index,
-            col_kind=torch.zeros(cursor, dtype=torch.int8, device=device),
-            col_break=lower.new_zeros(cursor),
-            col_literal=torch.cat([layer.neurons + layer.literal_offset + 1
-                                   for layer in layers.values()]) if layers else index,
-            padded_width=((cursor + 63) // 64) * 64,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +29,7 @@ class FrontierShape:
         scalar = plan.col_break.element_size()
         return (
             plan.padded_width * (1 + scalar * (self.alpha_rows + self.eta_rows))
-            + self.decisions * 8 + 2 * scalar + 2 * 4 + 2 + 16 * self.provenance
+            + self.decisions * plan.col_literal.element_size() + 2 * scalar + 2 * 4 + 2 + 16 * self.provenance
             + 4 + 8
         )
 
@@ -103,7 +43,7 @@ class PackedPhases:
 
 
 class TensorFrontier:
-    """Fixed-capacity row storage; the pool owns reachability and slot order."""
+    """Growable row storage; the pool owns reachability and slot order."""
 
     def __init__(self, plan: ColumnPlan, root: SubproblemBatch, shape: FrontierShape, capacity: int) -> None:
         self.plan = plan
@@ -122,7 +62,7 @@ class TensorFrontier:
         self.depth = torch.empty(capacity, device=device, dtype=torch.int32)
         self.rev = torch.empty_like(self.depth)
         self.warm = torch.empty_like(self.live)
-        self.decisions = torch.empty((capacity, shape.decisions), device=device, dtype=torch.long)
+        self.decisions = plan.col_literal.new_empty((capacity, shape.decisions))
         self.node_id = torch.empty(capacity if shape.provenance else 0, device=device, dtype=torch.long)
         self.parent_id = torch.empty_like(self.node_id)
         self.sign_keys: dict[int, int] = {}
@@ -135,6 +75,36 @@ class TensorFrontier:
         for name in ("S", "live", "free", "alpha", "eta", "lower_bound", "parent_margins",
                      "depth", "rev", "warm", "decisions", "node_id", "parent_id"):
             yield name, getattr(self, name)
+
+    def grow(self, capacity: int) -> int:
+        """Replace the backing tensors without moving any existing slot."""
+        extra = capacity - self.capacity
+        assert extra > 0, "CLIMB invariant violated: slab growth must add slots"
+        grown: dict[str, torch.Tensor] = {}
+        copied = 0
+        for name, old in self.tensors():
+            if name == "free":
+                new = old.new_empty(capacity)
+                # Keep the old stack on top, including its reuse order.
+                new[:extra] = torch.arange(capacity - 1, self.capacity - 1, -1,
+                                           device=old.device, dtype=old.dtype)
+                source, target = old[:self.nfree], new[extra:extra + self.nfree]
+            elif old.shape[0] == self.capacity:
+                new = old.new_empty((capacity, *old.shape[1:]))
+                if name == "live":
+                    new[self.capacity:] = False
+                source, target = old, new[:self.capacity]
+            else:
+                continue  # Optional provenance is not allocated.
+            target.copy_(source)
+            copied += source.numel() * source.element_size()
+            grown[name] = new
+        # Commit only after all replacement allocations and copies succeed.
+        for name, new in grown.items():
+            setattr(self, name, new)
+        self.capacity = capacity
+        self.nfree += extra
+        return copied
 
     def can_store(self, batch: SubproblemBatch) -> bool:
         """Use the compatibility pool for unrelated alpha trees or alpha cohorts."""
@@ -175,6 +145,8 @@ class TensorFrontier:
         signs = phases.signs if phases is not None else self._pack_signs(batch)
         alpha, eta = self._pack_state(batch)
         assert batch.warm_state_present is not None and batch.decision_literals is not None
+        width = batch.decision_literals.shape[1]
+        assert width <= self.shape.decisions, "CLIMB invariant violated: slab decision width exceeded"
         self.S[slots] = signs
         self.alpha[slots] = alpha
         self.eta[slots] = eta
@@ -185,7 +157,7 @@ class TensorFrontier:
                            if batch.propagation_revision is not None else -1)
         self.warm[slots] = batch.warm_state_present
         self.decisions[slots] = 0
-        self.decisions[slots, :batch.decision_literals.shape[1]] = batch.decision_literals
+        self.decisions[slots, :width] = batch.decision_literals.to(self.decisions.dtype)
         if self.shape.provenance:
             assert batch.node_id is not None and batch.parent_id is not None
             self.node_id[slots] = batch.node_id
@@ -290,7 +262,7 @@ class TensorFrontier:
                          for lid, rows in self.sign_keys.items()} if signs is not None else None,
             lower_bound=self.lower_bound[slots], parent_margins=self.parent_margins[slots],
             propagation_revision=self.rev[slots].to(torch.long),
-            decision_literals=self.decisions[slots, :self.decision_width],
+            decision_literals=self.decisions[slots, :self.decision_width].to(torch.long),
             warm_state_present=self.warm[slots] if warm else None,
             node_id=self.node_id[slots] if self.shape.provenance else None,
             parent_id=self.parent_id[slots] if self.shape.provenance else None,
