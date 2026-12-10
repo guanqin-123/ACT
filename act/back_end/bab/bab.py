@@ -1986,6 +1986,20 @@ if __name__ == "__main__":
     from act.config.config import BackendConfig
     from act.util.device_manager import get_default_dtype, initialize_device
 
+    BASE_TRACE_KEYS = frozenset({
+        "iter", "K", "pool_before", "pool_after", "pruned_unsat", "branched",
+        "falsified_lane", "max_depth", "spec_rows_kept", "elapsed_s",
+    })
+
+    def _assert_trace_schema(trace: List[Dict[str, Any]], climb_enabled: bool) -> None:
+        """Every wave row keeps the base fields; only CLIMB runs add climb_* counters."""
+        extra = {key for row in trace for key in row} - BASE_TRACE_KEYS
+        assert all(BASE_TRACE_KEYS <= row.keys() for row in trace)
+        if climb_enabled:
+            assert all(key.startswith("climb_") for key in extra), extra
+        else:
+            assert not extra, extra
+
     initialize_device("cpu", "float64")
     torch.set_num_threads(1)
     _ = torch.manual_seed(42)
@@ -2632,7 +2646,7 @@ if __name__ == "__main__":
             assert gate_on.status == VerifyStatus.CERTIFIED, gate_on.metadata
             assert gate_on.metadata["terminal_lp_certified"] > 0
             assert gate_on.metadata["iterations"] == len(terminal_trace)
-            assert all(len(row) == 10 for row in terminal_trace)
+            _assert_trace_schema(terminal_trace, climb_enabled)
             assert sum(row["K"] for row in terminal_trace) == gate_on.metadata["nodes"]
         from act.back_end.solver.solver_torchlp import solve_terminal_batch
         import numpy as np
@@ -2928,7 +2942,7 @@ if __name__ == "__main__":
             assert injected[0], oom_site
             assert recovered.status == VerifyStatus.UNKNOWN, (oom_site, recovered.metadata)
             assert recovered.metadata["iterations"] == len(oom_trace)
-            assert all(len(row) == 10 for row in oom_trace)
+            _assert_trace_schema(oom_trace, climb_enabled=False)
             if oom_site == "root":
                 assert recovered.metadata["reason"] == "root_out_of_memory"
                 assert recovered.metadata["nodes"] == 0 and not oom_trace
@@ -3035,7 +3049,7 @@ if __name__ == "__main__":
                     )
                 assert prepop_result.status == VerifyStatus.UNKNOWN
                 assert prepop_result.metadata["iterations"] == len(prepop_trace)
-                assert all(len(row) == 10 for row in prepop_trace)
+                _assert_trace_schema(prepop_trace, climb_enabled=True)
                 assert prepop_result.metadata["frontier_memory_evicted_nodes"] == 0
                 if remedy == "exhausted":
                     assert prepop_result.metadata["reason"] == "out_of_memory"
