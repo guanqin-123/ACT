@@ -19,6 +19,7 @@ from act.back_end.core import Bounds, Layer, ParamValue
 from act.back_end.layer_schema import LayerKind
 from act.back_end.interval_tf.tf_cnn import _conv1d_to_linear_matrix
 from act.back_end.utils import avgpool2d_denominators, avgpool2d_output_hw, pair_2d
+from .kernels import conv_transpose_chunk
 from .tf_mlp import forward_dense, backward_dense
 
 from .tf_forward import (
@@ -194,18 +195,21 @@ def dual_conv2d_backward(
             if op_h > 0:
                 output_padding = op_h
 
-    if channel_chunk_size >= oC:
+    in_numel = iC * ((oH - 1) * stride - 2 * padding + kH + output_padding) * (
+        (oW - 1) * stride - 2 * padding + kW + output_padding)
+    chunk = conv_transpose_chunk(B, in_numel, oC, v_4d.element_size(), channel_chunk_size)
+    if chunk >= oC:
         v_out_4d: torch.Tensor = F.conv_transpose2d(v_4d, weight, None,
                                                     stride=stride, padding=padding,
                                                     output_padding=output_padding)
     else:
-        first_chunk_end = min(channel_chunk_size, oC)
+        first_chunk_end = min(chunk, oC)
         v_out_4d = F.conv_transpose2d(v_4d[:, :first_chunk_end, :, :],
                                       weight[:first_chunk_end, :, :, :], None,
                                       stride=stride, padding=padding,
                                       output_padding=output_padding)
-        for c_start in range(channel_chunk_size, oC, channel_chunk_size):
-            c_end = min(c_start + channel_chunk_size, oC)
+        for c_start in range(chunk, oC, chunk):
+            c_end = min(c_start + chunk, oC)
             v_out_4d = v_out_4d + F.conv_transpose2d(
                 v_4d[:, c_start:c_end, :, :],
                 weight[c_start:c_end, :, :, :], None,

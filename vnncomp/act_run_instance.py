@@ -149,6 +149,11 @@ def run_vnncomp_instance(args) -> None:
             cfg.child_n_iters = args.child_n_iters
             cfg.root_warm_n_iters = args.root_warm_n_iters
             cfg.frontier_mem_safety = args.frontier_mem_safety
+            if args.root_refine_iters is not None:
+                cfg.intermediate_refine_iters = args.root_refine_iters
+            if args.presolve_n_iters is not None:
+                dual_cfg.n_iters = args.presolve_n_iters
+            dual_cfg.fast_kernels = args.fast_kernels
             dual_cfg.stop_when_verified = args.stop_when_verified
             if args.climb_relations is not None:
                 cfg.climb_relations = args.climb_relations
@@ -256,6 +261,14 @@ def main() -> int:
                          "CLIMB --config; default keeps that configuration's setting")
     ap.add_argument("--stop-when-verified", action="store_true",
                     help="stop alpha/eta optimization once every lane is certified")
+    ap.add_argument("--root-refine-iters", type=int, default=None,
+                    help="Adam iterations per root refinement chunk of intermediate bounds; "
+                         "default keeps the configuration's value (20)")
+    ap.add_argument("--presolve-n-iters", type=int, default=None,
+                    help="alpha/eta iterations of the root presolve (the dual tier's n_iters); "
+                         "default keeps the runner profile's value (100)")
+    ap.add_argument("--fast-kernels", action="store_true",
+                    help="fast kernel policy for the bound passes (act/back_end/dual_tf/kernels.py)")
     ap.add_argument("--input-split-dims", type=int, default=10,
                     help="input dimension threshold at or below which BaB switches to "
                          "input-domain splitting with full per-node bound recomputation "

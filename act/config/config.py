@@ -277,6 +277,8 @@ class BaBConfig:
     """Width-blowup threshold multiplier for intermediate_refine='auto'."""
     intermediate_refine_max_tensor_mib: float = 0.0
     """Extra refinement tensor budget in MiB; zero leaves existing chunks unchanged."""
+    intermediate_refine_iters: int = 20
+    """Adam iterations per root refinement chunk; 0 = one fixed-slope backward pass."""
 
     root_bounds_reuse: str = "none"
     """Reuse of the root box's forward bounds by descendants (dual tiers).
@@ -462,6 +464,10 @@ class BaBConfig:
             raise ConfigError(
                 f"root_warm_n_iters must be non-negative, got {self.root_warm_n_iters}"
             )
+        if self.intermediate_refine_iters < 0:
+            raise ConfigError(
+                f"intermediate_refine_iters must be non-negative, got {self.intermediate_refine_iters}"
+            )
         if self.top_k > 0 and self.bounding in TOP_K_INCOMPATIBLE_BOUNDINGS:
             raise ConfigError(
                 f"top_k={self.top_k} is not supported by bounding={self.bounding!r}; "
@@ -617,6 +623,10 @@ class DualConfig:
 
     incremental_start_enabled: bool = True
     """Reuse α/η tensors from the parent subproblem as the child initialization."""
+
+    fast_kernels: bool = False
+    """Kernel policy of ``act.back_end.dual_tf.kernels`` for BaB bound passes;
+    off keeps the reference kernels."""
 
     forward_lin_max_perturbed: int = 100
     """Cap on the number of perturbed input dims for which the forward pass

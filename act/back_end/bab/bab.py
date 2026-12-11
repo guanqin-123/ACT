@@ -46,6 +46,7 @@ from act.back_end.bab.node import (
     tensor_storage_bytes,
 )
 from act.back_end.bab.climb import ClimbMetrics, ClimbSession
+from act.back_end.dual_tf.kernels import fast_kernels
 from act.back_end.bab.climb_profile import CudaWaveSyncs, FrontierCopies
 from act.back_end.bab.frontier import FrontierShape, PackedPhases, TensorFrontier
 from act.back_end.bab.frontier_columns import ColumnPlan
@@ -513,6 +514,17 @@ def _root_oom_guard(function: Callable[..., VerifyResult]) -> Callable[..., Veri
     return guarded
 
 
+def _kernel_policy(function: Callable[..., VerifyResult]) -> Callable[..., VerifyResult]:
+    """Run every bound pass of one BaB call under its DualConfig kernel policy."""
+    @wraps(function)
+    def with_policy(*args: Any, **kwargs: Any) -> VerifyResult:
+        dual_config = kwargs.get("dual_config")
+        with fast_kernels(dual_config is not None and dual_config.fast_kernels):
+            return function(*args, **kwargs)
+    return with_policy
+
+
+@_kernel_policy
 @_root_oom_guard
 @torch.no_grad()
 def verify_bab_batched(
@@ -787,6 +799,7 @@ def verify_bab_batched(
                 root_fwd,
                 mode=refine_mode,
                 blowup_ratio=config.intermediate_refine_ratio,
+                optimize_iters=config.intermediate_refine_iters,
                 max_tensor_mib=config.intermediate_refine_max_tensor_mib,
                 dual_config=dual_config,
                 time_cap=_root_time_cap(),
