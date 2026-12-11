@@ -2108,6 +2108,102 @@ RTX A5000, float32, TF32 off, the VNN-COMP runner options of h3 above.
   windows with telemetry: mean utilization 32.3% and mean power 121 W (h3:
   22.6% and 105 W), median peak memory 13.9 GiB (h3: 9.4 GiB).
 
+## BaB: one lane per spec row, and a batched PGD pre-search
+
+In the second 400-instance run, 40 instances were solved by alpha-beta-CROWN
+only, 35 of them `unsat`. Three of those, TinyImageNet `prop_idx_1637`, `9827`
+and `3306`, were traced with `profile/scripts/refresh_cmp.py` (one BaB run of
+60 s, worst lower bound after 50, 100, 250 and 1,000 bounded subproblems):
+
+- The root bounds agree with alpha-beta-CROWN's (-0.860, -0.692, -0.720
+  against -0.856, -0.691, -0.717), and so do the unstable neurons per ReLU
+  layer on 9827. Twenty root refinement iterations instead of five,
+  alpha-beta-CROWN's learning rates, and 50 child iterations instead of 20
+  leave the worst bound after 1,000 subproblems unchanged on all three;
+  `split_refresh_linear` tightens it only on 1637 (-0.452 to -0.185).
+- alpha-beta-CROWN's interval clipping is not the difference: without
+  `clip_interm_domain` it still proves 9827 with 262 domains (246 with it)
+  and 2448 with 1,202 (1,132).
+- After its root, alpha-beta-CROWN reports 195 of 199 rows of 9827 verified
+  and opens one BaB domain per remaining row. ACT kept the remaining rows
+  together in one root lane, so every split served all of them. Bounding one
+  remaining row per run (`profile/scripts/row_probe.py`) proves all 14 rows
+  of the three instances, 4 to 10 s each except row 124 of 3306 (30.6 s);
+  9827's four rows need 662 nodes together, against more than 3,000 without
+  a proof in 60 s with the rows in one lane.
+
+Changes, both off by default:
+
+- Row lanes (`af637a4`): `BaBConfig.spec_row_lanes` (runner
+  `--spec-row-lanes`) gives each row left unproven by the root presolve its own
+  lane. `SubproblemBatch.spec_rows` records a lane's rows, the root lane's
+  dual state moves its spec axis onto the lane axis, and `solve_spec_batch`
+  takes each lane's rows of the spec matrix and thresholds. A property whose
+  rows must all hold is proved exactly when every row is proved over the whole
+  box; `UNSAFE_LINEAR` has no presolve and keeps one lane. CLIMB must be off
+  (`ConfigError`), because a core proved for one row does not hold for
+  another; on the three instances, `babsr` with kFSB bounds as tightly as
+  `climb_plain` with kFSB and is faster.
+- PGD pre-search (`6355627`): runner `--attack pgd` runs projected
+  sign-gradient ascent with momentum on the GPU, the centre plus 10 uniform
+  restarts for 100 steps in one batch, restarts aimed at different runner-up
+  classes, every candidate checked by the existing counterexample validation.
+  It replaces a pre-search that reached about five fuzzer iterations in 2 s.
+
+Not adopted, measured on the same instances: joint splits while the frontier
+is narrow (`ramp_split_levels` 2 below 32 lanes, which use BaBSR's neuron
+choice) made all three slower (9827 24.1 s and 4,968 nodes against 7.4 s and
+256); `auto_batch_cap` 4096 instead of 1024 left CIFAR100 medium
+`prop_idx_8502` at 24,031 nodes in 60 s against 23,728; kFSB reduce `min` was
+mixed (9827 tighter and faster, 1637 slower).
+
+### GPU float64 gate
+
+From this change on, the regression gate runs on GPU 0 in float64, against
+baselines of the previous commit computed the same way; a repeated baseline
+was bitwise identical. With every option off, on `perf/row-lanes`
+(`c0bf030`, code identical to `af637a4`): `climb_plain`, `climb_tensor` with
+merge and the default A/B suite IDENTICAL, the 25 default paths IDENTICAL,
+`check_parity` and the eight CLIMB CI commands rc 0. The module self-tests
+pin the CPU device and are not part of this gate. In a process where CUDA is
+initialized, the bab self-test's simulated memory planner reached
+`torch.cuda.max_memory_reserved` on a CPU device; the self-test now stubs it
+like `max_memory_allocated`.
+
+### Measurement
+
+RTX A5000, float32, TF32 off; `--config babsr --branching kfsb` with the root
+and budget options of h5 above.
+
+| Instance (rows after the root) | All rows in one lane, 60 s | Row lanes | alpha-beta-CROWN |
+|---|---|---|---|
+| TinyImageNet 9827 (4) | `UNKNOWN` | 7.4 s, 256 nodes | 32.2 s, 246 domains (33.5 s in a rerun) |
+| TinyImageNet 1637 (7) | `UNKNOWN` | 9.9 s, 865 nodes | 30.9 s, 244 domains |
+| TinyImageNet 3306 (3) | `UNKNOWN` | 36.0 s, 8,013 nodes | 34.2 s, 470 domains |
+
+- 30 development rows with row lanes (h6): 22 solved, as for h5, with no
+  `sat`/`unsat` disagreement and six valid witnesses; on the 16 rows both
+  prove `unsat`, 224 s against 266 s.
+- PGD on the five instances alpha-beta-CROWN proves `sat` and ACT had missed:
+  all five found in 0.5 to 0.7 s (4.9 to 5.6 s end to end), witnesses valid;
+  30 development rows: 22 solved, six valid witnesses.
+- CIFAR100 medium `prop_idx_4164` and `8502` stay `UNKNOWN` in 60 s with row
+  lanes, at 11,559 and 23,728 nodes against about 3,190 in one lane. On 4164
+  the frontier stays at 4 to 10 lanes for most waves (each wave about 0.14 s);
+  on 8502 every wave is at the 1,024-lane cap with 10.9 GiB in use.
+- 400 instances on `af637a4` with `--config babsr --branching kfsb
+  --spec-row-lanes --attack pgd` and the h5 root and budget options (two
+  GPUs, 100 s timeout): 302 solved (71 `sat`, 231 `unsat`) against 286 on
+  `7968078` and 325 for alpha-beta-CROWN; 16 gained and none lost against
+  `7968078`, no `sat`/`unsat` disagreement, 71 valid witnesses. On the 231
+  rows both prove `unsat`, median 10.8 s against 22.8 s for
+  alpha-beta-CROWN; PAR2 23,074 against 22,786. The 24 rows only
+  alpha-beta-CROWN solves are all `unsat`.
+- Not adopted: joint splits of kFSB's 2 or 3 best distinct probed neurons
+  below 32 branching lanes (9827 6.7 s, 1637 7.6 to 8.1 s, 3306 34.1 to
+  35.2 s; 4164 and 2448 still open after 60 s) and kFSB reduce `min` with row
+  lanes (2448 still open).
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,
