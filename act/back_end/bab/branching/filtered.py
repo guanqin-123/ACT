@@ -41,7 +41,11 @@ def filtered_choices(
     net: Net, parents: ProbeParents, scores: BranchingScores, policy: ProbePolicy,
     *, row_cap: int,
 ) -> NeuronChoices | None:
-    """Score lane-major candidate pairs in one fixed-parameter dual pass."""
+    """Score lane-major candidate pairs with fixed-parameter dual passes.
+
+    Every lane probes its full shortlist; ``row_cap`` bounds the rows of one
+    pass, so a wide frontier is probed in several passes of whole lanes.
+    """
     primary = scores.per_layer
     intercept = scores.intercept_per_layer
     if not primary or not intercept:
@@ -60,7 +64,7 @@ def filtered_choices(
     eligible = torch.isfinite(main)
     best = main.masked_fill(~eligible, -torch.inf).argmax(dim=1)
     # Two shortlists (primary and intercept), two children per entry.
-    k = min(policy.candidates, row_cap // (4 * lanes), main.shape[1])
+    k = min(policy.candidates, main.shape[1])
     result = parents.result
     if k < 1 or result.c_rows is None or result.thresholds is None or result.reference_bounds is None:
         return NeuronChoices(layer_ids[best], neuron_ids[best], eligible.any(dim=1))
@@ -72,14 +76,46 @@ def filtered_choices(
     valid = torch.cat((torch.isfinite(main_values), backup_values > 1e-4), dim=1)
     ids = torch.where(valid, ids, best.unsqueeze(1))
 
-    row_indices = torch.arange(lanes, device=device).repeat_interleave(4 * k)
+    chunk = max(1, row_cap // (4 * k))
+    child_score = torch.cat([
+        _probe_children(
+            net, parents, primary, layer_ids[ids[start:start + chunk]],
+            neuron_ids[ids[start:start + chunk]], valid[start:start + chunk],
+            torch.arange(start, min(start + chunk, lanes), device=device),
+        )
+        for start in range(0, lanes, chunk)
+    ]).reshape(lanes, 2 * k, 2)
+    pair_score = child_score.amax(dim=2) if policy.reduce == "max" else child_score.amin(dim=2)
+    pair_score = pair_score.masked_fill(~valid | ~torch.isfinite(pair_score), -torch.inf)
+    measured = ids.gather(1, pair_score.argmax(dim=1, keepdim=True)).squeeze(1)
+    winner = torch.where(torch.isfinite(pair_score.amax(dim=1)), measured, best)
+    return NeuronChoices(layer_ids[winner], neuron_ids[winner], eligible.any(dim=1))
+
+
+def _probe_children(
+    net: Net, parents: ProbeParents, primary: dict[int, torch.Tensor],
+    candidate_layers: torch.Tensor, candidate_neurons: torch.Tensor,
+    candidate_valid: torch.Tensor, lane_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Both children's worst (or best, for unsafe regions) row slack per candidate.
+
+    ``candidate_*`` are ``[lanes, 2k]`` for the parent lanes ``lane_ids``; the
+    result is ``[lanes * 2k * 2]`` in lane-major, candidate, direction order.
+    """
+    result = parents.result
+    assert result.c_rows is not None and result.thresholds is not None
+    assert result.reference_bounds is not None
+    per_lane = candidate_layers.shape[1]
+    row_indices = lane_ids.repeat_interleave(2 * per_lane)
     origin = parents.rows.index_select(0, row_indices)
     state = parents.batch.select(row_indices)
     probe_bounds = slice_bounds_dict(result.reference_bounds, origin)
-    child_layers = layer_ids[ids].reshape(-1).repeat_interleave(2)
-    child_neurons = neuron_ids[ids].reshape(-1).repeat_interleave(2)
-    child_valid = valid.reshape(-1).repeat_interleave(2)
-    direction = parents.batch.lb.new_tensor((1, -1)).repeat(lanes * 2 * k)
+    child_layers = candidate_layers.reshape(-1).repeat_interleave(2)
+    child_neurons = candidate_neurons.reshape(-1).repeat_interleave(2)
+    child_valid = candidate_valid.reshape(-1).repeat_interleave(2)
+    direction = parents.batch.lb.new_tensor((1, -1)).repeat(lane_ids.numel() * per_lane)
+    layers = tuple(primary)
+    widths = tuple(primary[lid].shape[1] for lid in layers)
 
     # Clamp only the current ReLU's interval, not its ancestors. The parent's
     # eta multiplies only inherited literals; the new split has zero eta.
@@ -108,11 +144,4 @@ def filtered_choices(
     # for a safety assertion. Rank on the dual bounds, not a common output box.
     assert replay.dual_margins is not None
     slack = replay.dual_margins.reshape(-1, specs) - result.thresholds.index_select(0, origin)
-    child_score = (
-        slack.amax(dim=1) if parents.out_kind == OutKind.UNSAFE_LINEAR else slack.amin(dim=1)
-    ).reshape(lanes, 2 * k, 2)
-    pair_score = child_score.amax(dim=2) if policy.reduce == "max" else child_score.amin(dim=2)
-    pair_score = pair_score.masked_fill(~valid | ~torch.isfinite(pair_score), -torch.inf)
-    measured = ids.gather(1, pair_score.argmax(dim=1, keepdim=True)).squeeze(1)
-    winner = torch.where(torch.isfinite(pair_score.amax(dim=1)), measured, best)
-    return NeuronChoices(layer_ids[winner], neuron_ids[winner], eligible.any(dim=1))
+    return slack.amax(dim=1) if parents.out_kind == OutKind.UNSAFE_LINEAR else slack.amin(dim=1)
