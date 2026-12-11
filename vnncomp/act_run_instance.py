@@ -104,26 +104,37 @@ def run_vnncomp_instance(args) -> None:
         spec = wrapped.input_spec.spec
         return spec.lb, spec.ub
 
+    def write_sat(x: torch.Tensor) -> None:
+        if io_decls is None:
+            raise RuntimeError(
+                f"Cannot write a counterexample because {args.vnnlib!r} has no VNNLIB 2.0 I/O declarations"
+            )
+        write_vnncomp_result(args.output, "sat", x=x, y=raw_forward(x),
+                             in_decl=io_decls[0], out_decl=io_decls[1])
+
     if args.fuzzing_seconds > 0 and remaining() > 1.0:
         per_model_fuzz = min(args.fuzzing_seconds, remaining() / n_models)
         for wm, seeds in zip(wrapped_models, instance.seeds):
             if remaining() <= 1.0:
                 break
-            if torch.equal(*lane_box(wm)):
-                # Every lane is one point: nothing to search, the verification step checks it.
-                continue
-            # One seed per spec lane of this model (ACTFuzzer checks the alignment).
-            ce, _ = pgd_preattack(
-                wm, seeds, min(per_model_fuzz, remaining()), args.fuzzing_scale
-            )
+            budget = min(per_model_fuzz, remaining())
+            if args.attack == "pgd":
+                from act.pipeline.fuzzing.batched_pgd import PGDOptions, batched_pgd
+
+                started = time.monotonic()
+                ce = batched_pgd(wm, PGDOptions(args.attack_steps, args.attack_restarts),
+                                 started + budget)
+                print(f"[pgd] elapsed_s={time.monotonic() - started:.3f} "
+                      f"witness={ce is not None}", file=sys.stderr, flush=True)
+            else:
+                if torch.equal(*lane_box(wm)):
+                    # Every lane is one point: verification checks it.
+                    continue
+                ce, _ = pgd_preattack(
+                    wm, seeds, min(per_model_fuzz, remaining()), args.fuzzing_scale
+                )
             if ce is not None:
-                x = ce.input if hasattr(ce, "input") else ce
-                if io_decls is None:
-                    raise RuntimeError(
-                        f"Cannot write a counterexample because {args.vnnlib!r} has no VNNLIB 2.0 I/O declarations"
-                    )
-                write_vnncomp_result(args.output, "sat", x=x, y=raw_forward(x),
-                                     in_decl=io_decls[0], out_decl=io_decls[1])
+                write_sat(ce.input if hasattr(ce, "input") else ce)
                 return
 
     if remaining() <= 1.0:
@@ -221,13 +232,7 @@ def run_vnncomp_instance(args) -> None:
     if aggregate.verdict == "sat":
         falsified_ce = aggregate.counterexample
         assert falsified_ce is not None
-        if io_decls is None:
-            raise RuntimeError(
-                f"Cannot write a counterexample because {args.vnnlib!r} has no VNNLIB 2.0 I/O declarations"
-            )
-        write_vnncomp_result(args.output, "sat", x=falsified_ce,
-                             y=raw_forward(falsified_ce),
-                             in_decl=io_decls[0], out_decl=io_decls[1])
+        write_sat(falsified_ce)
     else:
         write_vnncomp_result(args.output, aggregate.verdict)
 
@@ -243,8 +248,14 @@ def main() -> int:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                     choices=["cpu", "cuda"])
     ap.add_argument("--dtype", default="float32", choices=["float32", "float64"])
-    ap.add_argument("--fuzzing-seconds", type=float, default=10.0)
+    ap.add_argument("--fuzzing-seconds", type=float, default=10.0,
+                    help="pre-attack time limit in seconds for either attack (0 disables)")
     ap.add_argument("--fuzzing-scale", type=float, default=0.5)
+    ap.add_argument("--attack", choices=["fuzzer", "pgd"], default="fuzzer",
+                    help="pre-attack: legacy fuzzer (default) or batched CUDA PGD")
+    ap.add_argument("--attack-steps", type=int, default=100, help="PGD gradient updates")
+    ap.add_argument("--attack-restarts", type=int, default=10,
+                    help="PGD uniform starts in addition to the centre")
     ap.add_argument("--max-batch-size", default="auto",
                     help="int or 'auto' (net/GPU-aware, avoids OOM)")
     ap.add_argument("--margin", type=float, default=5.0,
@@ -294,6 +305,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.timeout <= 0:
         ap.error("timeout must be greater than zero")
+    if args.attack_steps <= 0 or args.attack_restarts < 0:
+        ap.error("--attack-steps must be positive and --attack-restarts non-negative")
     if args.margin < 0:
         ap.error("--margin must be non-negative")
     if args.rigorous_rounding and not args.interval_conv:
