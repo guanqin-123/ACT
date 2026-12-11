@@ -13,10 +13,7 @@ from act.back_end.dual_tf.kernels import ConvGeometry
 
 
 @triton.jit
-def _window(m, k, HW: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
-            C: tl.constexpr, OH: tl.constexpr, OW: tl.constexpr,
-            KH: tl.constexpr, KW: tl.constexpr, SH: tl.constexpr, SW: tl.constexpr,
-            PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr):
+def _window(m, k, HW, H, W, C, OH, OW, KH, KW, SH, SW, PH, PW, DH, DW):
     image = m // (OH * OW)
     y = (m // OW % OH) * SH - PH + (k // KW % KH) * DH
     x = (m % OW) * SW - PW + (k % KW) * DW
@@ -51,14 +48,12 @@ def _radius_dot(r, w, acc):
 @triton.jit
 def _fast_conv(
     Centre, Radius, Weight, Bias, Lower, Upper, N,
-    C: tl.constexpr, H: tl.constexpr, W: tl.constexpr, O: tl.constexpr,
-    OH: tl.constexpr, OW: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr,
-    SH: tl.constexpr, SW: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
-    DH: tl.constexpr, DW: tl.constexpr, HAS_BIAS: tl.constexpr, SPREAD_ONLY: tl.constexpr,
+    C, H, W, O, OH, OW, KH, KW, SH, SW, PH, PW, DH, DW,
+    HAS_BIAS: tl.constexpr, SPREAD_ONLY: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     pixels = N * OH * OW
-    terms: tl.constexpr = C * KH * KW
+    terms = C * KH * KW
     m = tl.program_id(0) * BM + tl.arange(0, BM)
     oc = tl.program_id(1) * BN + tl.arange(0, BN)
     kk = tl.arange(0, BK)

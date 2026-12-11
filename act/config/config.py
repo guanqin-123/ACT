@@ -626,9 +626,15 @@ class DualConfig:
     """Reuse α/η tensors from the parent subproblem as the child initialization."""
 
     fast_kernels: bool = False
+    """One-call Conv2D backward and the fused ReLU relaxation in BaB bound passes
+    (``act.back_end.dual_tf.kernels``); off keeps the reference kernels."""
+
+    interval_conv: bool = False
+    """Triton centre-radius interval Conv2D in the forward bound pass on CUDA."""
+
     rigorous_rounding: bool = False
-    """Kernel policy of ``act.back_end.dual_tf.kernels`` for BaB bound passes;
-    off keeps the reference kernels."""
+    """Round the interval Conv2D outward so it contains the exact result;
+    requires ``interval_conv``."""
 
     forward_lin_max_perturbed: int = 100
     """Cap on the number of perturbed input dims for which the forward pass
@@ -644,6 +650,8 @@ class DualConfig:
                 "forward_lin_max_perturbed must be non-negative, got "
                 f"{self.forward_lin_max_perturbed}"
             )
+        if self.rigorous_rounding and not self.interval_conv:
+            raise ConfigError("rigorous_rounding requires interval_conv")
 
 
 @dataclass

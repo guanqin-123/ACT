@@ -8,9 +8,12 @@
 
 """Kernel policy for the dual bound passes.
 
-Layer handlers share a fixed signature, so the policy travels in a context
-variable that the BaB entry point sets from ``DualConfig.fast_kernels``. With
-the policy off every handler runs its reference implementation unchanged.
+Layer handlers share a fixed signature, so the policy travels in context
+variables that the BaB entry point sets from ``DualConfig``: ``fast_kernels``
+(one-call Conv2D backward, fused ReLU relaxation), ``interval_conv`` (Triton
+centre-radius Conv2D in the forward pass) and ``rigorous_rounding`` (outward
+rounding of that convolution). With every switch off each handler runs its
+reference implementation unchanged.
 """
 
 from collections.abc import Iterator
@@ -22,6 +25,7 @@ import torch
 from act.back_end.utils import pair_2d
 
 _FAST: ContextVar[bool] = ContextVar("act_fast_kernels", default=False)
+_INTERVAL: ContextVar[bool] = ContextVar("act_interval_conv", default=False)
 _RIGOROUS: ContextVar[bool] = ContextVar("act_rigorous_rounding", default=False)
 
 
@@ -41,14 +45,17 @@ CONV_TRANSPOSE_BUDGET_BYTES = 1 << 30
 
 
 @contextmanager
-def fast_kernels(enabled: bool, *, rigorous_rounding: bool = False) -> Iterator[None]:
-    """Run the enclosed bound passes with the fast kernel policy on or off."""
+def fast_kernels(enabled: bool, *, interval_conv: bool = False,
+                 rigorous_rounding: bool = False) -> Iterator[None]:
+    """Run the enclosed bound passes under the given kernel switches."""
     token = _FAST.set(enabled)
-    rounding = _RIGOROUS.set(enabled and rigorous_rounding)
+    interval = _INTERVAL.set(interval_conv)
+    rounding = _RIGOROUS.set(interval_conv and rigorous_rounding)
     try:
         yield
     finally:
         _RIGOROUS.reset(rounding)
+        _INTERVAL.reset(interval)
         _FAST.reset(token)
 
 
@@ -85,7 +92,7 @@ def relu_relax_backward(v: torch.Tensor, l: torch.Tensor, u: torch.Tensor,
 
 def _conv_eligible(input: torch.Tensor, args: ConvArgs, *others: torch.Tensor) -> bool:
     return (
-        _FAST.get() and input.is_cuda and args[3] == 1
+        _INTERVAL.get() and input.is_cuda and args[3] == 1
         and (input.dtype == torch.float32 or (_RIGOROUS.get() and input.dtype == torch.float64))
         and (_RIGOROUS.get() or torch.cuda.get_device_capability(input.device)[0] >= 8)
         and not torch.is_autocast_enabled()
