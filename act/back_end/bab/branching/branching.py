@@ -26,10 +26,6 @@
 #       ``(-l)·u/(u-l)·clamp(-ν,0)``; width-based fallback when ν/bounds are absent.
 #       "Branch and Bound for Piecewise Linear Neural Network Verification",
 #       Bunel et al., JMLR 2020.
-#     * ``FSBBranching`` — Filtered Smart Branching; extends BaBSR by re-scoring the
-#       top candidates with the dual solver and picking the best bound improvement.
-#       "Improved Branch and Bound for Neural Network Verification via Lagrangian
-#       Decomposition", De Palma et al., 2021.
 #
 #   Result types: ``BranchingScores`` (per-dim / per-neuron scores) and
 #   ``SplitDecision`` (``input_axis`` + ``fanout`` for input splits;
@@ -45,21 +41,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import math
-from typing import Any
 
 import torch
 
 from act.config.config import DualConfig
 from act.back_end.bab.node import (
     SubproblemBatch,
-    _layer_neuron_count,
-    _state_spec_row_count,
     split_input,
     split_input_nary,
     split_neurons,
 )
 from act.back_end.core import Bounds, Layer, Net
-from act.back_end.solver.solver_base import BoundResult
 from act.back_end.dual_tf.tf_forward import compute_forward_bounds
 from act.back_end.layer_schema import LayerKind
 from act.util.device_manager import get_default_device, get_default_dtype
@@ -79,8 +71,6 @@ class BranchingScores:
     """Width-masked input-axis scores kept alongside neuron scores, so a lane
     with no splittable neuron falls back to a *wide* input dimension instead of
     a hard-coded dim 0 (zero width on any sparse-perturbation benchmark)."""
-    babsr_per_layer: dict[int, torch.Tensor] | None = None
-    """Original candidates retained when FSB replaces scores with measured gains."""
 
 
 @dataclass
@@ -524,10 +514,7 @@ class BaBSRBranching(BranchingStrategy):
         """Select finite ReLU candidates and flag candidate-less lanes for retirement."""
         per_layer = scores.per_layer or {}
         intercept = scores.intercept_per_layer or {}
-        fallback = scores.babsr_per_layer or per_layer
         sample = next(iter(per_layer.values()), None)
-        if sample is None:
-            sample = next(iter(fallback.values()), None)
         if sample is None:
             sample = next(iter(intercept.values()), None)
         if sample is None:
@@ -559,7 +546,7 @@ class BaBSRBranching(BranchingStrategy):
                         self.icp_score_counter += 1
                 if lid is None:
                     self.icp_score_counter = 0
-                    for table in (fallback, intercept):
+                    for table in (per_layer, intercept):
                         lid, neuron = choice(table, lane)
                         if lid is not None:
                             break
@@ -890,184 +877,6 @@ def _perturbed_embedding_input_mask(net: Net | None, batch: SubproblemBatch) -> 
     return flat.to(device=batch.lb.device)
 
 
-class FSBBranching(BaBSRBranching):
-    def __init__(
-        self,
-        dual_solver: Any,
-        neuron_only: bool = False,
-    ) -> None:
-        super().__init__(neuron_only=neuron_only)
-        self.dual_solver = dual_solver
-
-    def compute_scores(
-        self,
-        batch: SubproblemBatch,
-        net: Net,
-        unstable_mask: torch.Tensor | None = None,
-        *,
-        bounds_dict: dict[int, Bounds] | None = None,
-        nu_per_layer: dict[int, torch.Tensor] | None = None,
-    ) -> BranchingScores:
-        bsr = super().compute_scores(
-            batch,
-            net,
-            unstable_mask,
-            bounds_dict=bounds_dict,
-            nu_per_layer=nu_per_layer,
-        )
-        if bsr.per_layer is None or not bsr.per_layer:
-            return bsr
-
-        hypothesis_list: list[dict[int, torch.Tensor]] = []
-        candidate_metadata: list[tuple[int, torch.Tensor]] = []
-        candidate_validity: list[torch.Tensor] = []
-        topk = 3
-        for scores in (bsr.per_layer, bsr.intercept_per_layer):
-            if scores is None:
-                continue
-            for lid, score in scores.items():
-                if self.neuron_only:
-                    score = score.masked_fill(~torch.isfinite(score), float("-inf"))
-                k = min(topk, score.shape[-1])
-                if k > 0:
-                    top_values, top_idx = score.topk(k, dim=-1)
-                    for idx in range(top_idx.shape[-1]):
-                        if not bool(torch.isfinite(top_values[:, idx]).any().item()):
-                            continue
-                        neuron_per_lane = top_idx[:, idx]
-                        valid = torch.isfinite(top_values[:, idx])
-                        candidate_validity.append(valid)
-                        hypothesis_list.append(
-                            self._clone_split_signs_with_hypothesis(
-                                batch, lid,
-                                neuron_per_lane.masked_fill(~valid, -1) if self.neuron_only else neuron_per_lane,
-                                net,
-                            )
-                        )
-                        candidate_metadata.append((lid, neuron_per_lane))
-
-        if not hypothesis_list:
-            return bsr
-
-        N = batch.batch_size
-        baseline = batch.parent_margins
-        result = self._evaluate_hypotheses(net, bounds_dict, hypothesis_list)
-        stacked_margins = result.row_lower_bounds().to(
-            device=batch.lb.device,
-            dtype=batch.lb.dtype,
-        )
-        if stacked_margins.dim() == 1:
-            stacked_margins = stacked_margins.reshape(1, -1)
-        if stacked_margins.dim() > 2:
-            stacked_margins = stacked_margins.reshape(stacked_margins.shape[0], N, -1).mean(dim=-1)
-        if stacked_margins.shape[0] != len(hypothesis_list):
-            raise ValueError("KFSB solver returned wrong candidate dimension")
-        if stacked_margins.shape[1] != N:
-            stacked_margins = stacked_margins.reshape(len(hypothesis_list), N, -1).mean(dim=-1)
-        improvements = (
-            stacked_margins - baseline.to(stacked_margins.device).unsqueeze(0)
-            if baseline is not None
-            else stacked_margins
-        )
-        if self.neuron_only:
-            improvements = improvements.masked_fill(
-                ~torch.stack(candidate_validity) | ~torch.isfinite(improvements),
-                float("-inf"),
-            )
-
-        if bool(torch.isneginf(improvements).all().item()):
-            return bsr
-
-        best_cand_idx = improvements.argmax(dim=0)
-        final_per_layer: dict[int, torch.Tensor] = {}
-        for lane in range(N):
-            ci = int(best_cand_idx[lane].item())
-            lid, neuron_tensor = candidate_metadata[ci]
-            neuron_idx = int(neuron_tensor[lane].item())
-            source = bsr.per_layer.get(lid) if bsr.per_layer is not None else None
-            if source is None and bsr.intercept_per_layer is not None:
-                source = bsr.intercept_per_layer.get(lid)
-            if source is None:
-                continue
-            if lid not in final_per_layer:
-                final_per_layer[lid] = torch.full_like(source, float("-inf"))
-            final_per_layer[lid][lane, neuron_idx] = improvements[ci, lane]
-
-        return BranchingScores(
-            flat=None,
-            per_layer=final_per_layer,
-            intercept_per_layer=bsr.intercept_per_layer,
-            input_fallback=bsr.input_fallback,
-            babsr_per_layer=bsr.per_layer,
-        )
-
-    def _evaluate_hypotheses(
-        self,
-        net: Net,
-        bounds_dict: dict[int, Bounds] | None,
-        split_signs: list[dict[int, torch.Tensor]],
-    ) -> BoundResult:
-        if bounds_dict is None:
-            raise ValueError("FSB hypothesis evaluation requires bounds_dict")
-        c = self._zero_objective(net, bounds_dict)
-        return self.dual_solver.compute_certified_bound(
-            net,
-            bounds_dict,
-            c,
-            M=1,
-            split_signs=split_signs,
-            optimize=False,
-        )
-
-
-    def _zero_objective(
-        self,
-        net: Net,
-        bounds_dict: dict[int, Bounds],
-    ) -> torch.Tensor:
-        assert_layers = [
-            layer for layer in net.layers if layer.kind == LayerKind.ASSERT.value
-        ]
-        if assert_layers:
-            assert_layer = assert_layers[-1]
-            preds = net.preds.get(assert_layer.id, [])
-            n_out = len(net.by_id[preds[0]].out_vars) if preds else 1
-        else:
-            n_out = 1
-        sample = next(iter(bounds_dict.values()))
-        B = sample.lb.shape[0]
-        return torch.zeros((B, n_out), dtype=sample.lb.dtype, device=sample.lb.device)
-
-    def _clone_split_signs_with_hypothesis(
-        self,
-        batch: SubproblemBatch,
-        lid: int,
-        neuron_idx_per_lane: torch.Tensor,
-        net: Net,
-    ) -> dict[int, torch.Tensor]:
-        # This is a one-sided +1 scoring hypothesis, not a partition into children.
-        hypo: dict[int, torch.Tensor] = {}
-        if batch.split_signs is not None:
-            for key, value in batch.split_signs.items():
-                hypo[key] = value.clone()
-
-        n_neurons = _layer_neuron_count(net.by_id[lid])
-        n_specs = _state_spec_row_count(batch)
-
-        if lid not in hypo:
-            hypo[lid] = torch.zeros(
-                (batch.batch_size, n_specs, n_neurons),
-                device=batch.lb.device,
-                dtype=batch.lb.dtype,
-            )
-        for lane in range(batch.batch_size):
-            idx = int(neuron_idx_per_lane[lane].item())
-            if idx < 0:
-                continue
-            hypo[lid][lane, :, idx] = +1.0
-        return hypo
-
-
 # ---------------------------------------------------------------------------
 # Strategy factory
 # ---------------------------------------------------------------------------
@@ -1076,7 +885,6 @@ class FSBBranching(BaBSRBranching):
 def _build_branching_strategy(
     method: str,
     *,
-    dual_solver: Any = None,
     neuron_only: bool = False,
 ) -> BranchingStrategy:
     if method == "random":
@@ -1087,11 +895,4 @@ def _build_branching_strategy(
         return BaBSRBranching(neuron_only=neuron_only)
     if method == "witness_residual":
         return WitnessResidualBranching(neuron_only=neuron_only)
-    if method == "fsb":
-        if dual_solver is None:
-            raise ValueError("FSB branching requires a dual_solver instance (inject via factory).")
-        return FSBBranching(
-            dual_solver=dual_solver,
-            neuron_only=neuron_only,
-        )
     raise ValueError(f"Unknown branching method: {method!r}")

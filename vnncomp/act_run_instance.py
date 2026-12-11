@@ -151,6 +151,8 @@ def run_vnncomp_instance(args) -> None:
             cfg.child_n_iters = args.child_n_iters
             cfg.root_warm_n_iters = args.root_warm_n_iters
             cfg.frontier_mem_safety = args.frontier_mem_safety
+            if args.branching is not None:
+                cfg.branching_method = args.branching
             if args.root_refine_iters is not None:
                 cfg.intermediate_refine_iters = args.root_refine_iters
             if args.presolve_n_iters is not None:
@@ -236,6 +238,7 @@ def main() -> int:
     ap.add_argument("output")
     ap.add_argument("timeout", type=float)
     ap.add_argument("--config", default="gain", choices=["fsb", "babsr", "gain", "gain+llm", *VNNCOMP_CLIMB_PRESETS])
+    ap.add_argument("--branching", choices=["kfsb"], help="Override the preset's branching method")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                     choices=["cpu", "cuda"])
     ap.add_argument("--dtype", default="float32", choices=["float32", "float64"])

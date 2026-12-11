@@ -2304,7 +2304,7 @@ class ClimbSession:
         """Bias finite branching candidates by core frequency, never add facts."""
         if not self._steer or self.library.core_count == 0:
             return scores
-        for attr in ("per_layer", "intercept_per_layer", "babsr_per_layer"):
+        for attr in ("per_layer", "intercept_per_layer"):
             values = getattr(scores, attr)
             if not values:
                 continue

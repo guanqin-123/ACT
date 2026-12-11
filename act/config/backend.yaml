@@ -298,8 +298,8 @@ backend:
     #   random            | input axis         | uniform over eligible dims     | no
     #   width             | input axis         | widest current domain          | no
     #   babsr             | unstable ReLU      | area x |nu| (Bunel 1909.06588) | yes
-    #   fsb               | unstable ReLU      | babsr shortlist, then filtered | yes
-    #                     |                    | by a real dual solve per cand. |
+    #   fsb               | unstable ReLU      | batched dual probes, min pair  | yes
+    #   kfsb              | unstable ReLU      | batched dual probes, max pair  | yes
     #   gain              | unstable ReLU      | measured child bounds; falls   | yes
     #                     |                    | back to babsr when unavailable |
     #   witness_residual  | unstable ReLU      | relaxation gap realised at the | yes
@@ -311,6 +311,8 @@ backend:
     # multi_split_levels below is ORTHOGONAL to this choice: it controls how
     # many neurons are split at once, not which ones are picked.
     branching_method: "random"
+    kfsb_candidates: 7                    # per primary/intercept shortlist
+    kfsb_reduceop: "max"                   # reduce the two child bounds
 
     # -- Pool selection: which pending subproblems the next wave expands -----
     #

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields, replace
 from importlib import import_module
 import math
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import yaml
 
@@ -69,6 +69,7 @@ TOP_K_BOUNDINGS: Final[tuple[str, ...]] = VALID_BOUNDINGS[:4]
 NEURON_BRANCHING_METHODS: Final[tuple[str, ...]] = (
     "babsr",
     "fsb",
+    "kfsb",
     "gain",
     "witness_residual",
 )
@@ -162,6 +163,8 @@ class BaBConfig:
     input_split_fanout: int = 2
 
     branching_method: str = "random"
+    kfsb_candidates: int = 7
+    kfsb_reduceop: Literal["max", "min"] = "max"
     bounding: str = "random"
     bounding_depth_weight: float = 0.5
     bounding_bound_weight: float = 0.5
@@ -382,6 +385,11 @@ class BaBConfig:
     method: str | None = None
 
     def __post_init__(self) -> None:
+        if (isinstance(self.kfsb_candidates, bool)
+                or not isinstance(self.kfsb_candidates, int) or self.kfsb_candidates < 1):
+            raise ConfigError("kfsb_candidates must be a positive integer")
+        if self.kfsb_reduceop not in ("max", "min"):
+            raise ConfigError("kfsb_reduceop must be max or min")
         if self.solver_tier not in VALID_SOLVER_TIERS:
             raise ConfigError(
                 f"Invalid solver_tier {self.solver_tier!r}; expected {VALID_SOLVER_TIERS}"

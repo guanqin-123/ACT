@@ -72,6 +72,7 @@ from act.back_end.bab.branching.multi_split import (
     lanes_with_relu_candidates,
     presplit_root,
 )
+from act.back_end.bab.branching.filtered import ProbeParents, ProbePolicy, filtered_choices
 from act.back_end.bab.branching.bounding import (
     BoundingStrategy,
     RandomBounding,
@@ -617,18 +618,22 @@ def verify_bab_batched(
         raise ValueError(f"max_batch_size must be >= 1, got {effective_batch}")
     max_k_seen = 0
 
-    fsb_dual_solver = None
-    if config.branching_method == "fsb":
-        fsb_dual_solver = DualSolver()
+    probe_policy = None
+    match config.branching_method:
+        case "fsb":
+            probe_policy = ProbePolicy(3, "min")
+        case "kfsb":
+            probe_policy = ProbePolicy(config.kfsb_candidates, config.kfsb_reduceop)
     # "gain" measures child bounds directly; its fallback (when no measured
     # decision is available) is BaBSR — it reuses the dual ν scores and
     # degrades to width-based only when ν/bounds are absent, which is strictly
     # better than a random fallback.
     brancher_method = (
-        "babsr" if config.branching_method == "gain" else config.branching_method
+        "babsr" if probe_policy is not None or config.branching_method == "gain"
+        else config.branching_method
     )
     brancher = _build_branching_strategy(
-        brancher_method, dual_solver=fsb_dual_solver, neuron_only=climb is not None
+        brancher_method, neuron_only=climb is not None
     )
 
     multi_split_stats: Dict[str, int] = {
@@ -1579,8 +1584,9 @@ def verify_bab_batched(
                             )
                         multi = None
                         phases: PackedPhases | None = None
-                        multi_k = int(config.multi_split_levels)
-                        if ramp_split_active and branch_batch.batch_size < config.ramp_split_lanes:
+                        multi_k = 1 if config.branching_method == "kfsb" else int(config.multi_split_levels)
+                        if (config.branching_method != "kfsb" and ramp_split_active
+                                and branch_batch.batch_size < config.ramp_split_lanes):
                             multi_k = max(multi_k, int(config.ramp_split_levels))
                             multi_split_stats["multi_split_k_requested"] = max(
                                 multi_split_stats["multi_split_k_requested"], multi_k,
@@ -1708,7 +1714,38 @@ def verify_bab_batched(
                                 )
                                 if climb is not None:
                                     scores = climb.steer_scores(scores)
-                                decision = cast(SplitDecision, cast(Any, brancher).select(scores))
+                                if probe_policy is not None and dual_solve_result is not None:
+                                    probe_rows = max(4 * len(branch_batch), effective_batch)
+                                    if planner.active:
+                                        probe_rows = min(
+                                            probe_rows, planner.snapshot(pool).available // planner.lane_bytes,
+                                        )
+                                    choices = filtered_choices(
+                                        net, ProbeParents(
+                                            branch_batch, dual_solve_result, full_branch_idx,
+                                            OutKind(assert_layer.params["kind"]),
+                                        ), scores, probe_policy, row_cap=probe_rows,
+                                    )
+                                    if choices is not None:
+                                        if climb is None:
+                                            if bool(choices.valid.all()):
+                                                decision = SplitDecision(
+                                                    kind="neuron", layer_id=choices.layers,
+                                                    neuron_idx=choices.neurons,
+                                                )
+                                        else:
+                                            keep_rows = torch.where(choices.valid)[0]
+                                            retired = len(branch_batch) - keep_rows.numel()
+                                            if retired:
+                                                any_retired_no_relu_candidate = True
+                                                climb.retire_lanes_without_relu_candidate(retired)
+                                                branch_batch = branch_batch.select(keep_rows) if keep_rows.numel() else None
+                                            decision = SplitDecision(
+                                                kind="neuron", layer_id=choices.layers[keep_rows],
+                                                neuron_idx=choices.neurons[keep_rows],
+                                            )
+                                if decision is None:
+                                    decision = cast(SplitDecision, cast(Any, brancher).select(scores))
                                 if climb is not None and decision.lane_mask is not None:
                                     branch_batch, bd_branch, nu_branch, witness_preact_branch = _retire_lanes(
                                         decision.lane_mask,
