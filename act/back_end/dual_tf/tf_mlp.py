@@ -434,10 +434,6 @@ def dual_relu_backward(nu: torch.Tensor, bounds: Bounds, M: int = 1,
         object.__setattr__(bounds, "_repaired_ub", repaired)
     u_B = repaired
 
-    fused = relu_relax_backward(v_flat.reshape(BM, n), l_B, u_B, alpha, M)
-    if fused is not None:
-        return fused
-
     v = v_flat.view(B, M, n)
     l = l_B.unsqueeze(1)
     u = u_B.unsqueeze(1)
@@ -452,6 +448,10 @@ def dual_relu_backward(nu: torch.Tensor, bounds: Bounds, M: int = 1,
             object.__setattr__(bounds, "_alpha_ambiguous", ambiguous)
         if not ambiguous[1]:
             alpha = None
+
+    fused = relu_relax_backward(v_flat.reshape(BM, n), l_B, u_B, alpha, M)
+    if fused is not None:
+        return fused
 
     slope = u / (u - l).clamp(min=1e-12)
     if alpha is not None:
