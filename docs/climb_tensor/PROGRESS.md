@@ -2291,6 +2291,39 @@ RTX A5000, float32, TF32 off; `--config babsr --branching kfsb
   median 11.0 s against 25.8 s. alpha-beta-CROWN alone solves CIFAR100 medium
   4164; ACT alone solves TinyImageNet 1831 (`sat`) and 4435 (`unsat`).
 
+## Counterexamples from verification only
+
+In the fifth run 70 of the 71 `sat` answers came from the PGD pre-pass and one
+(TinyImageNet 1831) from branch and bound; all 70 alpha-beta-CROWN `sat`
+answers are `unsafe-pgd` in its logs. Counterexamples now count only when
+verification finds them. The sixth run keeps every option of the fifth run on
+`7a23f88` and drops the falsification pre-pass (`--fuzzing-seconds 0`: neither
+PGD nor random fuzzing runs), so every `sat` comes from branch and bound.
+
+Without the pre-pass only two kinds of row can change: the 70 attack-found
+`sat` and the 74 unsolved rows. The run was stopped after 129 rows and the
+remaining 90 rows of those kinds were rerun; the other 181 rows keep the fifth
+run's result, which branch and bound reached after a failed PGD pass.
+
+- 400 instances: 322 decided by verification (255 `unsat`, 67 `sat` from branch
+  and bound) against 256 in the fifth run (255 and 1) and 255 for
+  alpha-beta-CROWN, whose `sat` answers all come from its attack; 78 unsolved.
+  All 67 witnesses valid; no `sat`/`unsat` disagreement.
+- Branch and bound finds 67 of the 71 counterexamples of the fifth run (median
+  9.0 s against 5.2 s with PGD, slowest 19.1 s). TinyImageNet 1513, 3243, 4713
+  and CIFAR100 large 1515, which PGD found in about 5 s, stay open. No `unsat`
+  answer changed.
+- On the 254 rows both verifiers prove `unsat`, ACT is faster on 244 (median
+  10.9 s against 25.8 s).
+- On a frozen evaluation set of 317 held-out instances never used in a
+  diagnosis or option choice (fixed before any further tuning, together with
+  a work half and a locked half of the 73 rows neither verifier solves): 284
+  solved by both, TinyImageNet 1831 by ACT only (branch and bound), TinyImageNet
+  4713 by alpha-beta-CROWN only (its attack), 31 by neither.
+- The fifth run's 326 against 325 therefore came from attack-found `sat`
+  answers, and its option choice used CIFAR100 medium 1755 and 5123, which it
+  then gained; it is not an independent verification lead.
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,
