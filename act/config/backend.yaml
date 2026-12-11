@@ -290,6 +290,7 @@ backend:
     frontier_mem_safety: 0.0       # CUDA planner fraction; 0 preserves the existing path
     frontier_offload: true        # allow host storage only when CUDA planner is active
     frontier_lane_window: 0       # planner bytes-per-lane from the last N waves; 0 = all waves
+    spec_row_lanes: false         # one BaB lane per spec row unproven at the root (CLIMB off)
     # Pieces per input-axis split (values below 2 are raised to 2).
     input_split_fanout: 2
     # -- Branching: which over-approximated activation (or input axis) to split

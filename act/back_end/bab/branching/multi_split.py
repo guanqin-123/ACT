@@ -37,6 +37,7 @@ from act.back_end.bab.node import (
     SubproblemBatch,
     _gather_box,
     _gather_optional_dict,
+    _gather_optional_tensor,
     _layer_neuron_count,
     _state_spec_row_count,
     split_neurons,
@@ -322,6 +323,7 @@ def gain_tested_decision(
             branch_batch.incremental_eta, repeated_indices
         ),
         split_signs=signs,
+        spec_rows=_gather_optional_tensor(branch_batch.spec_rows, repeated_indices),
     )
     n_probe = probe.batch_size
     probe_bounds = Bounds(

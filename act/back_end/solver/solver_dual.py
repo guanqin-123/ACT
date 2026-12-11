@@ -654,15 +654,18 @@ class DualSolver(Solver):
             c_rows = -cast(torch.Tensor, encoded_spec["C"]).contiguous()
             thresholds = -cast(torch.Tensor, encoded_spec["thresholds"]).contiguous()
             if keep_rows is not None:
+                # [R] keeps the same rows on every lane; [K, R] gives each lane its own.
                 idx = keep_rows.to(device=device, dtype=torch.long)
+                rows = int(idx.shape[-1])
+                lane_rows = idx.expand(k_actual, rows) if idx.dim() == 1 else idx
                 c_rows = (
                     c_rows.view(k_actual, m_specs, n_out)
-                    .index_select(1, idx)
-                    .reshape(k_actual * int(idx.numel()), n_out)
+                    .gather(1, lane_rows.unsqueeze(-1).expand(-1, -1, n_out))
+                    .reshape(k_actual * rows, n_out)
                     .contiguous()
                 )
-                thresholds = thresholds.index_select(1, idx).contiguous()
-                m_specs = int(idx.numel())
+                thresholds = thresholds.gather(1, lane_rows).contiguous()
+                m_specs = rows
         active_mask = torch.ones(
             k_actual, m_specs, dtype=torch.bool, device=device
         )

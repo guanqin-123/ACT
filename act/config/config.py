@@ -155,6 +155,12 @@ class BaBConfig:
     frontier_lane_window: int = 0
     """Recent waves whose measured bytes per lane set the planner's lane estimate;
     zero keeps the maximum over every wave of the run."""
+    spec_row_lanes: bool = False
+    """Give each spec row left unproven by the root presolve its own BaB lane, so
+    every row gets its own split tree instead of one tree shared by all rows
+    (properties whose rows must all hold; UNSAFE_LINEAR has no presolve and keeps
+    one lane). Requires CLIMB off: a core proved for one row does not hold for
+    another."""
     top_k: int = 0
     """Cap on how many pooled subproblems a single BaB wave may pop, independently
     of the batch size. 0 = unbounded. Honoured by the TopKBounding family
@@ -439,6 +445,11 @@ class BaBConfig:
         if self.frontier_lane_window < 0:
             raise ConfigError(
                 f"frontier_lane_window must be non-negative, got {self.frontier_lane_window}"
+            )
+        if self.spec_row_lanes and (self.climb_enabled or self.climb_tensor_frontier):
+            raise ConfigError(
+                "spec_row_lanes requires climb_enabled and climb_tensor_frontier off: "
+                "a CLIMB core proved for one spec row does not hold for another"
             )
         if (not math.isfinite(self.intermediate_refine_max_tensor_mib)
                 or self.intermediate_refine_max_tensor_mib < 0.0):

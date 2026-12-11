@@ -41,6 +41,7 @@ from act.back_end.bab.node import (
     slice_bounds_dict,
     SubproblemBatch,
     slice_branching_state,
+    spec_row_lanes,
     split_input,
     split_neurons,
     tensor_storage_bytes,
@@ -280,6 +281,8 @@ def _solve_dual_batch(
     ``relations`` adds the root relation term, warm-starting each lane's
     multipliers from ``batch.incremental_lambda``.
     """
+    if batch.spec_rows is not None:
+        keep_rows = batch.spec_rows
     solver = DualSolver()
     # A mixed pool may pad absent alpha leaves. Padding is storage, not a
     # certificate or a valid optimizer initialization: solve such waves cold.
@@ -427,7 +430,7 @@ def _solve_dual_batch(
     )
     memory_enabled = batched_bounds.lb.device.type == "cuda" and config.frontier_mem_safety > 0
     if memory_enabled and capped_dual_config.per_class_alpha:
-        m_specs = int(keep_rows.numel()) if keep_rows is not None else int(assert_layer.params["M"])
+        m_specs = int(keep_rows.shape[-1]) if keep_rows is not None else int(assert_layer.params["M"])
         relu_width = sum(len(layer.out_vars) for layer in net.layers if layer.kind == LayerKind.RELU)
         estimated_alpha = k_actual * m_specs * relu_width * batched_bounds.lb.element_size()
         if not allow_per_class_alpha(estimated_alpha):
@@ -894,6 +897,21 @@ def verify_bab_batched(
                 lam = root_batch.incremental_lambda
                 if lam is not None and lam.shape[1] > 1:
                     root_batch.incremental_lambda = lam.index_select(1, keep.to(lam.device))
+            if config.spec_row_lanes and int(keep.numel()) > 1 and root_batch.batch_size == 1:
+                spec_keep_rows = keep
+                root_id = root_batch.node_id
+                root_batch = spec_row_lanes(root_batch, keep)
+                if root_batch.lower_bound is not None:
+                    root_batch.lower_bound = presolve_slack[0].index_select(
+                        0, keep.to(presolve_slack.device)
+                    ).to(root_batch.lower_bound)
+                if root_id is not None:
+                    root_batch.parent_id = root_id.expand(root_batch.batch_size).clone()
+                    root_batch.node_id = torch.arange(
+                        node_counter, node_counter + root_batch.batch_size,
+                        device=root_batch.lb.device,
+                    )
+                    node_counter += root_batch.batch_size
         presplit_k = int(config.presplit_levels)
         presolve_bounds = presolve.intermediate_bounds()
         presolve_sensitivities = presolve.neuron_sensitivities()
@@ -3016,6 +3034,7 @@ if __name__ == "__main__":
                 patch.object(FrontierMemoryPlanner, "begin_bound", return_value=0),
                 patch.object(FrontierMemoryPlanner, "snapshot", return_value=MemoryBudget(10**12, 0, 0, 0, 0, 0)),
                 patch("torch.cuda.max_memory_allocated", return_value=0),
+                patch("torch.cuda.max_memory_reserved", return_value=0),
                 patch(f"{__name__}._build_bounding",
                       side_effect=lambda *_args, **_kw: TopKBounding(lambda depths, lower_bound: -depths)),
                 patch.object(TopKBounding, "push", observed_push),
@@ -3124,6 +3143,7 @@ if __name__ == "__main__":
                     patch.object(FrontierMemoryPlanner, "snapshot", prepop_snapshot),
                     patch.object(FrontierMemoryPlanner, "_host_available", return_value=10**9),
                     patch("torch.cuda.max_memory_allocated", return_value=0),
+                    patch("torch.cuda.max_memory_reserved", return_value=0),
                     patch(f"{__name__}._build_bounding", return_value=prepop_pool),
                     patch(f"{__name__}._solve_dual_batch", unresolved_bound),
                     patch.object(ClimbSession, "before_pop", prepop_hook),
@@ -3188,6 +3208,7 @@ if __name__ == "__main__":
             patch.object(FrontierMemoryPlanner, "begin_bound", return_value=0),
             patch.object(FrontierMemoryPlanner, "snapshot", return_value=MemoryBudget(10**12, 0, 0, 0, 0, 0)),
             patch("torch.cuda.max_memory_allocated", return_value=0),
+            patch("torch.cuda.max_memory_reserved", return_value=0),
             patch(f"{__name__}._build_bounding", return_value=merge_pool),
             patch(f"{__name__}._solve_dual_batch", unresolved_bound),
             patch.object(ClimbSession, "before_split", merge_then_fail),

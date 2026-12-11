@@ -36,6 +36,7 @@ from act.back_end.solver.solver_dual import (
     _alpha_tree_gather_lanes,
     _alpha_tree_leaves,
     _alpha_tree_map,
+    MixedAlpha,
 )
 
 
@@ -79,6 +80,9 @@ class SubproblemBatch:
     # [N] long; core-library revision this row's conditions reached a fixed point
     # against. Absent or -1 is stale. Any row given other conditions must drop it.
     propagation_revision: Optional[torch.Tensor] = None
+    # [N, R] long; the spec rows each lane is bounded against. Absent: every lane
+    # uses the run's shared rows.
+    spec_rows: Optional[torch.Tensor] = None
 
     def __post_init__(self) -> None:
         """Record whether each lane owns real, complete optimizer state."""
@@ -144,6 +148,7 @@ class SubproblemBatch:
             decision_literals=_gather_optional_tensor(self.decision_literals, indices),
             warm_state_present=_gather_optional_tensor(self.warm_state_present, indices),
             propagation_revision=_gather_optional_tensor(self.propagation_revision, indices),
+            spec_rows=_gather_optional_tensor(self.spec_rows, indices),
         )
 
     def concat(self, other: SubproblemBatch) -> SubproblemBatch:
@@ -195,6 +200,7 @@ class SubproblemBatch:
             decision_literals=_concat_decisions(self.decision_literals, other.decision_literals),
             warm_state_present=torch.cat((presence[0], presence[1].to(self.lb.device))),
             propagation_revision=_concat_revisions(self, other),
+            spec_rows=_concat_optional_tensor(self.spec_rows, other.spec_rows),
         )
 
     def tensors(self) -> Iterator[torch.Tensor]:
@@ -519,6 +525,56 @@ def _child_lanes(
         lower_bound=_gather_optional_tensor(batch.lower_bound, parent_index),
         decision_literals=_gather_optional_tensor(batch.decision_literals, parent_index),
         warm_state_present=_gather_optional_tensor(batch.warm_state_present, parent_index),
+        spec_rows=_gather_optional_tensor(batch.spec_rows, parent_index),
+    )
+
+
+def spec_row_lanes(batch: SubproblemBatch, rows: torch.Tensor) -> SubproblemBatch:
+    """Give each spec row of a one-lane batch its own lane.
+
+    A property whose rows must all hold is proved exactly when every row is
+    proved over the whole box, so lane ``r`` is bounded against ``rows[r]``
+    alone. The dual state's spec axis (axis 1, the convention of
+    ``_select_spec_rows``) moves onto the lane axis and payloads shared by all
+    rows are repeated. Optimizer state packed for mixed waves is dropped, which
+    only makes those lanes start cold. Provenance is left to the BaB engine.
+    """
+    if batch.batch_size != 1:
+        raise ValueError(f"spec_row_lanes needs a one-lane batch, got {batch.batch_size} lanes")
+    count = int(rows.numel())
+
+    def to_lanes(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.dim() >= 3 and tensor.shape[1] != 1:
+            if tensor.shape[1] != count:
+                raise ValueError(
+                    f"spec axis of size {tensor.shape[1]} does not match {count} rows"
+                )
+            return tensor.transpose(0, 1).contiguous()
+        return tensor.expand(count, *tensor.shape[1:]).contiguous()
+
+    lanes = batch.select(torch.zeros(count, dtype=torch.long, device=batch.depths.device))
+    alpha = batch.incremental_alpha
+    if alpha is not None and any(isinstance(tree, MixedAlpha) for tree in alpha.values()):
+        lanes = lanes.drop_warm_state()
+    else:
+        lanes = replace(
+            lanes,
+            incremental_alpha=cast(Optional[AlphaState], _alpha_tree_map(alpha, to_lanes)),
+            incremental_eta=(
+                None if batch.incremental_eta is None
+                else {lid: to_lanes(t) for lid, t in batch.incremental_eta.items()}
+            ),
+            incremental_lambda=(
+                None if batch.incremental_lambda is None else to_lanes(batch.incremental_lambda)
+            ),
+        )
+    return replace(
+        lanes,
+        split_signs=(
+            None if batch.split_signs is None
+            else {lid: to_lanes(t) for lid, t in batch.split_signs.items()}
+        ),
+        spec_rows=rows.to(device=batch.depths.device, dtype=torch.long).reshape(count, 1),
     )
 
 
