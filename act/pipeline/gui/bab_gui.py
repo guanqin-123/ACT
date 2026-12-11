@@ -317,6 +317,8 @@ def _bab_option_table() -> tuple[tuple[str, Option], ...]:
         opt("advanced", "bab_frontier_mem_safety", "float",
             "CUDA memory fraction for the frontier planner; 0 keeps the unplanned path", **unit),
         opt("advanced", "bab_frontier_offload", "bool", "allow host frontier storage when the planner is active"),
+        opt("advanced", "bab_frontier_lane_window", "int",
+            "recent waves that set the planner's bytes per lane; 0 = every wave"),
         opt("advanced", "bab_terminal_lp_enabled", "bool",
             "solve candidate-less lanes with independently checked terminal LP evidence"),
         opt("advanced", "bab_milp_escalation", "bool",

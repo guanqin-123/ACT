@@ -152,6 +152,9 @@ class BaBConfig:
     """CUDA managed-memory fraction; zero preserves the existing unplanned path."""
     frontier_offload: bool = True
     """Allow host frontier storage when the CUDA memory planner is enabled."""
+    frontier_lane_window: int = 0
+    """Recent waves whose measured bytes per lane set the planner's lane estimate;
+    zero keeps the maximum over every wave of the run."""
     top_k: int = 0
     """Cap on how many pooled subproblems a single BaB wave may pop, independently
     of the batch size. 0 = unbounded. Honoured by the TopKBounding family
@@ -433,6 +436,10 @@ class BaBConfig:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")
         if not math.isfinite(self.frontier_mem_safety) or not 0.0 <= self.frontier_mem_safety <= 1.0:
             raise ConfigError("frontier_mem_safety must be finite and in [0, 1]")
+        if self.frontier_lane_window < 0:
+            raise ConfigError(
+                f"frontier_lane_window must be non-negative, got {self.frontier_lane_window}"
+            )
         if (not math.isfinite(self.intermediate_refine_max_tensor_mib)
                 or self.intermediate_refine_max_tensor_mib < 0.0):
             raise ConfigError("intermediate_refine_max_tensor_mib must be finite and non-negative")

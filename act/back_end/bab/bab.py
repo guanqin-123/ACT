@@ -738,7 +738,7 @@ def verify_bab_batched(
     initial_copy_bytes = 0
     planner = FrontierMemoryPlanner(
         root_bounds.lb.device, config.frontier_mem_safety, config.frontier_offload,
-        4 * max(1, _net_bound_elements(net)) * 256,
+        4 * max(1, _net_bound_elements(net)) * 256, config.frontier_lane_window,
     )
     if auto_batch and root_bounds.lb.device.type == "cuda":
         effective_batch = auto_initial_batch(

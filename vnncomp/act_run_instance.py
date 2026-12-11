@@ -153,6 +153,7 @@ def run_vnncomp_instance(args) -> None:
             cfg.frontier_mem_safety = args.frontier_mem_safety
             if args.branching is not None:
                 cfg.branching_method = args.branching
+            cfg.frontier_lane_window = args.frontier_lane_window
             if args.root_refine_iters is not None:
                 cfg.intermediate_refine_iters = args.root_refine_iters
             if args.presolve_n_iters is not None:
@@ -258,6 +259,9 @@ def main() -> int:
     ap.add_argument("--frontier-mem-safety", type=float, default=0.0,
                     help="CUDA memory fraction for the BaB memory planner, which sizes K from "
                          "measured per-lane bytes and halves K after an OOM; 0 disables it")
+    ap.add_argument("--frontier-lane-window", type=int, default=0,
+                    help="recent waves whose measured bytes per lane size K under the memory "
+                         "planner; 0 keeps the maximum over every wave")
     ap.add_argument("--child-n-iters", type=int, default=0,
                     help="alpha/eta iterations on all-child BaB batches; 0 uses the tier's n_iters")
     ap.add_argument("--root-warm-n-iters", type=int, default=0,

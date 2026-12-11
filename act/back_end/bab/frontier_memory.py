@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
@@ -104,7 +105,7 @@ class FrontierMemoryPlanner:
 
     def __init__(
         self, device: torch.device, safety: float, offload: bool,
-        estimated_lane_bytes: int,
+        estimated_lane_bytes: int, lane_window: int = 0,
     ) -> None:
         self.device = device
         self.active = device.type == "cuda" and safety > 0
@@ -112,6 +113,11 @@ class FrontierMemoryPlanner:
         self.offload = offload
         self.lane_bytes = max(1, estimated_lane_bytes)
         self._observed_lane_bytes = 0
+        # The root wave bounds every spec row; later waves carry only the
+        # unproven rows, so an all-run maximum keeps the root's bytes per lane.
+        self._recent_lane_bytes: deque[int] | None = (
+            deque(maxlen=lane_window) if lane_window > 0 else None
+        )
         self._pre_growth_wave_peak: int | None = None
         self.peak_allocated_bytes = 0
         self.peak_reserved_bytes = 0
@@ -367,7 +373,11 @@ class FrontierMemoryPlanner:
         if self.active:
             self._record_peak()
             measured = (max(0, peak_bytes) + max(1, lanes) - 1) // max(1, lanes)
-            self._observed_lane_bytes = max(self._observed_lane_bytes, measured)
+            if self._recent_lane_bytes is None:
+                self._observed_lane_bytes = max(self._observed_lane_bytes, measured)
+            else:
+                self._recent_lane_bytes.append(measured)
+                self._observed_lane_bytes = max(self._recent_lane_bytes)
             self.lane_bytes = max(1, self._observed_lane_bytes)
 
     def _record_peak(self) -> None:
