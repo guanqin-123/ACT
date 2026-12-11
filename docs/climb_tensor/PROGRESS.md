@@ -2204,6 +2204,78 @@ and budget options of h5 above.
   35.2 s; 4164 and 2448 still open after 60 s) and kFSB reduce `min` with row
   lanes (2448 still open).
 
+## BaB: kFSB probes every candidate on a wide frontier
+
+With row lanes, 24 instances were still solved by alpha-beta-CROWN alone, all
+`unsat`; on six of them ACT bounded 4 to 26 times as many subproblems as
+alpha-beta-CROWN visits domains. On TinyImageNet `prop_idx_2448` the worst
+bound of row 162 stayed at -0.33213 from depth 6 to depth 9, and at exactly
+the same values with reduce `max` or `min`, joint splits of 2 or 3 neurons,
+alpha-beta-CROWN's learning rates, `lr_beta` 0.5, and without CUDA graphs or
+fast kernels; one child iteration instead of 20 gave -0.74, so the
+optimization itself was effective and the flat bound came from the split
+choice.
+
+Per-lane traces (`profile/scripts/lane_trace.py`) and a log of the probe
+showed the cause: `filtered_choices` probed `min(candidates, row_cap // (4 *
+lanes))` neurons per lane, and `row_cap` is the effective batch capped by the
+memory planner's free rows (30 to 460 here). On 2448, 26 of 36 waves probed
+no candidate at all and fell back to the BaBSR choice; only the root probed
+all seven. Every kFSB figure above, and the third 400-instance run, was
+therefore mostly BaBSR after the root. Forcing the full shortlist proved 2448
+in 15.8 s with 1,136 subproblems (alpha-beta-CROWN: 43.6 s, 1,132 domains).
+
+Change (`2c4879d`): every lane probes its full shortlist; lanes are probed in
+passes of at most `row_cap` rows, so one pass needs no more memory than
+before. Only `fsb` and `kfsb` use this path, and no preset or CI command
+selects them.
+
+Also found and left as is: `TopKBounding.push` fills a missing lower bound
+with 0, and the parent-bound clamp in `bab.py` then carries 0 to every
+unproved node, so `depth_bound_blend` orders by depth only. Pushing the root
+with its real bound made the search slower on all four instances measured
+(2448 7,795 subproblems in 60 s against about 14,000; 4164 9,000 against
+11,559; 3306 36.6 s against 36.0 s), and the order does not change which
+nodes must be proved.
+
+### GPU float64 gate
+
+With every option off, on GPU 1 in float64 against `01aa601` (baselines
+recomputed on that GPU; a repeated baseline was bitwise identical):
+`climb_plain`, `climb_tensor` with merge and the default A/B suite
+IDENTICAL, the 25 default paths IDENTICAL, `check_parity` and the eight CLIMB
+CI commands rc 0.
+
+### Measurement
+
+RTX A5000, float32, TF32 off; `--config babsr --branching kfsb
+--spec-row-lanes` with the root and budget options of h5, 60 s per instance.
+
+| Instance | Before (100 s) | After | alpha-beta-CROWN |
+|---|---|---|---|
+| TinyImageNet 2448 | `UNKNOWN`, 24,632 subproblems | 15.2 s, 1,136 | 43.6 s, 1,132 domains |
+| TinyImageNet 5773 | `UNKNOWN` | 16.4 s, 1,132 | 43.9 s, 1,112 |
+| TinyImageNet 2936 | `UNKNOWN` | 19.1 s, 1,928 | 50.1 s, 1,762 |
+| TinyImageNet 1238 | `UNKNOWN` | 28.5 s, 3,198 | 57.1 s, 3,114 |
+| CIFAR100 large 8155 | `UNKNOWN`, 15,736 | 15.1 s, 498 | 35.2 s, 562 |
+| TinyImageNet 3306 | 36.0 s, 8,013 | 10.0 s, 489 | 34.2 s, 470 |
+| CIFAR100 medium 8502 | `UNKNOWN` | open at 60 s, worst bound -0.181 (-0.240 before) | 63.9 s |
+| CIFAR100 medium 4164 | `UNKNOWN` | open at 60 s, worst bound -0.105 (-0.120 before) | 95.7 s |
+
+- 30 development rows with the third run's options: 23 solved, as many as
+  alpha-beta-CROWN (22 before; TinyImageNet 2448 gained, nothing lost), no
+  `sat`/`unsat` disagreement, six valid witnesses; on the 17 rows both prove
+  `unsat`, median 11.9 s against 26.8 s and total 232 s against 440 s.
+- 400 instances on `2c4879d` with the third run's options (two GPUs, 100 s
+  timeout): 323 solved (71 `sat`, 252 `unsat`) against 302 on `af637a4` and
+  325 for alpha-beta-CROWN; 21 `unsat` gained and none lost against
+  `af637a4`, no `sat`/`unsat` disagreement, 71 valid witnesses. PAR2 19,321
+  against 22,786 for alpha-beta-CROWN. On the 252 rows both prove `unsat`,
+  median 11.0 s against 25.7 s. The three rows only alpha-beta-CROWN solves
+  are CIFAR100 medium `unsat` it proves in 88 to 96 s; on the 355 held-out
+  rows never used in a diagnosis, 286 against 287. Mean GPU utilization over
+  the instance windows 31.8% (alpha-beta-CROWN 24.7%).
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,
