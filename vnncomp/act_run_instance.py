@@ -21,6 +21,8 @@ flow: onnx+vnnlib load, ACTFuzzer PGD pre-attack (FALSIFY), auto/escalation dual
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 import sys
 import time
 import traceback
@@ -300,4 +302,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    # The harness times the whole process. Once the result file is closed,
+    # interpreter and CUDA teardown only add time (10.5 s on CIFAR100_resnet_large
+    # prop_idx_9084, 1.3 s on a medium net), so leave right after flushing.
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)
