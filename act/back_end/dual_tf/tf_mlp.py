@@ -31,6 +31,7 @@ from .tf_forward import (
     _box_lrelu, _intersect_boxes, _compose_forward, _box_result,
     _match_lin_input_dim, _DENSE_LIN_BOUND_MAX_DIM,
 )
+from .kernels import relu_relax_backward
 from .tf_smooth import _dual_constant_box_backward
 
 _DEGENERATE_TOL_ABS = 1e-3
@@ -432,6 +433,10 @@ def dual_relu_backward(nu: torch.Tensor, bounds: Bounds, M: int = 1,
         repaired = _repair_degenerate_interval(l_B, u_B, "dual_relu_backward")
         object.__setattr__(bounds, "_repaired_ub", repaired)
     u_B = repaired
+
+    fused = relu_relax_backward(v_flat.reshape(BM, n), l_B, u_B, alpha, M)
+    if fused is not None:
+        return fused
 
     v = v_flat.view(B, M, n)
     l = l_B.unsqueeze(1)
