@@ -108,7 +108,7 @@ def forward_conv2d(
     parent_lin = parent_lins[0]
     frame = parent_frames[0]
 
-    new_lin = _fwd_conv2d(L, parent_lin)
+    new_lin = _fwd_conv2d(L, parent_lin, frame)
     int_lb, int_ub = _fwd_conv2d_interval(L, parent_box.lb, parent_box.ub)
     return _compose_forward(
         new_lin, int_lb, int_ub, frame, None, post_activation, device, dtype)

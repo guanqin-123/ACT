@@ -33,6 +33,10 @@ import torch.nn.functional as F
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, cast
 
 from act.back_end.core import Bounds, Layer, Net, topological_sort
+from act.back_end.dual_tf.kernels import (
+    fast_conv_spread, fast_interval_conv, interval_conv_enabled, rigorous_interval_conv,
+    rounded_linear_conv_supported,
+)
 from act.back_end.layer_schema import LayerKind
 from act.back_end.utils import pair_2d
 from act.config.config import DualConfig
@@ -1183,7 +1187,7 @@ def _signed_diag_lin(
     )
 
 
-def _fwd_conv2d(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
+def _fwd_conv2d(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[LinearBound]:
     """Propagate dual-track affine bounds through Conv2D via batched F.conv2d.
 
     Under CUDA memory pressure the batch is convolved in lane chunks (see
@@ -1193,6 +1197,11 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
     weight = cast(torch.Tensor, layer.params["weight"])
     bias = layer.params.get("bias")
     stride, padding, dilation, groups = _conv_args(layer)
+    args = stride, padding, dilation, groups
+    if not rounded_linear_conv_supported(frame.box.lb, weight, args):
+        # A smaller coefficient times a negative coordinate can raise a
+        # lower affine bound. Use the certified box and restart the frame.
+        return None
 
     out_c, in_c_per_g, _, _ = weight.shape
     in_c = in_c_per_g * groups
@@ -1247,6 +1256,14 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
         b_4d = vec.view(vec.shape[0], in_c, in_h, in_w)
         return F.conv2d(b_4d, kernel, None, stride, padding, dilation, groups).flatten(start_dim=1)
 
+    use_interval_kernel = interval_conv_enabled(weight, args)
+
+    def pack_A(mat: torch.Tensor) -> torch.Tensor:
+        return mat.transpose(1, 2).contiguous().view(-1, in_c, in_h, in_w)
+
+    def unpack_A(out: torch.Tensor) -> torch.Tensor:
+        return out.reshape(-1, input_dim, out_c * out_h * out_w).transpose(1, 2).contiguous()
+
     # Centre-radius composition, algebraically identical to the split-sign
     # form: W+ @ A_lb + W- @ A_ub == W @ Ac - |W| @ Ar with Ac=(A_lb+A_ub)/2,
     # Ar=(A_ub-A_lb)/2 (and the mirrored identity for the upper track). The
@@ -1265,9 +1282,35 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
         b_radius = (sub.b_ub - sub.b_lb) * 0.5
         A_mid = conv_A(A_centre, weight)
         b_mid = conv_b(b_centre, weight)
-        with torch.backends.cudnn.flags(enabled=False):
-            A_spread = conv_A(A_radius, weight.abs())
-            b_spread = conv_b(b_radius, weight.abs())
+        A_spread = b_spread = None
+        if use_interval_kernel:
+            certified_b = rigorous_interval_conv(
+                (sub.b_lb.reshape(-1, in_c, in_h, in_w), sub.b_ub.reshape(-1, in_c, in_h, in_w)),
+                (weight, bias), args,
+            )
+            if certified_b is not None:
+                certified_A = rigorous_interval_conv((pack_A(sub.A_lb), pack_A(sub.A_ub)),
+                                                     (weight, None), args)
+            else:
+                certified_A = None
+            if certified_A is not None and certified_b is not None:
+                # The cuDNN centre may use Winograd. Enclose it as well as the
+                # certified endpoints without assuming a direct-dot error for it.
+                midpoint = b_mid if bias is None else b_mid + bias.repeat_interleave(out_h * out_w)
+                return LinearBound(
+                    A_lb=torch.fmin(A_mid, unpack_A(certified_A[0])),
+                    b_lb=torch.fmin(midpoint, certified_b[0].flatten(1)),
+                    A_ub=torch.fmax(A_mid, unpack_A(certified_A[1])),
+                    b_ub=torch.fmax(midpoint, certified_b[1].flatten(1)),
+                )
+            spread = fast_conv_spread(pack_A(A_radius), weight, args)
+            A_spread = None if spread is None else unpack_A(spread)
+            spread = fast_conv_spread(b_radius.view(-1, in_c, in_h, in_w), weight, args)
+            b_spread = None if spread is None else spread.flatten(1)
+        if A_spread is None or b_spread is None:
+            with torch.backends.cudnn.flags(enabled=False):
+                A_spread = conv_A(A_radius, weight.abs())
+                b_spread = conv_b(b_radius, weight.abs())
         A_lb_new = A_mid - A_spread
         A_ub_new = A_mid + A_spread
         b_lb_new = b_mid - b_spread
@@ -1321,6 +1364,13 @@ def _fwd_conv2d_interval(layer: Layer, lb: torch.Tensor, ub: torch.Tensor
         in_h = in_w = side
 
     try:
+        args = stride, padding, dilation, groups
+        if interval_conv_enabled(weight, args):
+            rigorous = rigorous_interval_conv(
+                (lb.reshape(B, in_c, in_h, in_w), ub.reshape(B, in_c, in_h, in_w)), (weight, bias), args,
+            )
+            if rigorous is not None:
+                return rigorous[0].flatten(1), rigorous[1].flatten(1)
         centre = ((lb + ub) * 0.5).view(B, in_c, in_h, in_w)
         radius = ((ub - lb) * 0.5).view(B, in_c, in_h, in_w)
     except RuntimeError as e:
@@ -1329,6 +1379,9 @@ def _fwd_conv2d_interval(layer: Layer, lb: torch.Tensor, ub: torch.Tensor
             f"failed for lb.shape={tuple(lb.shape)}"
         ) from e
 
+    fast = fast_interval_conv((centre, radius), (weight, bias), args)
+    if fast is not None:
+        return fast[0].flatten(1), fast[1].flatten(1)
     conv_kw = dict(stride=stride, padding=padding, dilation=dilation, groups=groups)
     mid = F.conv2d(centre, weight, None, **conv_kw)
     with torch.backends.cudnn.flags(enabled=False):

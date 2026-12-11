@@ -519,7 +519,10 @@ def _kernel_policy(function: Callable[..., VerifyResult]) -> Callable[..., Verif
     @wraps(function)
     def with_policy(*args: Any, **kwargs: Any) -> VerifyResult:
         dual_config = kwargs.get("dual_config")
-        with fast_kernels(dual_config is not None and dual_config.fast_kernels):
+        with fast_kernels(
+            dual_config is not None and dual_config.fast_kernels,
+            rigorous_rounding=dual_config is not None and dual_config.rigorous_rounding,
+        ):
             return function(*args, **kwargs)
     return with_policy
 

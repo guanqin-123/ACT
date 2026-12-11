@@ -626,6 +626,7 @@ class DualConfig:
     """Reuse α/η tensors from the parent subproblem as the child initialization."""
 
     fast_kernels: bool = False
+    rigorous_rounding: bool = False
     """Kernel policy of ``act.back_end.dual_tf.kernels`` for BaB bound passes;
     off keeps the reference kernels."""
 
