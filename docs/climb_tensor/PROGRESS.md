@@ -1898,13 +1898,131 @@ pop, but `split_neurons` still gathered a temporary X per child through
   460 to 670 rows, so each push re-copied 43 to 63 MiB of X before this
   change.
 
+## Root: kernel policy, CUDA graph replay and root iterations
+
+After the 400-instance comparison, a phase timing of the root on the
+VNN-COMP ResNets (`profile/root_phases`) showed where ACT spends its fixed
+cost: on CIFAR100 large `prop_idx_6591`, 12.9 of 14.5 s go to the root
+refinement of intermediate bounds (20 Adam iterations per chunk of up to 3,234
+one-hot rows), and an alpha/eta iteration launches about 1,300 kernels. The
+DualSolver restriction of plan section 11 was lifted for this work. Every
+change is off by default.
+
+- `dual_tf/kernels.py` (new) owns how bound passes map onto kernels; its
+  policy is `DualConfig.fast_kernels`, set for each `verify_bab_batched` call.
+  Under it, `dual_conv2d_backward` makes one `conv_transpose2d` call per layer
+  and splits by output channels only above a 1 GiB result (the reference
+  always uses 32-channel calls), and `dual_relu_backward` on CUDA runs the ReLU
+  relaxation as one Triton kernel for values and one for gradients
+  (`dual_tf/triton_relu.py`), after the stable-layer alpha rule, so both paths
+  treat `[0, 0]` intervals alike.
+- `DualConfig.cuda_graph`: an alpha/eta iteration with fixed intermediate
+  bounds (bound pass, backward, capturable Adam step, learning-rate decay,
+  projection) is recorded once and replayed, with best alpha, eta and lambda
+  tracked on the device and at most one host read per iteration
+  (`solver/dual_iterations.py`). Iterations that refresh intermediate bounds,
+  CPU tensors and runs already under capture stay eager, with a debug log line
+  naming the reason.
+- `DualConfig.interval_conv`: on CUDA, the forward interval Conv2D (and the
+  radius term of the linear-bound composition) runs as one Triton pass
+  (`dual_tf/triton_interval_conv.py`) that accumulates only nonnegative
+  products for the radius, so the radius is nonnegative by construction; the
+  reference disables cuDNN for that convolution because Winograd returns
+  negative values for a nonnegative pair. The layer shape is a runtime
+  argument, so one compiled kernel serves every layer.
+  `DualConfig.rigorous_rounding` (requires `interval_conv`) widens the result
+  by a bound on the float rounding of each dot product so it contains the exact
+  result; on linear bounds it applies only when the input coordinates are
+  nonnegative and otherwise falls back to the box.
+- `BaBConfig.intermediate_refine_iters` (default 20, the previous fixed value)
+  sets the Adam iterations of the root refinement chunks.
+- VNN-COMP runner: `--fast-kernels`, `--cuda-graph`, `--interval-conv`,
+  `--rigorous-rounding`, `--root-refine-iters` and `--presolve-n-iters`.
+
+### CPU float64 gate
+
+- With every option off, against `fda7907`: `climb_ab --config climb_plain`
+  and `--config climb_tensor` with merge on IDENTICAL, the default A/B suite
+  against `step0_ref2` IDENTICAL, the 25 non-CLIMB default paths IDENTICAL;
+  bab, climb, climb_running and tf_smooth self-tests, `check_parity` and the
+  eight CLIMB CI commands rc 0 (rerun on `00a1b8f`, all seven commits).
+- Fused ReLU against the reference on GPU float32 (refinement, presolve,
+  wave, shared-alpha and no-alpha shapes): values, row sums and gradients
+  within 2.6e-7 relative, 0 mismatching elements. An earlier version passed an
+  intercept gradient at `nu` exactly 0, where the reference's `clamp(max=0)`
+  passes none (11 of 2.1e8 elements on random input); the kernel now matches.
+- CUDA graph on CIFAR100 `prop_idx_431`: the replayed margins exceed an eager
+  evaluation of the same saved alpha/eta/lambda state by at most 9.5e-7.
+- Interval Conv2D (`profile/interval_conv/REPORT.md`): a forced FP32 Winograd
+  convolution of a nonnegative radius and `|W|` returns 665 negative values
+  (minimum -0.5), the Triton kernel and the cuDNN-disabled reference none. Over
+  39 conv layers of the CIFAR100 large and TinyImageNet ResNets, 390,000
+  inputs sampled from random boxes and evaluated in float64 all lie inside the
+  rigorous intervals; the non-rigorous kernel agrees with the reference to
+  1.2e-6 relative. On the root of `prop_idx_6591`, `fast_kernels` alone gives
+  forward bounds equal to the reference bit for bit and never calls the Triton
+  kernel; with `interval_conv` the bounds agree to 2.5e-6.
+
+### Measurement
+
+Root verification time on an idle RTX A5000, float32, TF32 off,
+`verify_bab_batched` stopped after the root (root lower bound in
+parentheses; 0 failed graph captures):
+
+| Instance | Options off | `cuda_graph` | `fast_kernels` + `cuda_graph` | same + refine 5, presolve 20 |
+|---|---:|---:|---:|---:|
+| CIFAR100 large `prop_idx_6591` | 14.56 s (0.0326) | 14.05 s (0.0326) | 9.04 s (0.0326) | 4.53 s (0.0306) |
+| CIFAR100 medium `prop_idx_431` | 8.46 s (-0.2140) | 3.51 s (-0.2140) | 3.64 s (-0.2140) | 2.85 s (-0.2162) |
+| TinyImageNet `prop_idx_4409` | 18.45 s (-1.0124) | 13.06 s (-1.0124) | 8.35 s (-1.0124) | 4.01 s (-1.0150) |
+
+- The kernel options keep the root bound and cut root time 1.6x to 2.3x;
+  fewer root iterations reach 3.0x to 4.6x and loosen the bound by at most
+  0.0026 (6591 stays proved at the root).
+- The root of 431 is launch-bound, so the graph alone gives 2.4x; 6591 is
+  dominated by refinement chunks of 1,260 to 3,234 rows, which are
+  compute-bound, so the graph gives almost nothing there and the fused
+  kernels and fewer refinement iterations carry the gain; 4409 gains from
+  both.
+- Conv2D backward on the 20 conv layers of CIFAR100 large: 22.5 → 8.2 ms at
+  128 rows, 191 → 111 ms at 1,024 rows, 1,595 → 959 ms at 8,192 rows (peak
+  memory 6.1 → 9.8 GiB there, hence the 1 GiB split). Fused ReLU, forward plus
+  backward: 1.3x to 3.1x across the shapes above.
+- End to end on the 30 development rows (`speed/dev30.csv`, 100 s timeout,
+  GPU 0), the VNN-COMP runner with the `f_final` arguments plus
+  `--fast-kernels --cuda-graph` (h1) against `f_final`: 20 solved against 19
+  (CIFAR100 large `prop_idx_415` gained, nothing lost, no `sat`/`unsat`
+  disagreement); on the 13 rows both prove `unsat`, median 23.8 s against
+  35.9 s (1.51x) and total 295 s against 431 s. Mean GPU-0 utilization over the
+  instance windows fell from 40.0% to 30.2% (same averaging for both): the
+  bound passes take less GPU time, so host-side work (BaB bookkeeping, attack,
+  model load) is a larger share of each instance.
+- A phase timing of the runner (`profile/scripts/runner_phases.py`) on
+  CIFAR100 large `prop_idx_9084` (proved at the root): process start and
+  imports 2.8 s, model load 1.5 s, attack 2.0 s, conversion 0.3 s,
+  verification 4.8 s (forward bounds 1.3 s, refinement 3.3 s, presolve 0.2 s),
+  result written at 11.8 s; the process then exited at 22.3 s. The 10.5 s are
+  interpreter and CUDA teardown, not Python cleanup (`gc.collect` 0.15 s, CUDA
+  cache release 0.03 s). The runner now leaves with `os._exit` after flushing
+  (`0a10dff`): 9084 `unsat` in 11.8 s instead of 22.1 s end to end.
+- h1 plus `--root-refine-iters 5 --presolve-n-iters 20` (h3), same rows and
+  GPU: 20 solved (the same rows as h1), no disagreement; on the 14 rows both
+  prove `unsat`, 327 s against h1's 354 s, faster on 11 of them.
+- h1 plus `--interval-conv` (h4, GPU 1): 20 solved (the same rows), 354 s on
+  the 14 rows both prove `unsat`, equal to h1. The warmed forward pass is
+  faster (CIFAR100 large root, 1.30 to 0.74 s), but a fresh process spends
+  about 0.5 s more on its first forward pass, and the first run of each
+  network on a machine compiles the kernel (1.7 to 3.5 s measured). The option stays
+  separate from `fast_kernels` for that reason.
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,
   status and branching code issues about 183 to 2,100 host syncs per bound
   call; removing them needs DualSolver changes the plan does not name, so
   only the block Lift moves to the second stream and CUDA graph capture is
-  not attempted (Step 7, Deviations and coverage).
+  not attempted (Step 7, Deviations and coverage). With that restriction
+  lifted later, `DualConfig.cuda_graph` replays the alpha/eta iteration
+  (Root: kernel policy, CUDA graph replay and root iterations).
 - Step 6 v2 (weight fold): measured, not built; its precondition holds only
   on the running example (Step 6).
 - Step 3: on the CI conv net at one threshold, mask cores admit one more core
