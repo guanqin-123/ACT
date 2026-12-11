@@ -1369,9 +1369,9 @@ def verify_bab_batched(
                     if input_shape
                     else x_input_flat
                 )
-                violations = validate_counterexamples(net, x_input_shaped)
+                violations = validate_counterexamples(net, x_input_shaped).tolist()
                 for j, lane in enumerate(sat_lane_idx):
-                    if bool(violations[j].item()):
+                    if violations[j]:
                         if trace is not None:
                             trace.append(_trace_row(
                                 k_actual, _pool_before, n_unsat, 0, lane, batch_max_depth,

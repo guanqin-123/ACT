@@ -744,8 +744,8 @@ class DualSolver(Solver):
             )
 
         statuses = tuple(
-            SolveStatus.UNSAT if bool(is_certified.item()) else SolveStatus.SAT
-            for is_certified in certified
+            SolveStatus.UNSAT if is_certified else SolveStatus.SAT
+            for is_certified in certified.tolist()
         )
         nvars = (
             max((max(layer.out_vars) for layer in net.layers if layer.out_vars), default=-1)
