@@ -2014,6 +2014,100 @@ parentheses; 0 failed graph captures):
   network on a machine compiles the kernel (1.7 to 3.5 s measured). The option stays
   separate from `fast_kernels` for that reason.
 
+## BaB: kFSB branching, per-lane reads and wave sizing
+
+With the root options above, a per-wave profile of TinyImageNet
+`prop_idx_4409` (`profile/scripts/wave_profile_nogui.py`,
+`sync_callers_nogui.py`, `trace_busy.py`; 60 s, GPU 1) ran 39 waves and
+6,748 nodes, with about 940 host synchronizations per wave. Over three
+sampled waves the GPU was busy 51% of the time (kernel and copy intervals
+merged); the three longest idle stretches (74 to 98 ms, one per wave, 11% of
+the window) are CUDA graph capture plus the release of the previous graph's
+memory pool, and most of the rest are short gaps between small kernels. An
+earlier profile had passed `on_progress`, which turns on the progress
+emitter: it adds about 9,200 synchronizations per wave and cut that run to 14
+waves. The runner never enables it. Every change below is off by default.
+
+- kFSB (`a635bb0`): `branching_method` `"kfsb"` (runner `--branching kfsb`,
+  7 candidates, reduce `max`, the alpha-beta-CROWN setting) shortlists the
+  top BaBSR and intercept scores of every lane and bounds both children of
+  every shortlisted neuron in one batched dual pass per wave, with the
+  parent's alpha and eta, sized by the frontier memory budget; the probe
+  bounds only rank candidates. The same commit fixes FSB, which replayed only
+  the active phase of each candidate against an all-zero objective, so every
+  candidate tied and the choice fell back to the heuristic (on 4409 no child
+  was proved in 1,517 nodes). The `fsb` method therefore ranks differently
+  now; the FSB workflow check passes.
+- Per-lane reads (`59701e5`): the dual batch statuses and the counterexample
+  check read the whole flag tensor with one `tolist()` instead of
+  `bool(t.item())` per lane.
+- Wave sizing (`4655fcc`): with the CUDA memory planner on, K is the free
+  budget divided by the planner's bytes per lane, the maximum over every wave
+  of the run. The root wave carries every spec row on one lane and set that
+  maximum for the whole run (37.7 MiB per lane on 4409, against 17 to 23 MiB
+  for child waves). `BaBConfig.frontier_lane_window` (runner
+  `--frontier-lane-window`, default 0 keeps the run maximum) takes the
+  maximum over the last N waves.
+- Not adopted: a patches-mode backward pass for the root refinement (branch
+  `perf/patches`, `8bb3470`, report `profile/patches/REPORT.md`). It agrees
+  with the dense path to 2e-14 in float64 on a CPU conv net and to float32
+  summation order on the ResNets (coefficients within 2.4e-7, root lower
+  bounds within 4.8e-6), but root verification is 1.40x faster only on
+  CIFAR100 large `prop_idx_6591` at 20 refinement iterations and 0.93x to
+  1.05x elsewhere, with no gain at 5 iterations: the feature maps are 32x32 to
+  8x8, so receptive fields cover the map after a few layers. Also not
+  adopted: one CUDA graph memory pool shared across waves, 23% faster in a
+  capture-and-replay microbenchmark (`profile/scripts/graph_pool_bench.py`)
+  but 11x the peak reserved memory (6.6 against 0.6 GiB), because blocks of
+  destroyed graphs were not reused.
+
+### CPU float64 gate
+
+- With every option off, on `4655fcc` against the `fda7907` baselines:
+  `climb_ab --config climb_plain` and `--config climb_tensor` with merge on
+  IDENTICAL, the default A/B suite against `step0_ref2` IDENTICAL, the 25
+  non-CLIMB default paths IDENTICAL; bab, climb, climb_running and tf_smooth
+  self-tests, `check_parity` and the eight CLIMB CI commands rc 0.
+
+### Measurement
+
+RTX A5000, float32, TF32 off, the VNN-COMP runner options of h3 above.
+
+- 4409, worst lower bound after 30 waves: kFSB -0.122, BaBSR -0.406, fixed
+  FSB -0.263, at 40, 73 and 67 nodes/s (`profile/kfsb/4409_waves.csv`).
+- 30 development rows, h3 plus `--branching kfsb` against h3: 21 solved
+  against 20 (TinyImageNet `prop_idx_736` gained, nothing lost, no
+  `sat`/`unsat` disagreement), 41,220 against 51,578 nodes on the 24 paired
+  BaB rows (`profile/kfsb/REPORT.md`).
+- Per-lane reads on 4409 for 60 s: host synchronizations 940 to 425 per wave,
+  with the same 39 waves and 6,751 against 6,748 nodes: those reads overlapped
+  GPU work rather than stalling it.
+- Wave sizing on 4409 for 60 s (`profile/scripts/mem_safety.py`), no OOM in
+  any run:
+
+  | `--frontier-mem-safety` | Window | Nodes | Largest wave | Peak memory |
+  |---|---:|---:|---:|---:|
+  | 0.6 | 0 | 6,500 | 281 | 5.4 GiB |
+  | 0.8 | 0 | 7,540 | 369 | 7.8 GiB |
+  | 0.9 | 0 | 7,923 | 415 | 8.2 GiB |
+  | 0.8 | 8 | 8,556 | 525 | 9.6 GiB |
+  | 0.9 | 8 | 8,354 | 595 | 11.1 GiB |
+
+  Above about 500 lanes the wave time grows with the lane count, so 0.8 with
+  a window of 8 is the setting used below.
+- 30 development rows on the merged code, h3 plus `--branching kfsb
+  --frontier-mem-safety 0.8 --frontier-lane-window 8` (h5): 22 solved against
+  20 for h3 and 19 for `f_final` (TinyImageNet `prop_idx_736` and
+  `prop_idx_4409` gained over h3, nothing lost, no `sat`/`unsat`
+  disagreement). On the 14 rows h5 and h3 both prove `unsat`, 207 s against
+  327 s; h3 predates the runner exit fix, which is worth about 10 s per
+  CIFAR100 large row. Against alpha-beta-CROWN on the same rows (its
+  400-instance run): 22 solved against 23 (TinyImageNet `prop_idx_2448` only
+  alpha-beta-CROWN), and on the 16 rows both prove `unsat`, median 12.7 s
+  against 23.3 s and total 266 s against 396 s. GPU 0 over the 23 instance
+  windows with telemetry: mean utilization 32.3% and mean power 121 W (h3:
+  22.6% and 105 W), median peak memory 13.9 GiB (h3: 9.4 GiB).
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,
