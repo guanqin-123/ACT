@@ -2275,6 +2275,21 @@ RTX A5000, float32, TF32 off; `--config babsr --branching kfsb
   are CIFAR100 medium `unsat` it proves in 88 to 96 s; on the 355 held-out
   rows never used in a diagnosis, 286 against 287. Mean GPU utilization over
   the instance windows 31.8% (alpha-beta-CROWN 24.7%).
+- Child iterations. On the three rows left (CIFAR100 medium 1755, 5123,
+  4164) ACT bounded 22,548 to 23,755 subproblems in 100 s against 26,642 to
+  37,398 domains for alpha-beta-CROWN, which optimizes each BaB round for 8
+  iterations. With `--child-n-iters 8` instead of 20, 1755 and 5123 are
+  proved in 81.4 and 92.0 s (27,919 and 31,131 subproblems) and 4164 stays
+  open at 33,710; 10 iterations proved only 1755. On the 30 development rows,
+  8 iterations solve 24 (TinyImageNet 4435 gained, which alpha-beta-CROWN
+  does not solve), nothing lost, no disagreement.
+- 400 instances on `0e61dfb` with `--child-n-iters 8` and otherwise the
+  fourth run's options: 326 solved (71 `sat`, 255 `unsat`) against 323 with
+  20 iterations and 325 for alpha-beta-CROWN; 1755, 5123 and 4435 gained,
+  none lost, no `sat`/`unsat` disagreement, 71 valid witnesses. PAR2 18,809
+  against 22,786. On the 254 rows both prove `unsat`, ACT is faster on 242,
+  median 11.0 s against 25.8 s. alpha-beta-CROWN alone solves CIFAR100 medium
+  4164; ACT alone solves TinyImageNet 1831 (`sat`) and 4435 (`unsat`).
 
 ## Plan section 11 stops and accepted deviations
 
