@@ -258,6 +258,7 @@ backend:
     stagnation_patience: 0          # non-improving iterations before stopping; 0 disables
     stagnation_tol: 0.00001         # minimum bound improvement to reset stagnation
     stop_when_verified: false       # stop when every lane is certified
+    cuda_graph: false               # replay fixed-bound optimization on CUDA
     max_time: 0.0                   # optimization time limit in seconds; 0 disables
     per_class_alpha: true           # separate alpha tensors per output class
     incremental_start_enabled: true # children start from the parent's alpha/eta

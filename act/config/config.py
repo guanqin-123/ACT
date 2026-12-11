@@ -613,6 +613,7 @@ class DualConfig:
     """Minimum bound improvement that resets the stagnation counter."""
 
     stop_when_verified: bool = False
+    cuda_graph: bool = False
     """Stop once every lane is certified; disabled by default."""
 
     max_time: float = 0.0

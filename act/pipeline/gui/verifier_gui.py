@@ -197,6 +197,7 @@ VERIFICATION_OPTIONS: Tuple[Option, ...] = (
            minimum=0),
     Option("dual_config.stagnation_tol", "float", False, "bound improvement that resets stagnation", minimum=0.0),
     Option("dual_config.stop_when_verified", "bool", False, "stop once every lane is certified"),
+    Option("dual_config.cuda_graph", "bool", False, "replay fixed-bound optimization on CUDA"),
     Option("dual_config.max_time", "float", False, "optimization time limit in seconds; 0 disables", minimum=0.0),
     Option("dual_config.forward_lin_max_perturbed", "int", False,
            "perturbed input dims up to which forward bounds stay linear", minimum=0),

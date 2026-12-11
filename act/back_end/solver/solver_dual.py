@@ -35,6 +35,7 @@ from act.back_end.solver.solver_base import (
     Solver,
     SolverCaps,
 )
+from act.back_end.solver.dual_iterations import BestDualIterate, run_dual_iterations
 from act.front_end.specs import OutputSpec, OutKind, lp_norm
 from act.util.device_manager import get_default_device, get_default_dtype
 from act.util.stats import SpecBatchResult
@@ -704,7 +705,7 @@ class DualSolver(Solver):
                 forward_frame=forward_frame,
                 dual_config=dual_config,
                 stop_criterion=(
-                    lambda values: bool(lanes_certified(values).all())
+                    lambda values: lanes_certified(values).all()
                 ) if dual_config.stop_when_verified else None,
                 **({"return_nu_per_layer": True} if return_nu else {}),
             )
@@ -873,10 +874,11 @@ class DualSolver(Solver):
         forward_lin_max_perturbed: int | None = None,
         forward_frame: ForwardFrame | None = None,
         dual_config: DualConfig | None = None,
-        stop_criterion: Callable[[torch.Tensor], bool] | None = None,
+        stop_criterion: Callable[[torch.Tensor], bool | torch.Tensor] | None = None,
         phase_slope_signs: dict[int, torch.Tensor] | None = None,
         relations: RelationTerm | None = None,
         lam: torch.Tensor | None = None,
+        _split_bounds_hardened: bool = False,
     ) -> DualResult:
         """Batched certified lower bound on c^T @ output (DAG-aware).
 
@@ -1008,7 +1010,7 @@ class DualSolver(Solver):
             raise ValueError(
                 "local_phase_clamp and phase_slope_signs are only valid for fixed-parameter replay"
             )
-        if not local_phase_clamp:
+        if not local_phase_clamp and not _split_bounds_hardened:
             bounds_dict = self._harden_split_bounds(bounds_dict, split_signs)
 
         if optimize:
@@ -1420,7 +1422,7 @@ class DualSolver(Solver):
         forward_lin_max_perturbed: int | None = None,
         forward_frame: ForwardFrame | None = None,
         dual_config: DualConfig | None = None,
-        stop_criterion: Callable[[torch.Tensor], bool] | None = None,
+        stop_criterion: Callable[[torch.Tensor], bool | torch.Tensor] | None = None,
         relations: RelationTerm | None = None,
         incremental_lambda: torch.Tensor | None = None,
     ) -> DualResult:
@@ -1528,7 +1530,6 @@ class DualSolver(Solver):
                 else torch.zeros(lam_shape, device=device, dtype=dtype)
             )
 
-        param_groups: list[dict[str, object]] = []
         alpha_params = [
             leaf
             for tree in alphas.values()
@@ -1536,11 +1537,7 @@ class DualSolver(Solver):
             if isinstance(leaf, torch.nn.Parameter)
         ]
         eta_params = [*etas.values(), *([lam] if lam is not None else [])]
-        if alpha_params:
-            param_groups.append({"params": alpha_params, "lr": lr_alpha})
-        if eta_params:
-            param_groups.append({"params": eta_params, "lr": lr_beta})
-        if not param_groups or n_iters <= 0:
+        if not (alpha_params or eta_params) or n_iters <= 0:
             result = self.compute_certified_bound(
                 net, bounds_dict, c, M=M, return_sce=return_sce,
                 alpha=alphas if alphas else None,
@@ -1548,6 +1545,7 @@ class DualSolver(Solver):
                 split_signs=split_signs, start_lid=start_lid,
                 forward_frame=forward_frame,
                 relations=relations, lam=lam,
+                _split_bounds_hardened=True,
             )
             self.last_alpha_stop_reason = "n_iters" if n_iters <= 0 else "fixed"
             return DualResult(
@@ -1558,15 +1556,6 @@ class DualSolver(Solver):
                 forward_margins=result.forward_margins,
                 lambda_state=None if lam is None else lam.detach().clone(),
             )
-        optimizer = torch.optim.Adam(param_groups)
-        scheduler = (
-            torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
-            if lr_decay < 1.0
-            else None
-        )
-        best_bounds = torch.full((BM,), float("-inf"), device=device, dtype=dtype)
-        best_forward: torch.Tensor | None = None
-        best_sce: torch.Tensor | None = None
         best_alpha_state: AlphaState = {
             lid: _clone_alpha_tree(tree) for lid, tree in alphas.items()
         }
@@ -1587,131 +1576,45 @@ class DualSolver(Solver):
             net, input_lb, input_ub, alpha_relu_ids=set(forward_alphas),
             forward_lin_max_perturbed=forward_lin_max_perturbed,
         ) if refresh_forward else None
-        flat_iterations = 0
-        self.last_alpha_stop_reason = "n_iters"
-        with torch.enable_grad():
-            for _ in range(n_iters):
-                optimizer.zero_grad()
-                eta_tensors = cast(dict[int, torch.Tensor], etas)
-                if refresh_forward:
-                    fresh_bounds, current_frame, _stats = compute_forward_bounds(
-                        net,
-                        input_lb,
-                        input_ub,
-                        post_activation=False,
-                        alphas=forward_alphas,
-                        forward_lin_max_perturbed=forward_lin_max_perturbed,
-                        prefix_cache=prefix,
-                    )
-                else:
-                    # Fixed intermediate bounds (root-reuse mode): alpha/eta
-                    # only enter the backward pass; sound for any valid
-                    # bounds_dict.
-                    fresh_bounds = bounds_dict
-                    current_frame = forward_frame
-                result = self.compute_certified_bound(
-                    net,
-                    fresh_bounds,
-                    c,
-                    M=M,
-                    return_sce=return_sce,
-                    enable_grad=True,
-                    alpha=alphas,
-                    eta=eta_tensors,
-                    split_signs=split_signs,
-                    start_lid=start_lid,
-                    forward_frame=current_frame if start_lid is None else None,
-                    relations=relations,
-                    lam=lam,
+        def evaluate() -> DualResult:
+            fresh_bounds, current_frame = bounds_dict, forward_frame
+            if refresh_forward:
+                fresh_bounds, current_frame, _stats = compute_forward_bounds(
+                    net, input_lb, input_ub, post_activation=False, alphas=forward_alphas,
+                    forward_lin_max_perturbed=forward_lin_max_perturbed, prefix_cache=prefix,
                 )
-                assert result.dual_margins is not None
-                bound_bm = result.dual_margins
-                sce = result.sce
+            return self.compute_certified_bound(
+                net, fresh_bounds, c, M=M, return_sce=return_sce, enable_grad=True,
+                alpha=alphas, eta=cast(dict[int, torch.Tensor], etas), split_signs=split_signs,
+                start_lid=start_lid, forward_frame=current_frame if start_lid is None else None,
+                relations=relations, lam=lam, _split_bounds_hardened=not refresh_forward,
+            )
 
-                with torch.no_grad():
-                    if result.forward_margins is not None:
-                        values = result.forward_margins.detach()
-                        best_forward = values if best_forward is None else torch.maximum(best_forward, values)
-                    detached = bound_bm.detach()
-                    improved = torch.isfinite(detached) & (detached > best_bounds)
-                    gained = torch.isfinite(detached) & (detached > best_bounds + policy.stagnation_tol)
-                    flat_iterations = 0 if bool(gained.any()) else flat_iterations + 1
-                    best_bounds = torch.where(improved, detached, best_bounds)
-                    rows_improved = improved.reshape(B, M)
-                    if bool(improved.any()):
-                        for lid, tree in alphas.items():
-                            evaluated = _clone_alpha_tree(tree)
-                            for old, new in zip(
-                                _alpha_tree_leaves(best_alpha_state[lid]),
-                                _alpha_tree_leaves(evaluated),
-                            ):
-                                if new.dim() and new.shape[0] == B:
-                                    per_row = (
-                                        per_class_alpha and net.by_id[lid].kind == LayerKind.RELU.value
-                                        and new.dim() == 3 and new.shape[1] == M
-                                    )
-                                    mask = rows_improved if per_row else rows_improved.any(dim=1)
-                                    new.copy_(torch.where(
-                                        mask.reshape(*mask.shape, *((1,) * (new.dim() - mask.dim()))),
-                                        new, old,
-                                    ))
-                            best_alpha_state[lid] = evaluated
-                        for lid, value in etas.items():
-                            per_row = value.dim() == 3 and value.shape[:2] == (B, M)
-                            mask = rows_improved if per_row else rows_improved.any(dim=1)
-                            best_eta_state[lid] = torch.where(
-                                mask.reshape(*mask.shape, *((1,) * (value.dim() - mask.dim()))),
-                                value.detach(), best_eta_state[lid],
-                            ).clone()
-                        if lam is not None:
-                            assert best_lambda is not None
-                            lam_rows = (
-                                rows_improved if lam.shape[1] == M
-                                else rows_improved.any(dim=1, keepdim=True)
-                            )
-                            best_lambda = torch.where(
-                                lam_rows[..., None], lam.detach(), best_lambda,
-                            ).clone()
-                    if return_sce and sce is not None:
-                        if best_sce is None:
-                            best_sce = sce.detach().clone()
-                        else:
-                            best_sce[improved] = sce[improved].detach()
-                    self.last_alpha_iterations += 1
-                    combined = best_bounds if best_forward is None else torch.maximum(best_bounds, best_forward)
-                    if stop_criterion is not None and stop_criterion(combined):
-                        self.last_alpha_stop_reason = "verified"
-                        break
-                    if policy.stagnation_patience > 0 and flat_iterations >= policy.stagnation_patience:
-                        self.last_alpha_stop_reason = "stagnation"
-                        break
-                    if policy.max_time > 0 and _monotonic() - started >= policy.max_time:
-                        self.last_alpha_stop_reason = "time"
-                        break
-                    if not bound_bm.requires_grad:
-                        self.last_alpha_stop_reason = "fixed"
-                        break
-                    if not bool(torch.isfinite(bound_bm).all()):
-                        self.last_alpha_stop_reason = "nonfinite"
-                        break
-                (-bound_bm.sum()).backward()
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+        best = BestDualIterate(c.new_full((B, M), float("-inf")), policy.stagnation_tol)
+        for lid, tree in alphas.items():
+            for saved, value in zip(
+                _alpha_tree_leaves(best_alpha_state[lid]), _alpha_tree_leaves(tree), strict=True,
+            ):
+                per_row = per_class_alpha and net.by_id[lid].kind == LayerKind.RELU.value
+                best.track(saved, value, per_row=per_row and value.ndim == 3 and value.shape[1] == M)
+        for lid, value in etas.items():
+            best.track(best_eta_state[lid], value, per_row=value.ndim == 3 and value.shape[:2] == (B, M))
+        if best_lambda is not None and lam is not None:
+            best.track(best_lambda, lam, per_row=lam.shape[1] == M)
 
-                with torch.no_grad():
-                    for tree in alphas.values():
-                        for leaf in _alpha_tree_leaves(tree):
-                            leaf.clamp_(0.0, 1.0)
-                    for e in etas.values():
-                        e.clamp_(min=0)
-                    if lam is not None:
-                        lam.clamp_(min=0)
+        def expired() -> bool:
+            return policy.max_time > 0 and _monotonic() - started >= policy.max_time
+
+        self.last_alpha_iterations, self.last_alpha_stop_reason = run_dual_iterations(
+            evaluate=evaluate, best=best, policy=policy, n_iters=n_iters,
+            alpha_group=(alpha_params, lr_alpha), eta_group=(eta_params, lr_beta),
+            lr_decay=lr_decay, refresh_forward=refresh_forward, expired=expired,
+            stop_criterion=stop_criterion,
+        )
 
         return DualResult(
-            margins=best_bounds if best_forward is None else torch.maximum(best_bounds, best_forward),
-            sce=best_sce, alpha_state=best_alpha_state, eta_state=best_eta_state,
-            dual_margins=best_bounds, forward_margins=best_forward,
+            margins=best.combined(), sce=best.sce, alpha_state=best_alpha_state, eta_state=best_eta_state,
+            dual_margins=best.bounds.flatten(), forward_margins=best.forward,
             lambda_state=best_lambda,
         )
 

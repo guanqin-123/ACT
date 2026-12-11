@@ -443,34 +443,30 @@ def dual_relu_backward(nu: torch.Tensor, bounds: Bounds, M: int = 1,
     u = u_B.unsqueeze(1)
 
     on, off, amb = get_relu_masks(l, u)
-    if amb.any():
-        denom = (u - l).clamp(min=1e-12)
-        slope = u / denom
+    if alpha is not None:
+        # Stable-only layers never used alpha, including at zero-width [0, 0]
+        # intervals. Preserve both that slope and the absence of an alpha grad.
+        ambiguous = bounds.__dict__.get("_alpha_ambiguous")
+        if ambiguous is None or ambiguous[0] is not repaired:
+            ambiguous = (repaired, bool(amb.any()))
+            object.__setattr__(bounds, "_alpha_ambiguous", ambiguous)
+        if not ambiguous[1]:
+            alpha = None
 
-        if alpha is not None:
-            assert alpha.dim() >= 2, f"alpha must be batched, got {alpha.shape}"
-            if alpha.dim() == 2:
-                alpha_bmn = alpha.unsqueeze(1).expand(B, M, n)
-            else:
-                alpha_bmn = alpha
-            d_lower = alpha_bmn
-            d_upper_bmn = slope.expand(B, M, n)
-            d = torch.where(v >= 0, d_lower, d_upper_bmn)
-            d = torch.where(on.expand_as(d), torch.ones_like(d), d)
-            d = torch.where(off.expand_as(d), torch.zeros_like(d), d)
-        else:
-            d = torch.zeros_like(v)
-            d = torch.where(on, torch.ones_like(d), d)
-            d = torch.where(amb, slope.expand_as(v), d)
-
-        intercept = -slope * l
-        contrib_per = torch.where(amb, v.clamp(max=0) * intercept,
-                                  torch.zeros_like(v))
-        contrib = contrib_per.sum(dim=-1).view(BM)
-    else:
-        d = torch.zeros_like(v)
+    slope = u / (u - l).clamp(min=1e-12)
+    if alpha is not None:
+        assert alpha.dim() >= 2, f"alpha must be batched, got {alpha.shape}"
+        alpha_bmn = alpha.unsqueeze(1).expand(B, M, n) if alpha.dim() == 2 else alpha
+        d = torch.where(v >= 0, alpha_bmn, slope.expand(B, M, n))
         d = torch.where(on, torch.ones_like(d), d)
-        contrib = torch.zeros(BM, dtype=nu.dtype, device=nu.device)
+        d = torch.where(off, torch.zeros_like(d), d)
+    else:
+        d = torch.where(on, torch.ones_like(v), torch.zeros_like(v))
+        d = torch.where(amb, slope.expand_as(v), d)
+
+    intercept = -slope * l
+    contrib_per = torch.where(amb, v.clamp(max=0) * intercept, torch.zeros_like(v))
+    contrib = contrib_per.sum(dim=-1).view(BM)
 
     v_out = d * v
     return v_out.view(BM, n), contrib

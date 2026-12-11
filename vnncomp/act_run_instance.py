@@ -155,6 +155,7 @@ def run_vnncomp_instance(args) -> None:
                 dual_cfg.n_iters = args.presolve_n_iters
             dual_cfg.fast_kernels = args.fast_kernels
             dual_cfg.stop_when_verified = args.stop_when_verified
+            dual_cfg.cuda_graph = args.cuda_graph
             if args.climb_relations is not None:
                 cfg.climb_relations = args.climb_relations
             if low_dim:
@@ -269,6 +270,8 @@ def main() -> int:
                          "default keeps the runner profile's value (100)")
     ap.add_argument("--fast-kernels", action="store_true",
                     help="fast kernel policy for the bound passes (act/back_end/dual_tf/kernels.py)")
+    ap.add_argument("--cuda-graph", action="store_true",
+                    help="replay fixed-bound alpha/eta optimization on CUDA")
     ap.add_argument("--input-split-dims", type=int, default=10,
                     help="input dimension threshold at or below which BaB switches to "
                          "input-domain splitting with full per-node bound recomputation "

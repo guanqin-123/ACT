@@ -281,6 +281,7 @@ def _bab_option_table() -> tuple[tuple[str, Option], ...]:
         opt("dual", "dual_stagnation_tol", "float", "improvement that resets the stagnation counter",
             minimum=0.0),
         opt("dual", "dual_stop_when_verified", "bool", "stop optimizing once every lane is certified"),
+        opt("dual", "dual_cuda_graph", "bool", "replay fixed-bound optimization on CUDA"),
         opt("dual", "dual_max_time", "float", "optimization time limit in seconds; 0 disables", minimum=0.0),
         opt("dual", "dual_per_class_alpha", "bool", "separate slopes alpha per output class"),
         opt("dual", "dual_incremental_start_enabled", "bool", "start children from the parent's alpha/eta"),
