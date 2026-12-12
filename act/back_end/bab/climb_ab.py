@@ -331,7 +331,9 @@ def _compare(a: Path, b: Path, ignored: frozenset[str]) -> int:
         print(key)
     for key in sorted(ignored):
         print(f"Ignored: {key}")
-    if diff:
+    if diff or missing:
+        if not diff:
+            print("NOT IDENTICAL: fields present on one side only")
         return 1
     print("IDENTICAL")
     return 0
