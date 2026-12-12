@@ -2442,10 +2442,21 @@ float64, run in the ACT BaB workflow) and fails on `4114e73`.
     commands pass. In the default A/B suite one conv run drifted by 2-4 ulps
     while GPU 1 was shared with another job; on an idle GPU both `51b6819`
     and this change reproduce the stored baseline bit for bit.
-- Not done: strict rounding-error bounds for certificates (C1 relations, C4
-  fast-kernel accumulation, the unrounded `--interval-conv` fallback of C7).
-  Until then a float32 certificate can rest on rounding that cancels a small
-  margin, as the review's cases show (float64 does not certify those cases).
+- Not adopted: strict rounding-error bounds for certificates (C1 relations,
+  C4 fast-kernel accumulation, the unrounded `--interval-conv` fallback of
+  C7). A version that subtracted a float32 error budget before every
+  certificate refused the review's cases, but on three scored ResNet rows it
+  reached 3,336 nodes instead of 39,523 at equal budgets and turned two proofs
+  of 10-12 s into timeouts. Formal floating-point rigor is not a requirement
+  here, so a float32 certificate can still rest on rounding that cancels a
+  small margin, as the review's constructed cases show (float64 does not
+  certify them); every `sat` is still checked on the original model.
+- Rerun of the 400 VNN-COMP 2026 ResNet instances on `c45bc67` with the
+  attack-free runner options (2026-12-12, both GPUs): 323 decided by
+  verification (255 `unsat`, 68 `sat` from branch and bound, all 68 witnesses
+  valid), the `7a23f88` verdict on every other row and TinyImageNet 4713
+  `sat`, none lost, median time 1.02x. alpha-beta-CROWN with its attack off
+  decides 256, all `unsat`; no disagreement.
 
 With every option off, on GPU 1 in float64 against `4114e73`: `climb_plain`,
 `climb_tensor` with merge and the default A/B suite identical, the 25 default
