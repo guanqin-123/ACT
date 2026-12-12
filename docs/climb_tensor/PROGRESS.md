@@ -2464,6 +2464,33 @@ paths identical (including the conv net whose extra mask core comes from the
 MaxPool dominance, Step 3 below), `check_parity` and the eight CLIMB CI
 commands pass.
 
+## Wave width on the VNN-COMP ResNets
+
+The frontier planner sizes a wave as its available memory over the measured
+bytes per lane (the largest `(wave peak - start) / lanes` of the last 8
+waves). A per-phase record of CIFAR100 medium 4164 (`c45bc67`, 2026-12-13)
+puts the wave peak at child creation: on a 1,008-lane wave the bound solve
+peaks at 5.9 GiB, the kFSB scores add 0.3 GiB, building the children adds
+2.7 GiB (the parent state gathered for both children, with the split signs
+stored as float32 and cloned once more in `split_neurons`), and the push adds
+nothing. Waves sized without that transient (measured bytes per lane scaled by
+0.65, `auto_batch_cap` 2048, `frontier_mem_safety` 0.95; the runner with the
+scored attack-free options, 100 s, no out-of-memory) are 50-60% wider but
+reach no more nodes:
+
+| Instance | default: nodes, widest wave | wider: nodes, widest wave |
+|---|---|---|
+| CIFAR100 medium 4164 | 32.4k-33.8k, 1,024 | 33,942, 1,526 |
+| CIFAR100 medium 9585 | 31.8k-34.1k, 1,024 | 34,519, 1,557 |
+| TinyImageNet medium 8444 | 12,603, 373 | 12,643, 589 |
+| CIFAR100 large 9214 | 6,658, 213 | 7,594, 350 |
+
+The default ranges are the runs of 2026-12-12; 9214 ranges from about 5k to
+10.6k nodes across runs, depending on the frontier offload. All four stay
+unknown. At these widths the wave time grows with its lanes, so the planner is
+left as it is: 4164 and 9585 are proved at about 36k nodes with more time, and
+the missing 10-12% has to come from the time per lane, not from wider waves.
+
 ## Plan section 11 stops and accepted deviations
 
 - Step 7b, "no host read inside a wave": not reached. The existing solver,
