@@ -2127,6 +2127,12 @@ if __name__ == "__main__":
         # Statistics visit backing storage, not copies or materialized views.
         backing = torch.arange(48, dtype=upper.dtype).reshape(4, 12)
         assert tensor_storage_bytes((backing[:1, :2], backing[2:, 3:])) == backing.untyped_storage().nbytes()
+        # A shared box keeps the stored row's own column stride: a column slice is not contiguous.
+        from act.back_end.bab.node import _gather_box
+        column = backing[:, 1]
+        shared_column = _shared_box(column, 3)
+        assert shared_column.stride(0) == 0 and torch.equal(shared_column, column.expand(3, -1))
+        assert torch.equal(_gather_box(shared_column, torch.tensor([0, 2])), column.expand(2, -1))
         transport = SubproblemBatch(
             lb=backing[:2, :2], ub=backing[:2, :2] + 1,
             depths=torch.tensor([1, 2]), node_id=torch.tensor([1, 2]),

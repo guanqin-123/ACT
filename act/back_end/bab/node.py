@@ -240,7 +240,8 @@ class SubproblemBatch:
 def _shared_box(row: torch.Tensor, rows: int) -> torch.Tensor:
     """``rows`` input-box rows that all view the one stored ``row``."""
     flat = row.reshape(-1)
-    return flat.as_strided((rows, flat.numel()), (0, 1))
+    # reshape keeps a view of a sliced row, so its column stride need not be 1.
+    return flat.as_strided((rows, flat.numel()), (0, flat.stride(0)))
 
 
 def _is_shared_box(box: torch.Tensor) -> bool:
