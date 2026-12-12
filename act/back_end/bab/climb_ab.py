@@ -11,26 +11,29 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import logging
 import math
 import random
 import re
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Final
-from unittest.mock import patch
 
 if TYPE_CHECKING:
-    from act.back_end.bab.node import SubproblemBatch
+    import torch
+
     from act.back_end.core import Net
     from act.back_end.net_factory import NetFactory
-    from act.back_end.solver.solver_dual import DualBatchResult
     from act.util.stats import VerifyResult
 
 type Json = str | int | float | bool | None | list[Json] | dict[str, Json]
 
+# Not act.util.path_config: importing any act module here would fix the checkout before
+# --act-root selects one (see _run); the nets directory comes from the selected checkout.
 SOURCE_ROOT: Final = Path(__file__).resolve().parents[3]
+# Run progress and errors; _main prints the bare message. The compare verdict stays on stdout.
+log = logging.getLogger("act.climb_ab")
 PRESETS: Final = ("climb_plain", "climb_refined", "climb")
 # Hidden widths and the number of repeated pairs in the final hidden layer.
 MLPS: Final = {11: ((4,), 1), 29: ((5, 5), 2), 47: ((5, 7, 6), 3),
@@ -118,65 +121,66 @@ def _hex_floats(value: Json) -> Json:
 
 
 class _BoundTrace(list[dict[str, Json]]):
-    """Observe solver state at the existing trace boundary on either checkout."""
+    """Trace rows extended with the bounds verify_bab_batched reports to its BoundObserver.
+
+    ``global_lower_bound`` is the lowest bound over every row bounded so far that is still
+    open or that its own bound proved; rows discharged by a CLIMB core carry no bound and are
+    left out. Before any wave it is the root bound.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.root_lb: float | None = None
         self.best: float | None = None
         self.worst: float | None = None
+        self.proved_min: float | None = None
+        self.global_lb: float | None = None
+        self._wave: dict[str, Json] = {}
 
-    def observe_root[**P](self, solve: Callable[P, DualBatchResult]) -> Callable[P, DualBatchResult]:
-        def wrapped(*args: P.args, **kwargs: P.kwargs) -> DualBatchResult:
-            result = solve(*args, **kwargs)
-            if self.root_lb is None:
-                self.root_lb = float(result.lower_bounds.min())
-            return result
-        return wrapped
+    def root(self, lower_bounds: torch.Tensor) -> None:
+        self.root_lb = float(lower_bounds.min())
+
+    def wave(
+        self, popped: torch.Tensor | None, evaluated: torch.Tensor | None, effective: torch.Tensor | None,
+        proved: list[bool] | None, frontier_lower_bound: float | None,
+    ) -> None:
+        popped_rows: list[float] = popped.tolist() if popped is not None else []
+        evaluated_rows: list[float] = evaluated.tolist() if evaluated is not None else []
+        effective_rows: list[float] = effective.tolist() if effective is not None else []
+        if evaluated_rows:
+            assert proved is not None and len(proved) == len(evaluated_rows) == len(effective_rows) \
+                == len(popped_rows), "missing wave bounds"
+            self.best = max(evaluated_rows) if self.best is None else max(self.best, *evaluated_rows)
+            self.worst = min(evaluated_rows) if self.worst is None else min(self.worst, *evaluated_rows)
+            proved_bounds = [bound for bound, done in zip(effective_rows, proved) if done]
+            if proved_bounds:
+                low = min(proved_bounds)
+                self.proved_min = low if self.proved_min is None else min(self.proved_min, low)
+        bounded = [value for value in (frontier_lower_bound, self.proved_min) if value is not None]
+        self.global_lb = min(bounded) if bounded else None
+        self._wave = {
+            "popped_lower_bounds": popped_rows,
+            "evaluated_lower_bounds": evaluated_rows,
+            "effective_lower_bounds": effective_rows,
+            "best_lower_bound": max(evaluated_rows, default=None),
+            "worst_lower_bound": min(evaluated_rows, default=None),
+            "global_lower_bound": self.global_lb,
+            "frontier_lower_bound": frontier_lower_bound,
+        }
 
     def append(self, row: dict[str, Json]) -> None:
-        # e5a2c18's public trace exposes counts only. Read the engine's actual
-        # rows at append, including early counterexamples that skip finish_wave.
-        frame = sys._getframe(1)
-        assert frame.f_code.co_name == "verify_bab_batched", "unexpected trace producer"
-        count = row["K"]
-        popped: list[float] = []
-        evaluated: list[float] = []
-        effective: list[float] = []
-        pool = frame.f_locals["pool"]
-        if hasattr(pool, "frontier_lower_bound"):
-            frontier_lb = pool.frontier_lower_bound()
-        else:
-            frontier = pool.checkpoint()
-            frontier_lb = None if frontier is None else float(frontier.lower_bound.min())
-        if count:
-            wave = frame.f_locals
-            batch: SubproblemBatch = wave["original_batch"]
-            solved: DualBatchResult = wave["dual_solve_result"]
-            popped = batch.lower_bound.tolist()
-            evaluated = solved.lower_bounds.tolist()
-            effective = wave["node_lower_bound"].tolist()
-            assert len(evaluated) == len(effective) == len(popped) == count, "missing wave bounds"
-            best, worst = max(evaluated), min(evaluated)
-            self.best = best if self.best is None else max(self.best, best)
-            self.worst = worst if self.worst is None else min(self.worst, worst)
-        super().append({
-            **row,
-            "popped_lower_bounds": popped,
-            "evaluated_lower_bounds": evaluated,
-            "effective_lower_bounds": effective,
-            "best_lower_bound": max(evaluated, default=None),
-            "worst_lower_bound": min(evaluated, default=None),
-            "global_lower_bound": self.root_lb,
-            "frontier_lower_bound": frontier_lb,
-        })
+        wave, self._wave = self._wave, {}
+        assert wave, "trace row without its BoundObserver bounds"
+        evaluated = wave["evaluated_lower_bounds"]
+        assert not evaluated or (isinstance(evaluated, list) and len(evaluated) == row["K"]), "missing wave bounds"
+        super().append({**row, **wave})
 
     def summary(self, result: VerifyResult) -> Json:
-        assert self.root_lb is not None, "missing root presolve bound"
+        assert self.root_lb is not None, "missing root bound"
         root = self.root_lb
         return _hex_floats({
             "root_lower_bound": root,
-            "global_lower_bound": max(root, 0.0) if result.status.name == "CERTIFIED" else root,
+            "global_lower_bound": self.global_lb if self else root,
             "best_lower_bound": self.best if self.best is not None else root,
             "worst_lower_bound": self.worst if self.worst is not None else root,
         })
@@ -190,7 +194,7 @@ def _run(root: Path, args: argparse.Namespace) -> int:
     # Direct script execution has imported no ACT modules yet. With -m, the
     # active package is already selected and cannot be replaced in-process.
     if root != SOURCE_ROOT and "act" in sys.modules:
-        print("Use direct script execution with --act-root for a different checkout.")
+        log.error("Use direct script execution with --act-root for a different checkout.")
         return 2
     sys.path.insert(0, str(root))
     sys.dont_write_bytecode = True
@@ -205,9 +209,10 @@ def _run(root: Path, args: argparse.Namespace) -> int:
     from act.back_end.verifier import slice_net_to_sample
     from act.config.config import BaBConfig, BackendConfig, DualConfig, load_bab_presets
     from act.util.device_manager import initialize_device
+    from act.util.path_config import get_examples_nets_dir
 
     if act.__file__ is None or not Path(act.__file__).resolve().is_relative_to(root / "act"):
-        print(f"ACT did not import from {root}")
+        log.error(f"ACT did not import from {root}")
         return 2
     initialize_device(args.device, args.dtype)
     torch.set_num_threads(1)
@@ -222,18 +227,19 @@ def _run(root: Path, args: argparse.Namespace) -> int:
     presets.setdefault("climb_plain", presets["climb_refined"] | PLAIN_OVERRIDES)
     selected_presets = (args.config,) if args.config else PRESETS
     if any(name not in presets for name in selected_presets):
-        print(f"Unknown BaB preset: {args.config}")
+        log.error(f"Unknown BaB preset: {args.config}")
         return 2
     overrides = dict(args.set)
     dual = DualConfig(n_iters=12)
-    print(f"ACT checkout: {root}", flush=True)
+    log.info(f"ACT checkout: {root}")
     with TemporaryDirectory(prefix="act-climb-ab-") as directory:
         factory = NetFactory(BackendConfig.from_yaml().generation.net_factory,
                              output_dir=directory, write_manifest=False)
         nets = [(f"random_mlp_{seed}", _random_mlp(factory, seed)) for seed in MLPS
                 if not args.net or f"random_mlp_{seed}" in args.net]
+        nets_dir = Path(get_examples_nets_dir())
         nets += [(name, slice_net_to_sample(load_net_from_file(
-            str(root / "act/back_end/examples/nets" / f"{name}.json"), target_device=args.device,
+            str(nets_dir / f"{name}.json"), target_device=args.device,
         ), 0)) for name in NETS if not args.net or name in args.net]
         if not args.net or "layer_testing_climb_running" in args.net:
             nets.append(("layer_testing_climb_running", _running_example(factory)))
@@ -251,12 +257,12 @@ def _run(root: Path, args: argparse.Namespace) -> int:
                     random.seed(42)
                     config = BaBConfig(**(presets[preset] | {"max_nodes": 24, "max_depth": 8} | overrides))
                     trace = _BoundTrace()
-                    with patch.object(bab, "_solve_dual_batch", trace.observe_root(bab._solve_dual_batch)):
-                        result = bab.verify_bab_batched(net, DualSolver, config, max_batch_size=args.batch_size,
-                                                        time_budget_s=600, dual_config=dual, trace=trace)
+                    result = bab.verify_bab_batched(net, DualSolver, config, max_batch_size=args.batch_size,
+                                                    time_budget_s=600, dual_config=dual, trace=trace,
+                                                    bound_observer=trace)
                     meta = result.metadata or {}
                     if meta.get("exhausted_budget_time"):
-                        print(f"Time budget affected {name}/{variant}/{preset}")
+                        log.error(f"Time budget affected {name}/{variant}/{preset}")
                         return 1
                     branched_random += int(
                         name.startswith("random_mlp_") and any(row["branched"] for row in trace)
@@ -278,13 +284,13 @@ def _run(root: Path, args: argparse.Namespace) -> int:
                         json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
                     )
                     count += 1
-    print(f"Runs: {count}; branching random MLP runs: {branched_random}", flush=True)
+    log.info(f"Runs: {count}; branching random MLP runs: {branched_random}")
     if args.net or "climb_plain" not in selected_presets:
         return 0
     distinct = len(set(seed_shapes.values()))
-    print(f"Distinct branching shapes: {distinct}/{len(MLPS)} (climb_plain, threshold 0)")
+    log.info(f"Distinct branching shapes: {distinct}/{len(MLPS)} (climb_plain, threshold 0)")
     for name, shape in seed_shapes.items():
-        print(f"{name}: {shape}")
+        log.info(f"{name}: {shape}")
     return 0 if distinct >= 4 and all(any(b for _, b, _ in s) for s in seed_shapes.values()) else 1
 
 
@@ -373,6 +379,11 @@ def _main() -> int:
     compare.add_argument("--ignore", action="append", default=[], metavar="KEY",
                          help="skip this field wherever it occurs, e.g. a counter a variant removes")
     args = parser.parse_args()
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
     if args.command == "run":
         return _run(args.act_root.resolve(), args)
     return _compare(args.a, args.b, frozenset(args.ignore))

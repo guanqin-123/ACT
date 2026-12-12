@@ -377,8 +377,10 @@ jobs:
       # Correctness invariants are asserted in act/back_end/bab/climb.py; a
       # violation raises "CLIMB invariant violated: ..." at the failing line.
       # Exit status 0 means every lane received a verdict. The generated net's
-      # weights change whenever nets are regenerated; 250 subproblems keep core
-      # learning and propagation exercised across regenerations (17-75 cores).
+      # weights follow from its seed (manifest provenance: seed, SHA256, generator
+      # version) and change only with the generator or torch version; 250
+      # subproblems keep core learning and propagation exercised across those
+      # (17-75 cores).
       - name: BaB CLIMB — certificate replay and propagation
         run: |
           cd ${{ github.workspace }}

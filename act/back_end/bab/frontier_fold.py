@@ -59,7 +59,7 @@ class ColumnFold:
         return new
 
     def clamp_root(self, root: Mapping[int, Bounds], new: torch.Tensor) -> dict[int, Bounds]:
-        """Clamp the newly folded neurons once: +1 gives l = max(l, 0), -1 gives u = min(u, 0)."""
+        """Clamp the newly folded neurons once at their breakpoint b: +1 gives l = max(l, b), -1 gives u = min(u, b)."""
         out = dict(root)
         for lid, layer in self.plan.layers.items():
             columns = new[layer.span]
@@ -69,8 +69,9 @@ class ColumnFold:
             signs = self.m[layer.span][columns]
             bounds = root[lid]
             lb, ub = bounds.lb.flatten().clone(), bounds.ub.flatten().clone()
-            lb[neurons] = torch.where(signs > 0, lb[neurons].clamp(min=0.0), lb[neurons])
-            ub[neurons] = torch.where(signs < 0, ub[neurons].clamp(max=0.0), ub[neurons])
+            breaks = self.plan.col_break[layer.span][columns].to(lb)
+            lb[neurons] = torch.where(signs > 0, lb[neurons].clamp(min=breaks), lb[neurons])
+            ub[neurons] = torch.where(signs < 0, ub[neurons].clamp(max=breaks), ub[neurons])
             out[lid] = Bounds(lb.reshape(bounds.lb.shape), ub.reshape(bounds.ub.shape))
         return out
 

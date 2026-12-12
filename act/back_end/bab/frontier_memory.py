@@ -71,6 +71,49 @@ def allow_warm_state(estimated_bytes: int, lanes: int) -> bool:
     return estimated_bytes <= max(1, lanes) * WARM_STATE_MAX_BYTES_PER_LANE
 
 
+def _meminfo_available() -> int | None:
+    """MemAvailable in bytes, or None where /proc/meminfo is missing or does not report it."""
+    try:
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
+def _cgroup_headroom() -> int | None:
+    """Smallest ``memory.max - memory.current`` over this process's cgroup v2 and its ancestors.
+
+    None when no level sets a limit or cgroup v2 is not mounted. Inside a container the
+    walk starts at the container's cgroup root, which holds its limit.
+    """
+    try:
+        with open("/proc/self/cgroup") as entries:
+            path = next((line.strip()[3:] for line in entries if line.startswith("0::")), None)
+    except OSError:
+        return None
+    if path is None:
+        return None
+    headroom: int | None = None
+    level = os.path.join("/sys/fs/cgroup", path.lstrip("/"))
+    while True:
+        try:
+            with open(os.path.join(level, "memory.max")) as limit_file:
+                limit = limit_file.read().strip()
+            with open(os.path.join(level, "memory.current")) as usage_file:
+                usage = int(usage_file.read())
+            if limit != "max":
+                left = max(0, int(limit) - usage)
+                headroom = left if headroom is None else min(headroom, left)
+        except (OSError, ValueError):
+            pass
+        if os.path.normpath(level) == "/sys/fs/cgroup":
+            return headroom
+        level = os.path.dirname(os.path.normpath(level))
+
+
 class BudgetOutOfMemory(torch.cuda.OutOfMemoryError):
     """Raised by the planner's own budget checks: no allocation has failed."""
 
@@ -189,16 +232,19 @@ class FrontierMemoryPlanner:
         )
 
     def _host_available(self) -> int:
-        """Leave half of the host memory the kernel reports as available for unrelated work.
+        """Half of the host memory this process may still use; the other half is left for unrelated work.
 
-        MemAvailable includes reclaimable page cache; free pages alone
-        (SC_AVPHYS_PAGES) can be a small fraction of it on a long-running host.
+        The kernel's MemAvailable (it counts reclaimable page cache; free pages alone can be a
+        small fraction of it on a long-running host), capped by the headroom under the cgroup
+        memory limits of the process; free pages where /proc/meminfo gives no MemAvailable.
         """
-        with open("/proc/meminfo") as meminfo:
-            for line in meminfo:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024 // 2
-        return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * .5)
+        available = _meminfo_available()
+        if available is None:
+            available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        headroom = _cgroup_headroom()
+        if headroom is not None:
+            available = min(available, headroom)
+        return int(available) // 2
 
     def slab_capacity(self, row_bytes: int, search_limit: int) -> int:
         """Budget the full replacement while the current slab is still live."""

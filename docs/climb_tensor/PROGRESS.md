@@ -2405,6 +2405,43 @@ float64, run in the ACT BaB workflow) and fails on `4114e73`.
   back, parses the original VNNLIB 2.0 property with its own reader
   (`vnncomp/witness_check.py`) and runs the model converted from the original
   ONNX file on that input; otherwise it writes `unknown`.
+- Architecture and tooling items of the same review:
+  - Column kinds (M1): `ColumnKind` names what `ColumnPlan.col_kind` holds
+    (only two-phase ReLU columns, split at `col_break`); Fold clamps at the
+    column breakpoint instead of a literal 0, and `TensorFrontier` refuses any
+    other column kind.
+  - Merge (M2): both stores already share the pairing (`_merge_frontier`);
+    the slab path's assumption that every pending row is on the root domain is
+    now enforced by `TensorFrontier.can_store` and stated where it is used.
+  - Core provenance (M3): every learned core enters through
+    `ClimbSession.learn_cores(CoreProof(rows, source))`, with `CoreSource`
+    relation, forward, dual (mask or checked replay) or terminal LP, all on the
+    root input box.
+  - A/B trace (M4): `verify_bab_batched(bound_observer=...)` reports the root
+    bounds and each wave's popped, evaluated and effective bounds, proved
+    lanes and frontier bound; `climb_ab` uses it instead of reading the
+    function's locals. Its `global_lower_bound` is now the lowest bound over
+    every bounded row still open or proved by its bound (it was the root bound,
+    and `max(root, 0)` once certified).
+  - Sync counting (M5): `climb_profile_syncs` (default off) turns on the
+    CUDA sync debug counter behind `climb_host_syncs`; with it off the counter
+    reads 0. On the two CI nets end-to-end times were within run-to-run noise
+    either way (about +-4 s on a shared GPU).
+  - Generated nets (M7): weights come from the CPU generator seeded per net, so
+    `--generate` reproduces each file; the manifest records each net's seed and
+    SHA256 and the generator version and torch version, and stays beside the
+    nets when `--output` is given (relative config paths resolve against the
+    project root).
+  - The planner's host budget is also capped by the cgroup v2 memory headroom
+    of the process and falls back to free pages without `/proc/meminfo` (L1);
+    the runner and `climb_ab` report progress through `logging` with the same
+    lines (L2).
+  - GPU float64 gate against `51b6819` (`climb_host_syncs` and
+    `global_lower_bound` ignored): `climb_plain` and `climb_tensor` with merge
+    identical, the 25 default paths identical, parity and the CLIMB CI
+    commands pass. In the default A/B suite one conv run drifted by 2-4 ulps
+    while GPU 1 was shared with another job; on an idle GPU both `51b6819`
+    and this change reproduce the stored baseline bit for bit.
 - Not done: strict rounding-error bounds for certificates (C1 relations, C4
   fast-kernel accumulation, the unrounded `--interval-conv` fallback of C7).
   Until then a float32 certificate can rest on rounding that cancels a small

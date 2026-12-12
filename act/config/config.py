@@ -237,6 +237,10 @@ class BaBConfig:
     climb_wave_overlap: bool = False
     """Run the wave blocks' Lift on a second CUDA stream, overlapping the bound of the block
     before; same rows and results as without it. Requires climb_wave_blocks > 1."""
+    climb_profile_syncs: bool = False
+    """Count the host synchronizations of every CLIMB wave on CUDA (climb_host_syncs in the
+    metadata and trace) through CUDA sync debug mode, which warns on each one; a profiling
+    switch that slows the run. Off, climb_host_syncs reads 0."""
     climb_coarsening_enabled: bool = True
     """Apply literal-budget coarsening before admitting replay-certified cores."""
     climb_propagation_enabled: bool = True

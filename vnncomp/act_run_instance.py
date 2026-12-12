@@ -40,17 +40,19 @@ import torch
 from act.config.config import VALID_CLIMB_RELATIONS, VNNCOMP_CLIMB_PRESETS
 from act.util.device_manager import initialize_device
 
+# Progress lines on stderr ([env], [bab], [witness], ...); main() prints the bare message,
+# the format the benchmark scripts parse.
+log = logging.getLogger("act.vnncomp.runner")
+
 
 def run_vnncomp_instance(args) -> None:
     cuda_ok = torch.cuda.is_available()
-    print(f"[env] torch={torch.__version__} cuda_build={torch.version.cuda} "
-          f"cuda_available={cuda_ok} "
-          f"device_count={torch.cuda.device_count()} resolved_device={args.device}",
-          file=sys.stderr, flush=True)
+    log.info(f"[env] torch={torch.__version__} cuda_build={torch.version.cuda} "
+             f"cuda_available={cuda_ok} "
+             f"device_count={torch.cuda.device_count()} resolved_device={args.device}")
     if not cuda_ok:
-        print("[env] WARNING: running on CPU - expect timeouts. torch cannot see a GPU; "
-              "check the NVIDIA driver (nvidia-smi must work).",
-              file=sys.stderr, flush=True)
+        log.warning("[env] WARNING: running on CPU - expect timeouts. torch cannot see a GPU; "
+                    "check the NVIDIA driver (nvidia-smi must work).")
 
     t0 = time.monotonic()
     initialize_device(args.device, args.dtype)
@@ -78,8 +80,8 @@ def run_vnncomp_instance(args) -> None:
     input_dim = int(instance.inputs[0].tensor.numel()) if instance.inputs else 0
     low_dim = 0 < input_dim <= args.input_split_dims
     if low_dim:
-        print(f"[profile] input_dim={input_dim} <= {args.input_split_dims}: "
-              f"input-split BaB with per-node bound recompute", file=sys.stderr, flush=True)
+        log.info(f"[profile] input_dim={input_dim} <= {args.input_split_dims}: "
+                 f"input-split BaB with per-node bound recompute")
 
     def raw_forward(x):
         ref = instance.inputs[0].tensor if instance.inputs else None
@@ -91,11 +93,7 @@ def run_vnncomp_instance(args) -> None:
             return raw_model(x)
 
     if instance.merged_relus:
-        print(
-            f"[merge] fused {instance.merged_relus} split-ReLU neurons",
-            file=sys.stderr,
-            flush=True,
-        )
+        log.info(f"[merge] fused {instance.merged_relus} split-ReLU neurons")
 
     wrapped_models = list(instance.models)
     n_models = len(wrapped_models)
@@ -118,7 +116,7 @@ def run_vnncomp_instance(args) -> None:
         write_vnncomp_result(draft, "sat", x=x, y=raw_forward(x),
                              in_decl=io_decls[0], out_decl=io_decls[1])
         valid, details = check_witness(draft, Path(args.vnnlib), io_decls[0], io_decls[1], raw_forward)
-        print(f"[witness] valid={valid} {details}", file=sys.stderr, flush=True)
+        log.info(f"[witness] valid={valid} {details}")
         if valid:
             os.replace(draft, args.output)
         else:
@@ -137,8 +135,7 @@ def run_vnncomp_instance(args) -> None:
                 started = time.monotonic()
                 ce = batched_pgd(wm, PGDOptions(args.attack_steps, args.attack_restarts),
                                  started + budget)
-                print(f"[pgd] elapsed_s={time.monotonic() - started:.3f} "
-                      f"witness={ce is not None}", file=sys.stderr, flush=True)
+                log.info(f"[pgd] elapsed_s={time.monotonic() - started:.3f} witness={ce is not None}")
             else:
                 if torch.equal(*lane_box(wm)):
                     # Every lane is one point: verification checks it.
@@ -212,7 +209,7 @@ def run_vnncomp_instance(args) -> None:
                 "nodes", "resolved_by", "reason", "max_wave_lanes", "multi_split_k_used",
                 "peak_cuda_allocated_bytes", "oom_failures", "oom_retries",
             ) if key in res.metadata}
-            print(f"[bab] tier={tier} status={res.status.name} {summary}", file=sys.stderr, flush=True)
+            log.info(f"[bab] tier={tier} status={res.status.name} {summary}")
             return res
 
         if args.solver_tier == "auto":
@@ -336,6 +333,11 @@ def main() -> int:
         if args.solver_tier not in ("auto", "dual_alpha_eta"):
             ap.error(f"--config {args.config} requires --solver-tier auto or dual_alpha_eta")
         args.solver_tier = "dual_alpha_eta"
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
     try:
         run_vnncomp_instance(args)
     except BaseException:

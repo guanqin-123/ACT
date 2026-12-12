@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from act.back_end.bab.frontier_columns import ColumnPlan
+from act.back_end.bab.frontier_columns import ColumnKind, ColumnPlan
 from act.back_end.bab.node import SubproblemBatch, _child_lanes, _state_spec_row_count
 from act.back_end.solver.solver_dual import AlphaState, MixedAlpha
 
@@ -58,6 +58,8 @@ class TensorFrontier:
     """Growable row storage; the pool owns reachability and slot order."""
 
     def __init__(self, plan: ColumnPlan, root: SubproblemBatch, shape: FrontierShape, capacity: int) -> None:
+        if bool((plan.col_kind != ColumnKind.RELU).any()):
+            raise NotImplementedError("the tensor frontier implements two-phase ReLU columns only")
         self.plan = plan
         self.shape = shape
         self.capacity = capacity

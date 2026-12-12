@@ -17,6 +17,7 @@ from __future__ import annotations
 import bisect
 import time
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -72,6 +73,36 @@ _OPERAND_BOX_KINDS = frozenset({
     LayerKind.MUL.value, LayerKind.MATMUL.value,
     LayerKind.ATT_SCORES.value, LayerKind.ATT_MIX.value,
 })
+
+
+class CoreSource(Enum):
+    """The certificate behind a learned core."""
+
+    RELATION = "relation"
+    """A root relation z_i >= z_j makes the phase pair {z_j+, z_i-} infeasible (t=0 core)."""
+    FORWARD = "forward"
+    """A forward-only certificate of a row: no multiplier prices a deletion, so the row keeps
+    all its conditions."""
+    DUAL = "dual"
+    """A dual certificate of a row, with the conditions it does not use dropped by the mask
+    (zero eta and nu) or by a checked replay."""
+    TERMINAL_LP = "terminal_lp"
+    """A checked LP certificate of a candidate-less row, reduced only under a fresh certificate."""
+
+
+@dataclass(frozen=True)
+class CoreProof:
+    """Cores learned together, with the certificate behind them and where they hold.
+
+    Each row of ``rows`` is a core c, signed phase literals: the proof covers the region
+    R(c) of the root input box with the phases of c, so c is everything the proof depends
+    on. Every source proves on the root input box (proofs on a smaller input box are never
+    learned, see ``ClimbSession.learn``), so a core holds wherever its literals do.
+    """
+
+    rows: torch.Tensor
+    source: CoreSource
+    suppress_complements: bool = False
 
 
 @dataclass(frozen=True)
@@ -1644,9 +1675,7 @@ class ClimbSession:
             self._net, root_bounds, self._root_bounds,
             cap=self._relation_cap, dual_config=dual_config,
         )
-        inserted = self._insert_cores(relation_core_literals(search.term, self.codec))
-        self.metrics.relation_cores += inserted
-        self.metrics.cores_inserted += inserted
+        self.learn_cores(CoreProof(relation_core_literals(search.term, self.codec), CoreSource.RELATION))
         self.metrics.relation_stats = search.stats
         if self._relation_mode == "cores+bound" and search.term.count:
             self._relations = search.term
@@ -1690,6 +1719,14 @@ class ClimbSession:
         rows = torch.cat((packed.masked_fill(decided, 0), decisions.masked_fill(~applied, 0)), 1)
         rows = rows.gather(1, (rows == 0).to(torch.int64).argsort(dim=1, stable=True))
         return rows[:, :packed.shape[1]]
+
+    def learn_cores(self, proof: CoreProof) -> int:
+        """Insert proved cores: the one entry for every certificate source. Returns the number inserted."""
+        inserted = self._insert_cores(proof.rows, suppress_complements=proof.suppress_complements)
+        self.metrics.cores_inserted += inserted
+        if proof.source is CoreSource.RELATION:
+            self.metrics.relation_cores += inserted
+        return inserted
 
     def _insert_cores(self, rows: torch.Tensor, *, suppress_complements: bool = False) -> int:
         """Insert cores; any core not considered before arms one frontier merge.
@@ -1926,10 +1963,10 @@ class ClimbSession:
                 # No dual multipliers can price a deletion, but the forward proof
                 # already covers this row's whole region: its complete conditions.
                 self.metrics.forward_core_rows += forward_rows.numel()
-                self.metrics.cores_inserted += self._insert_cores(
-                    self._source_literals(batch.select(forward_rows)),
+                self.learn_cores(CoreProof(
+                    self._source_literals(batch.select(forward_rows)), CoreSource.FORWARD,
                     suppress_complements=not allow_complements,
-                )
+                ))
         if (
             int(unsat_idx.numel()) == 0
             or dual_solve_result.c_rows is None
@@ -2161,10 +2198,10 @@ class ClimbSession:
             f"(original_total={self.metrics.core_literals_original}, "
             f"retained_total={self.metrics.core_literals_retained})"
         )
-        self.metrics.cores_inserted += self._insert_cores(
+        self.learn_cores(CoreProof(
             retained if admitted is None else retained.index_select(0, torch.where(admitted)[0]),
-            suppress_complements=not allow_complements,
-        )
+            CoreSource.DUAL, suppress_complements=not allow_complements,
+        ))
 
     def bound_complements(
         self, solve: Callable[[SubproblemBatch, float], DualBatchResult],
@@ -2267,7 +2304,7 @@ class ClimbSession:
                 self.metrics.coarsen_replay_fallbacks += int((~passing).sum())
         self.metrics.coarsen_time_s += time.perf_counter() - started
         self.metrics.terminal_literals_retained += int((retained != 0).sum())
-        self.metrics.cores_inserted += self._insert_cores(retained)
+        self.learn_cores(CoreProof(retained, CoreSource.TERMINAL_LP))
 
     def _terminal_costs(
         self, result: TerminalResult, lanes: Sequence[int], literals: torch.Tensor,

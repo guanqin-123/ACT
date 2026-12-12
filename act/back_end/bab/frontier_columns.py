@@ -8,11 +8,23 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import IntEnum
 
 import torch
 
 from act.back_end.bab.climb import LiteralCodec
 from act.back_end.core import Bounds
+
+
+class ColumnKind(IntEnum):
+    """Activation semantics of a column, stored in ``ColumnPlan.col_kind``.
+
+    RELU: two phases split at the column's breakpoint ``col_break`` (0 for a ReLU): the
+    positive literal is z >= b, the negative literal z <= b. Branch, Lift, Merge and
+    Fold implement only these two-phase columns.
+    """
+
+    RELU = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +79,7 @@ class ColumnPlan:
             col_layer=torch.cat([torch.full_like(layer.neurons, lid, dtype=torch.int32)
                                  for lid, layer in layers.items()]) if layers else index.to(torch.int32),
             col_neuron=torch.cat([layer.neurons for layer in layers.values()]) if layers else index,
-            col_kind=torch.zeros(cursor, dtype=torch.int8, device=device),
+            col_kind=torch.full((cursor,), ColumnKind.RELU, dtype=torch.int8, device=device),
             col_break=lower.new_zeros(cursor),
             col_literal=(torch.cat([layer.neurons + layer.literal_offset + 1
                                     for layer in layers.values()]) if layers else index).to(literal_dtype),

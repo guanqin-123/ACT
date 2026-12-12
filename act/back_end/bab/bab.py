@@ -23,7 +23,7 @@ import time
 from contextlib import nullcontext
 from functools import wraps
 from dataclasses import replace
-from typing import Any, Callable, Dict, List, Optional, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Protocol, Union, cast
 
 import torch
 
@@ -531,6 +531,33 @@ def _kernel_policy(function: Callable[..., VerifyResult]) -> Callable[..., Verif
     return with_policy
 
 
+class BoundObserver(Protocol):
+    """Receives the bounds behind each trace row of verify_bab_batched (they are read to the host)."""
+
+    def root(self, lower_bounds: torch.Tensor) -> None:
+        """Lower bounds of the first dual solve: the root presolve, or the first wave without one."""
+
+    def wave(
+        self, popped: Optional[torch.Tensor], evaluated: Optional[torch.Tensor],
+        effective: Optional[torch.Tensor], proved: Optional[List[bool]],
+        frontier_lower_bound: Optional[float],
+    ) -> None:
+        """Called as each trace row is built.
+
+        For a bounded wave, per lane: the bound stored on the popped row, the bound of this
+        solve, the effective bound (at least the parent's) and whether the solve proved the
+        lane; all None for a row without a committed bound. ``frontier_lower_bound`` is the
+        lowest bound of the open rows at that point, None when no row is open.
+        """
+
+
+def _frontier_lower_bound(pool: Any) -> Optional[float]:
+    if hasattr(pool, "frontier_lower_bound"):
+        return pool.frontier_lower_bound()
+    frontier = pool.checkpoint()
+    return None if frontier is None else float(frontier.lower_bound.min())
+
+
 @_kernel_policy
 @_root_oom_guard
 @torch.no_grad()
@@ -543,6 +570,7 @@ def verify_bab_batched(
     time_budget_s: Optional[float] = None,
     dual_config: Optional[DualConfig] = None,
     trace: Optional[List[Dict[str, Any]]] = None,
+    bound_observer: Optional[BoundObserver] = None,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> VerifyResult:
     """[BATCHED-API] K-batched Branch-and-Bound verification (single instance).
@@ -578,6 +606,9 @@ def verify_bab_batched(
         trace: if a list is supplied, one dict per iteration is appended with
             keys iter, K, pool_before, pool_after, pruned_unsat, branched,
             falsified_lane, max_depth, spec_rows_kept, elapsed_s.
+        bound_observer: optional :class:`BoundObserver` given the root bounds and,
+            with every trace row, the bounds of its wave (needs ``trace``; reads
+            those bounds to the host).
         on_progress: optional observer called after each committed wave and on
             termination with JSON-friendly search state.
     """
@@ -730,7 +761,11 @@ def verify_bab_batched(
     root_bounds = seed_from_input_specs(spec_layers)
     climb_pool = cast(TopKBounding, pool) if climb is not None else None
     copies = FrontierCopies() if climb_pool is not None else None
-    syncs = CudaWaveSyncs() if climb is not None and root_bounds.lb.device.type == "cuda" else None
+    syncs = (
+        CudaWaveSyncs()
+        if climb is not None and config.climb_profile_syncs and root_bounds.lb.device.type == "cuda"
+        else None
+    )
     if climb_pool is not None:
         climb_pool.climb_copies = copies
 
@@ -856,6 +891,10 @@ def verify_bab_batched(
             )
         except TimeoutError:
             presolve = None
+    root_reported = bound_observer is not None and presolve is not None
+    if root_reported:
+        assert bound_observer is not None and presolve is not None
+        bound_observer.root(presolve.lower_bounds)
     if presolve is not None:
         presolve_slack = presolve.spec_row_slack()
         if presolve_slack is not None:
@@ -998,7 +1037,9 @@ def verify_bab_batched(
         branched: int,
         falsified_lane: Optional[int],
         max_depth: int,
+        bounded: bool = False,
     ) -> Dict[str, Any]:
+        nonlocal root_reported
         row: dict[str, int | float | None | dict[str, float]] = {
             "iter": iteration,
             "K": k,
@@ -1025,6 +1066,20 @@ def verify_bab_batched(
             )
             if syncs is not None:
                 syncs.trace_row = row
+        if bound_observer is not None:
+            frontier_lb = _frontier_lower_bound(pool)
+            if bounded:
+                # The wave's own bounds: rows reach here only after its solve committed.
+                assert original_batch is not None and dual_solve_result is not None
+                if not root_reported:
+                    bound_observer.root(dual_solve_result.lower_bounds)
+                    root_reported = True
+                bound_observer.wave(
+                    original_batch.lower_bound, dual_solve_result.lower_bounds, node_lower_bound,
+                    [status == SolveStatus.UNSAT for status in solution.statuses], frontier_lb,
+                )
+            else:
+                bound_observer.wave(None, None, None, None, frontier_lb)
         return row
 
     any_dropped_max_depth = False
@@ -1402,7 +1457,7 @@ def verify_bab_batched(
                     if violations[j]:
                         if trace is not None:
                             trace.append(_trace_row(
-                                k_actual, _pool_before, n_unsat, 0, lane, batch_max_depth,
+                                k_actual, _pool_before, n_unsat, 0, lane, batch_max_depth, bounded=True,
                             ))
                         if progress_emitter is not None:
                             progress_emitter.finish_terminal(
@@ -1513,7 +1568,7 @@ def verify_bab_batched(
                                 if trace is not None:
                                     trace.append(_trace_row(
                                         k_actual, _pool_before, n_unsat, branched_lanes,
-                                        lane, batch_max_depth,
+                                        lane, batch_max_depth, bounded=True,
                                     ))
                                 if progress_emitter is not None:
                                     progress_emitter.finish_terminal(
@@ -1895,7 +1950,7 @@ def verify_bab_batched(
 
             if trace is not None:
                 trace.append(_trace_row(
-                    k_actual, _pool_before, n_unsat, branched_lanes, None, batch_max_depth,
+                    k_actual, _pool_before, n_unsat, branched_lanes, None, batch_max_depth, bounded=True,
                 ))
 
             if progress_emitter is not None:

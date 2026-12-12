@@ -30,7 +30,7 @@ import logging
 import random
 import secrets
 from pathlib import Path
-from typing import Any, cast, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, cast, Dict, FrozenSet, List, Optional, Tuple
 
 import torch  # pyright: ignore[reportMissingImports]
 
@@ -40,6 +40,7 @@ from act.back_end.serialization.serialization import save_net_to_file
 from act.front_end.specs import InKind, InputSpec, OutKind, OutputSpec
 from act.util.device_manager import get_default_device, get_default_dtype
 from act.util.format_utils import rule
+from act.util.path_config import get_project_root
 
 logger = logging.getLogger(__name__)
 
@@ -735,6 +736,15 @@ def _derive_seed(base_seed: int, idx: int, instance_id: str) -> int:
     return int.from_bytes(digest[:4], "little", signed=False)
 
 
+GENERATOR_VERSION = 1
+"""Version of the rules that turn a network's seed into its weights; bump it when they change.
+
+Version 1: every network's random weights are drawn from the CPU generator seeded with that
+network's seed (random instances: the instance seed; layer-testing examples: a seed derived
+from the base seed and the name), so regenerating with one base seed and torch version
+reproduces each file."""
+
+
 # ============================================================================
 # Variable generation functions and kind-category sets
 # ============================================================================
@@ -1061,8 +1071,9 @@ class NetFactory:
             str(name_prefix) if name_prefix is not None else str(common["name_prefix"])
         )
 
-        od = output_dir or common["output_dir"]
-        self.output_dir = Path(od)
+        # Relative paths in the generation config are relative to the project root.
+        root = Path(get_project_root())
+        self.output_dir = root / (output_dir or common["output_dir"])
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.write_manifest = (
@@ -1070,9 +1081,10 @@ class NetFactory:
             if write_manifest is not None
             else bool(common.get("write_manifest", True))
         )
+        # The manifest describes the files in output_dir; an explicit output_dir keeps it beside them.
         mp = common.get("manifest_path")
         self.manifest_path = (
-            Path(mp) if mp else (self.output_dir / "_meta" / "manifest.json")
+            root / mp if mp and output_dir is None else self.output_dir / "_meta" / "manifest.json"
         )
 
         self.coverage_mode = common.get("coverage_mode", "basic")
@@ -1080,6 +1092,7 @@ class NetFactory:
         self.coverage_report = bool(common.get("coverage_report", True))
         self._init_coverage()
         self.total_generated = 0
+        self.provenance: Dict[str, Dict[str, Any]] = {}
 
     def _compute_allowed_layers(self, tf_targets, mode):
         return _get_allowed_layers(tf_targets, mode)
@@ -1476,6 +1489,8 @@ class NetFactory:
             "tf_targets": self.tf_targets,
             "registry_mode": self.registry_mode,
             "allowed_layers_count": len(self.allowed_layers),
+            "generator": {"version": GENERATOR_VERSION, "torch": torch.__version__},
+            "provenance": self.provenance,
         }
         self.manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -1503,20 +1518,28 @@ class NetFactory:
             print("\nAll target layers covered!")
         print(f"{rule(60)}\n")
 
-    def _generate_one(self, idx: int, dtype: str, names: List[str]) -> None:
-        inst = self._sample_instance(idx)
-        spec = self._build_spec(inst, dtype=dtype)
-        net = self.create_network(inst["instance_id"], spec)
-        self.save_network(net, inst["instance_id"])
-        names.append(inst["instance_id"])
+    def _emit(self, name: str, build: Callable[[], Dict[str, Any]], seed: int, names: List[str]) -> None:
+        """Build, save and record one network whose random weights depend on ``seed`` only."""
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            net = self.create_network(name, build())
+        self.save_network(net, name)
+        digest = hashlib.sha256((self.output_dir / f"{name}.json").read_bytes()).hexdigest()
+        self.provenance[name] = {"seed": seed, "sha256": digest}
+        names.append(name)
         self.total_generated += 1
         self._record(net)
+
+    def _generate_one(self, idx: int, dtype: str, names: List[str]) -> None:
+        inst = self._sample_instance(idx)
+        self._emit(inst["instance_id"], lambda: self._build_spec(inst, dtype=dtype), inst["seed"], names)
 
     def generate(self) -> List[str]:
         for old in self.output_dir.glob("*.json"):
             old.unlink()
         if self.manifest_path.exists():
             self.manifest_path.unlink()
+        self.provenance.clear()
 
         dtype = str(self.config["common"]["dtype"])
         names: List[str] = []
@@ -1557,20 +1580,12 @@ class NetFactory:
     def _generate_layer_testing_examples(self) -> List[str]:
         names: List[str] = []
         for name, build_spec in LAYER_TESTING_SPECS.items():
-            net = self.create_network(name, build_spec())
-            self.save_network(net, name)
-            names.append(name)
-            self.total_generated += 1
-            self._record(net)
+            self._emit(name, build_spec, _derive_seed(self.base_seed, -1, name), names)
         for architecture, cfg in self.config.get("layer_testing", {}).items():
             if architecture != "attention":
                 raise ValueError(f"Unsupported layer-testing architecture: {architecture}")
             name = f"{LAYER_TESTING_NAME_PREFIX}{architecture}"
-            net = self.create_network(name, _lt_spec_attention(cfg))
-            self.save_network(net, name)
-            names.append(name)
-            self.total_generated += 1
-            self._record(net)
+            self._emit(name, functools.partial(_lt_spec_attention, cfg), _derive_seed(self.base_seed, -1, name), names)
         return names
 
 

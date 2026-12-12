@@ -46,6 +46,9 @@ class SlabMerge:
 
         slots = pool.slots
         signs = slab.S[slots, :width]
+        # Pending slab rows are root-box rows (TensorFrontier.can_store refuses others), so all
+        # are on the root domain. The pairing itself is _merge_frontier, shared with the legacy
+        # merge; this path only gathers slab rows and writes the result back to their slots.
         eligible = torch.ones(n_pending, dtype=torch.bool, device=signs.device)
         depths = slab.depth[slots].to(torch.long)
         decisions = slab.decisions[slots, :slab.decision_width].to(torch.long)
