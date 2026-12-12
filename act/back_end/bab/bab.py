@@ -1743,6 +1743,7 @@ def verify_bab_batched(
                                             branch_batch, dual_solve_result, full_branch_idx,
                                             OutKind(assert_layer.params["kind"]),
                                         ), scores, probe_policy, row_cap=probe_rows,
+                                        deadline=run_started + budget_s,
                                     )
                                     if choices is not None:
                                         if climb is None:

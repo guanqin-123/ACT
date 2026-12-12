@@ -4,6 +4,7 @@
 # Licensed under the GNU Affero General Public License v3.0 or later (AGPLv3+).
 # ===----------------------------------------------------------------------====#
 
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -39,12 +40,15 @@ class NeuronChoices:
 
 def filtered_choices(
     net: Net, parents: ProbeParents, scores: BranchingScores, policy: ProbePolicy,
-    *, row_cap: int,
+    *, row_cap: int, deadline: float | None = None,
 ) -> NeuronChoices | None:
     """Score lane-major candidate pairs with fixed-parameter dual passes.
 
-    Every lane probes its full shortlist; ``row_cap`` bounds the rows of one
-    pass, so a wide frontier is probed in several passes of whole lanes.
+    ``row_cap`` is a hard bound on the rows of one pass: every lane probes a
+    shortlist of up to ``row_cap // 4`` candidates (four rows each), a wide
+    frontier is probed in several passes of whole lanes, and with fewer than
+    four rows every lane takes the BaBSR choice. Lanes not yet probed when
+    ``deadline`` (``time.monotonic``) passes also take the BaBSR choice.
     """
     primary = scores.per_layer
     intercept = scores.intercept_per_layer
@@ -63,8 +67,9 @@ def filtered_choices(
     backup = torch.cat([intercept[lid] for lid in layers], dim=1)
     eligible = torch.isfinite(main)
     best = main.masked_fill(~eligible, -torch.inf).argmax(dim=1)
-    # Two shortlists (primary and intercept), two children per entry.
-    k = min(policy.candidates, main.shape[1])
+    # Two shortlists (primary and intercept), two children per entry: one lane
+    # needs 4k probe rows, and row_cap is a hard bound on the rows of one pass.
+    k = min(policy.candidates, main.shape[1], row_cap // 4)
     result = parents.result
     if k < 1 or result.c_rows is None or result.thresholds is None or result.reference_bounds is None:
         return NeuronChoices(layer_ids[best], neuron_ids[best], eligible.any(dim=1))
@@ -76,15 +81,20 @@ def filtered_choices(
     valid = torch.cat((torch.isfinite(main_values), backup_values > 1e-4), dim=1)
     ids = torch.where(valid, ids, best.unsqueeze(1))
 
-    chunk = max(1, row_cap // (4 * k))
-    child_score = torch.cat([
-        _probe_children(
+    chunk = row_cap // (4 * k)
+    probed: list[torch.Tensor] = []
+    for start in range(0, lanes, chunk):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        probed.append(_probe_children(
             net, parents, primary, layer_ids[ids[start:start + chunk]],
             neuron_ids[ids[start:start + chunk]], valid[start:start + chunk],
             torch.arange(start, min(start + chunk, lanes), device=device),
-        )
-        for start in range(0, lanes, chunk)
-    ]).reshape(lanes, 2 * k, 2)
+        ))
+    # Lanes left unprobed at the deadline score -inf and take the BaBSR choice.
+    done = sum(scores.numel() for scores in probed)
+    probed.append(parents.batch.lb.new_full((lanes * 4 * k - done,), -torch.inf))
+    child_score = torch.cat(probed).reshape(lanes, 2 * k, 2)
     pair_score = child_score.amax(dim=2) if policy.reduce == "max" else child_score.amin(dim=2)
     pair_score = pair_score.masked_fill(~valid | ~torch.isfinite(pair_score), -torch.inf)
     measured = ids.gather(1, pair_score.argmax(dim=1, keepdim=True)).squeeze(1)
