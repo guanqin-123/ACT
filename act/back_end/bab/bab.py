@@ -56,7 +56,7 @@ from act.back_end.bab.frontier_wave import WaveBlocks
 from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui.bab_gui import BaBProgressEmitter
 from act.back_end.bab.frontier_memory import (
-    FrontierMemoryPlanner, allow_per_class_alpha, allow_warm_state,
+    BudgetOutOfMemory, FrontierMemoryPlanner, allow_per_class_alpha, allow_warm_state,
     auto_initial_batch, auto_recalibrate_batch,
 )
 from act.back_end.bab.branching.branching import (
@@ -1174,8 +1174,11 @@ def verify_bab_batched(
             any_oom_exhausted = True
             return False
         effective_batch = max(1, min(effective_batch // 2, failed_k // 2))
-        batch_policy.auto_batch_cap = min(batch_policy.auto_batch_cap, effective_batch)
-        batch_policy.auto_batch_floor = min(batch_policy.auto_batch_floor, effective_batch)
+        if not planner.wave_oom_budget:
+            # An allocation failed: keep recalibration from returning to that size.
+            # A planner budget check is re-evaluated every wave, so it only halves this one.
+            batch_policy.auto_batch_cap = min(batch_policy.auto_batch_cap, effective_batch)
+            batch_policy.auto_batch_floor = min(batch_policy.auto_batch_floor, effective_batch)
         planner.oom_retries += 1
         return True
 
@@ -1269,7 +1272,7 @@ def verify_bab_batched(
                         if trace is not None:
                             trace.append(_trace_row(0, _pool_before, 0, 0, None, 0))
                         break
-                    raise torch.cuda.OutOfMemoryError("one wave lane exceeds memory budget")
+                    raise BudgetOutOfMemory("one wave lane exceeds memory budget")
                 original_batch = pool.pop(batch_size=k_requested)
                 if wave_blocks is not None:
                     original_batch = wave_blocks.split(original_batch)
@@ -1839,7 +1842,7 @@ def verify_bab_batched(
                         pool, incoming, (*batch.tensors(), *extra_children.tensors(), *checkpoint_tensors),
                         temporary,
                     ).fits:
-                        raise torch.cuda.OutOfMemoryError("staged children concatenation budget")
+                        raise BudgetOutOfMemory("staged children concatenation budget")
                     incoming = incoming.concat(extra_children)
                 incoming = planner.prepare_push(
                     pool, incoming, (*batch.tensors(), *checkpoint_tensors),

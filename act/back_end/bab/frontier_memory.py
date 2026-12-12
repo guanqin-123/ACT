@@ -71,6 +71,10 @@ def allow_warm_state(estimated_bytes: int, lanes: int) -> bool:
     return estimated_bytes <= max(1, lanes) * WARM_STATE_MAX_BYTES_PER_LANE
 
 
+class BudgetOutOfMemory(torch.cuda.OutOfMemoryError):
+    """Raised by the planner's own budget checks: no allocation has failed."""
+
+
 @dataclass(frozen=True)
 class MemoryBudget:
     """A snapshot in bytes; outside allocations are never treated as free."""
@@ -130,11 +134,13 @@ class FrontierMemoryPlanner:
         self.wave_shrinks = 0
         self.alpha_waves = {"shared": 0, "per_row": 0}
         self.wave_oom = False
+        self.wave_oom_budget = False
 
     @contextmanager
     def wave(self) -> Iterator[None]:
         """End the failed traceback's lifetime before the caller restores domains."""
         self.wave_oom = False
+        self.wave_oom_budget = False
         try:
             yield
         except torch.cuda.OutOfMemoryError as error:
@@ -142,6 +148,7 @@ class FrontierMemoryPlanner:
                 clear_frames(error.__traceback__)
                 error.__traceback__ = None
             self.wave_oom = True
+            self.wave_oom_budget = isinstance(error, BudgetOutOfMemory)
 
     def metadata(self) -> dict[str, int | bool]:
         """Report independent loss and mitigation counters."""
@@ -182,7 +189,15 @@ class FrontierMemoryPlanner:
         )
 
     def _host_available(self) -> int:
-        """Leave half of currently available host RAM for unrelated work."""
+        """Leave half of the host memory the kernel reports as available for unrelated work.
+
+        MemAvailable includes reclaimable page cache; free pages alone
+        (SC_AVPHYS_PAGES) can be a small fraction of it on a long-running host.
+        """
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024 // 2
         return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * .5)
 
     def slab_capacity(self, row_bytes: int, search_limit: int) -> int:
@@ -325,7 +340,7 @@ class FrontierMemoryPlanner:
                 incoming = incoming.drop_warm_state()
                 self.warm_drop_count += 1
                 if not allow_evict:
-                    raise torch.cuda.OutOfMemoryError("frontier host concatenation budget")
+                    raise BudgetOutOfMemory("frontier host concatenation budget")
                 while len(pool) and (
                     pool.storage_bytes() + tensor_storage_bytes(incoming.tensors())
                     + pool.projected_push_bytes(incoming) > self._host_available()
@@ -333,7 +348,7 @@ class FrontierMemoryPlanner:
                     self.evicted_nodes += pool.evict_to(len(pool) // 2)
             if (pool.storage_bytes() + tensor_storage_bytes(incoming.tensors())
                     + pool.projected_push_bytes(incoming) > self._host_available()):
-                raise torch.cuda.OutOfMemoryError("frontier host transport budget")
+                raise BudgetOutOfMemory("frontier host transport budget")
             return incoming.to("cpu")
         while len(pool):
             budget = self.snapshot(
@@ -342,12 +357,12 @@ class FrontierMemoryPlanner:
             if budget.fits:
                 break
             if not allow_evict:
-                raise torch.cuda.OutOfMemoryError("frontier concatenation budget")
+                raise BudgetOutOfMemory("frontier concatenation budget")
             self.evicted_nodes += pool.evict_to(len(pool) // 2)
         if not self.snapshot(
             pool, incoming, held, pool.projected_push_bytes(incoming),
         ).fits:
-            raise torch.cuda.OutOfMemoryError("incoming frontier exceeds memory budget")
+            raise BudgetOutOfMemory("incoming frontier exceeds memory budget")
         return incoming
 
     def begin_bound(self) -> int:
