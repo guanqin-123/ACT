@@ -2471,9 +2471,10 @@ bytes per lane (the largest `(wave peak - start) / lanes` of the last 8
 waves). A per-phase record of CIFAR100 medium 4164 (`c45bc67`, 2026-12-13)
 puts the wave peak at child creation: on a 1,008-lane wave the bound solve
 peaks at 5.9 GiB, the kFSB scores add 0.3 GiB, building the children adds
-2.7 GiB (the parent state gathered for both children, with the split signs
-stored as float32 and cloned once more in `split_neurons`), and the push adds
-nothing. Waves sized without that transient (measured bytes per lane scaled by
+2.7 GiB, and the push adds nothing. About 0.6 GiB of a wave's children is
+their own state (alpha, eta and split signs, all float32, measured on a push
+of about 1,200 rows); the rest of that peak was not attributed tensor by
+tensor (`split_neurons` also clones the gathered split signs once more). Waves sized without that transient (measured bytes per lane scaled by
 0.65, `auto_batch_cap` 2048, `frontier_mem_safety` 0.95; the runner with the
 scored attack-free options, 100 s, no out-of-memory) are 50-60% wider but
 reach no more nodes:
