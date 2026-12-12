@@ -166,6 +166,8 @@ def run_vnncomp_instance(args) -> None:
             if args.branching is not None:
                 cfg.branching_method = args.branching
             cfg.frontier_lane_window = args.frontier_lane_window
+            if args.no_frontier_offload:
+                cfg.frontier_offload = False
             if args.spec_row_lanes:
                 cfg = replace(cfg, spec_row_lanes=True)
             if args.root_refine_iters is not None:
@@ -275,6 +277,9 @@ def main() -> int:
     ap.add_argument("--frontier-lane-window", type=int, default=0,
                     help="recent waves whose measured bytes per lane size K under the memory "
                          "planner; 0 keeps the maximum over every wave")
+    ap.add_argument("--no-frontier-offload", action="store_true",
+                    help="keep the BaB frontier on the GPU: under memory pressure the planner "
+                         "drops warm optimizer state instead of moving the frontier to host memory")
     ap.add_argument("--spec-row-lanes", action="store_true",
                     help="one BaB lane per spec row left unproven at the root; needs a "
                          "configuration without CLIMB, e.g. --config babsr")
