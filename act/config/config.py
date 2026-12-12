@@ -656,11 +656,8 @@ class DualConfig:
     (``act.back_end.dual_tf.kernels``); off keeps the reference kernels."""
 
     interval_conv: bool = False
-    """Triton centre-radius interval Conv2D in the forward bound pass on CUDA."""
-
-    rigorous_rounding: bool = False
-    """Round the interval Conv2D outward so it contains the exact result;
-    requires ``interval_conv``."""
+    """Triton interval Conv2D in the forward bound pass on CUDA, rounded outward
+    so it contains the exact result."""
 
     forward_lin_max_perturbed: int = 100
     """Cap on the number of perturbed input dims for which the forward pass
@@ -676,8 +673,6 @@ class DualConfig:
                 "forward_lin_max_perturbed must be non-negative, got "
                 f"{self.forward_lin_max_perturbed}"
             )
-        if self.rigorous_rounding and not self.interval_conv:
-            raise ConfigError("rigorous_rounding requires interval_conv")
 
 
 @dataclass

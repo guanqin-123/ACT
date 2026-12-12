@@ -34,8 +34,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, cast
 
 from act.back_end.core import Bounds, Layer, Net, topological_sort
 from act.back_end.dual_tf.kernels import (
-    fast_conv_spread, fast_interval_conv, interval_conv_enabled, rigorous_interval_conv,
-    rounded_linear_conv_supported,
+    interval_conv_enabled, rigorous_interval_conv, rounded_linear_conv_supported,
 )
 from act.back_end.layer_schema import LayerKind
 from act.back_end.utils import pair_2d
@@ -1282,7 +1281,6 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[Linear
         b_radius = (sub.b_ub - sub.b_lb) * 0.5
         A_mid = conv_A(A_centre, weight)
         b_mid = conv_b(b_centre, weight)
-        A_spread = b_spread = None
         if use_interval_kernel:
             certified_b = rigorous_interval_conv(
                 (sub.b_lb.reshape(-1, in_c, in_h, in_w), sub.b_ub.reshape(-1, in_c, in_h, in_w)),
@@ -1303,14 +1301,9 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[Linear
                     A_ub=torch.fmax(A_mid, unpack_A(certified_A[1])),
                     b_ub=torch.fmax(midpoint, certified_b[1].flatten(1)),
                 )
-            spread = fast_conv_spread(pack_A(A_radius), weight, args)
-            A_spread = None if spread is None else unpack_A(spread)
-            spread = fast_conv_spread(b_radius.view(-1, in_c, in_h, in_w), weight, args)
-            b_spread = None if spread is None else spread.flatten(1)
-        if A_spread is None or b_spread is None:
-            with torch.backends.cudnn.flags(enabled=False):
-                A_spread = conv_A(A_radius, weight.abs())
-                b_spread = conv_b(b_radius, weight.abs())
+        with torch.backends.cudnn.flags(enabled=False):
+            A_spread = conv_A(A_radius, weight.abs())
+            b_spread = conv_b(b_radius, weight.abs())
         A_lb_new = A_mid - A_spread
         A_ub_new = A_mid + A_spread
         b_lb_new = b_mid - b_spread
@@ -1379,9 +1372,6 @@ def _fwd_conv2d_interval(layer: Layer, lb: torch.Tensor, ub: torch.Tensor
             f"failed for lb.shape={tuple(lb.shape)}"
         ) from e
 
-    fast = fast_interval_conv((centre, radius), (weight, bias), args)
-    if fast is not None:
-        return fast[0].flatten(1), fast[1].flatten(1)
     conv_kw = dict(stride=stride, padding=padding, dilation=dilation, groups=groups)
     mid = F.conv2d(centre, weight, None, **conv_kw)
     with torch.backends.cudnn.flags(enabled=False):

@@ -284,7 +284,6 @@ def _bab_option_table() -> tuple[tuple[str, Option], ...]:
         opt("dual", "dual_cuda_graph", "bool", "replay fixed-bound optimization on CUDA"),
         opt("dual", "dual_fast_kernels", "bool", "use the fast kernels in dual bound passes"),
         opt("dual", "dual_interval_conv", "bool", "Triton interval Conv2D in the forward pass"),
-        opt("dual", "dual_rigorous_rounding", "bool", "round interval Conv2D outward"),
         opt("dual", "dual_max_time", "float", "optimization time limit in seconds; 0 disables", minimum=0.0),
         opt("dual", "dual_per_class_alpha", "bool", "separate slopes alpha per output class"),
         opt("dual", "dual_incremental_start_enabled", "bool", "start children from the parent's alpha/eta"),

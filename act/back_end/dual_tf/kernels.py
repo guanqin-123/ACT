@@ -10,10 +10,10 @@
 
 Layer handlers share a fixed signature, so the policy travels in context
 variables that the BaB entry point sets from ``DualConfig``: ``fast_kernels``
-(one-call Conv2D backward, fused ReLU relaxation), ``interval_conv`` (Triton
-centre-radius Conv2D in the forward pass) and ``rigorous_rounding`` (outward
-rounding of that convolution). With every switch off each handler runs its
-reference implementation unchanged.
+(one-call Conv2D backward, fused ReLU relaxation) and ``interval_conv``
+(Triton interval Conv2D in the forward pass, rounded outward so it contains the
+exact result). With every switch off each handler runs its reference
+implementation unchanged.
 """
 
 from collections.abc import Iterator
@@ -26,7 +26,6 @@ from act.back_end.utils import pair_2d
 
 _FAST: ContextVar[bool] = ContextVar("act_fast_kernels", default=False)
 _INTERVAL: ContextVar[bool] = ContextVar("act_interval_conv", default=False)
-_RIGOROUS: ContextVar[bool] = ContextVar("act_rigorous_rounding", default=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,16 +44,13 @@ CONV_TRANSPOSE_BUDGET_BYTES = 1 << 30
 
 
 @contextmanager
-def fast_kernels(enabled: bool, *, interval_conv: bool = False,
-                 rigorous_rounding: bool = False) -> Iterator[None]:
+def fast_kernels(enabled: bool, *, interval_conv: bool = False) -> Iterator[None]:
     """Run the enclosed bound passes under the given kernel switches."""
     token = _FAST.set(enabled)
     interval = _INTERVAL.set(interval_conv)
-    rounding = _RIGOROUS.set(interval_conv and rigorous_rounding)
     try:
         yield
     finally:
-        _RIGOROUS.reset(rounding)
         _INTERVAL.reset(interval)
         _FAST.reset(token)
 
@@ -93,8 +89,7 @@ def relu_relax_backward(v: torch.Tensor, l: torch.Tensor, u: torch.Tensor,
 def _conv_eligible(input: torch.Tensor, args: ConvArgs, *others: torch.Tensor) -> bool:
     return (
         _INTERVAL.get() and input.is_cuda and args[3] == 1
-        and (input.dtype == torch.float32 or (_RIGOROUS.get() and input.dtype == torch.float64))
-        and (_RIGOROUS.get() or torch.cuda.get_device_capability(input.device)[0] >= 8)
+        and input.dtype in (torch.float32, torch.float64)
         and not torch.is_autocast_enabled()
         and all(t.device == input.device and t.dtype == input.dtype for t in others)
         and not (torch.is_grad_enabled() and any(t.requires_grad for t in (input, *others)))
@@ -109,38 +104,11 @@ def rigorous_interval_conv(
     """Enclose the original endpoint tensors without rounding them to float32 c/r first."""
     lower, upper = endpoints
     weight, bias = affine
-    if not _RIGOROUS.get() or not _conv_eligible(lower, args, upper, weight,
-                                                *(() if bias is None else (bias,))):
+    if not _conv_eligible(lower, args, upper, weight, *(() if bias is None else (bias,))):
         return None
-    from act.back_end.dual_tf.triton_interval_conv import centre_radius_conv
+    from act.back_end.dual_tf.triton_interval_conv import interval_conv
 
-    return centre_radius_conv(endpoints, affine, ConvGeometry(*map(pair_2d, args[:3])),
-                              rigorous=True, endpoints=True)
-
-
-def fast_interval_conv(
-    inputs: tuple[torch.Tensor, torch.Tensor],
-    affine: tuple[torch.Tensor, torch.Tensor | None],
-    args: ConvArgs,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return the fused fast interval or None when the reference owns the operation."""
-    centre, radius = inputs
-    weight, bias = affine
-    if _RIGOROUS.get() or not _conv_eligible(centre, args, radius, weight,
-                                             *(() if bias is None else (bias,))):
-        return None
-    from act.back_end.dual_tf.triton_interval_conv import centre_radius_conv
-
-    return centre_radius_conv(inputs, affine, ConvGeometry(*map(pair_2d, args[:3])))
-
-
-def fast_conv_spread(radius: torch.Tensor, weight: torch.Tensor, args: ConvArgs) -> torch.Tensor | None:
-    """Return only the radius convolution, leaving the linear track's centre to cuDNN."""
-    if _RIGOROUS.get() or not _conv_eligible(radius, args, weight):
-        return None
-    from act.back_end.dual_tf.triton_interval_conv import radius_conv
-
-    return radius_conv(radius, weight, ConvGeometry(*map(pair_2d, args[:3])))
+    return interval_conv(endpoints, affine, ConvGeometry(*map(pair_2d, args[:3])))
 
 
 def interval_conv_enabled(weight: torch.Tensor, args: ConvArgs) -> bool:
@@ -152,5 +120,4 @@ def rounded_linear_conv_supported(
     coordinates: torch.Tensor, weight: torch.Tensor, args: ConvArgs,
 ) -> bool:
     """Coefficient-wise outward rounding is monotone only on nonnegative coordinates."""
-    return not (_RIGOROUS.get() and _conv_eligible(coordinates, args, weight)
-                and bool((coordinates < 0).any()))
+    return not (_conv_eligible(coordinates, args, weight) and bool((coordinates < 0).any()))

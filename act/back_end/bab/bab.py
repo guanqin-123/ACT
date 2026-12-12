@@ -526,7 +526,6 @@ def _kernel_policy(function: Callable[..., VerifyResult]) -> Callable[..., Verif
         with fast_kernels(
             dual_config is not None and dual_config.fast_kernels,
             interval_conv=dual_config is not None and dual_config.interval_conv,
-            rigorous_rounding=dual_config is not None and dual_config.rigorous_rounding,
         ):
             return function(*args, **kwargs)
     return with_policy

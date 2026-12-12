@@ -263,8 +263,7 @@ backend:
     per_class_alpha: true           # separate alpha tensors per output class
     incremental_start_enabled: true # children start from the parent's alpha/eta
     fast_kernels: false             # one-call Conv2D backward and fused ReLU relaxation (dual_tf/kernels.py)
-    interval_conv: false            # Triton centre-radius interval Conv2D in the forward pass (CUDA)
-    rigorous_rounding: false        # round the interval Conv2D outward (requires interval_conv)
+    interval_conv: false            # Triton interval Conv2D in the forward pass, rounded outward
     # Linear forward bounds are kept up to this many perturbed input dims;
     # above it the forward pass is interval-only.
     forward_lin_max_perturbed: 100

@@ -174,7 +174,6 @@ def run_vnncomp_instance(args) -> None:
                 dual_cfg.n_iters = args.presolve_n_iters
             dual_cfg.fast_kernels = args.fast_kernels
             dual_cfg.interval_conv = args.interval_conv
-            dual_cfg.rigorous_rounding = args.rigorous_rounding
             dual_cfg.stop_when_verified = args.stop_when_verified
             dual_cfg.cuda_graph = args.cuda_graph
             if args.climb_relations is not None:
@@ -299,9 +298,7 @@ def main() -> int:
     ap.add_argument("--fast-kernels", action="store_true",
                     help="fast kernel policy for the bound passes (act/back_end/dual_tf/kernels.py)")
     ap.add_argument("--interval-conv", action="store_true",
-                    help="Triton centre-radius interval Conv2D in the forward bound pass (CUDA)")
-    ap.add_argument("--rigorous-rounding", action="store_true",
-                    help="round the interval Conv2D outward (requires --interval-conv)")
+                    help="Triton interval Conv2D in the forward bound pass, rounded outward (CUDA)")
     ap.add_argument("--cuda-graph", action="store_true",
                     help="replay fixed-bound alpha/eta optimization on CUDA")
     ap.add_argument("--input-split-dims", type=int, default=10,
@@ -315,8 +312,6 @@ def main() -> int:
         ap.error("--attack-steps must be positive and --attack-restarts non-negative")
     if args.margin < 0:
         ap.error("--margin must be non-negative")
-    if args.rigorous_rounding and not args.interval_conv:
-        ap.error("--rigorous-rounding requires --interval-conv")
     if args.climb_relations is not None and args.config not in VNNCOMP_CLIMB_PRESETS:
         ap.error("--climb-relations requires --config " + " or ".join(VNNCOMP_CLIMB_PRESETS))
     if args.config in VNNCOMP_CLIMB_PRESETS:
