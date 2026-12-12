@@ -67,6 +67,10 @@ class WaveBlocks:
         self._lifts = [None] * len(self._held)
         return wave.select(parts[0])
 
+    def drop_lifts(self) -> None:
+        """Forget every pending Lift after a failed wave; the held rows are kept and bounded unlifted."""
+        self._lifts = [None] * len(self._lifts)
+
     def drain(self) -> list[SubproblemBatch]:
         """Hand back every held block unbounded, e.g. to requeue a failed wave."""
         held, self._held, self._lifts = self._held, [], []
@@ -78,11 +82,14 @@ class WaveBlocks:
             core = session.block_cores(slab)
             if core is not None:
                 self._lifts[1] = self._launch(session, slab, self._held[1], core)
-        rows, lift = self._held.pop(0), self._lifts.pop(0)
-        if lift is None:
-            return rows
-        assert slab is not None, "CLIMB invariant violated: a block Lift outlived its slab"
-        return self._collect(session, slab, rows, lift)
+        rows, lift = self._held[0], self._lifts[0]
+        if lift is not None:
+            assert slab is not None, "CLIMB invariant violated: a block Lift outlived its slab"
+            # _collect allocates: the block leaves the held queue only once it succeeded, so an
+            # out-of-memory failure leaves its rows held for the retry (or counted as remaining).
+            rows = self._collect(session, slab, rows, lift)
+        del self._held[0], self._lifts[0]
+        return rows
 
     @record_function("climb::block_lift")
     def _launch(

@@ -584,6 +584,8 @@ def verify_bab_batched(
     run_started = _monotonic()
     if config is None:
         config = BaBConfig()
+    # Fields may have been changed since construction: refuse unsound combinations here too.
+    config.validate()
     progress_emitter = BaBProgressEmitter(on_progress) if (on_progress is not None or _gui.enabled) else None
     budget_s = time_budget_s if time_budget_s is not None else 300.0
     if not math.isfinite(budget_s) or budget_s < 0.0:
@@ -620,10 +622,13 @@ def verify_bab_batched(
         raise ValueError(f"max_batch_size must be >= 1, got {effective_batch}")
     max_k_seen = 0
 
+    # "fsb" keeps its original per-candidate dual probes; the batched filtered probe is "kfsb"
+    # (kfsb_candidates=3, kfsb_reduceop="min" probes the way a batched "fsb" would).
     probe_policy = None
+    fsb_dual_solver = None
     match config.branching_method:
         case "fsb":
-            probe_policy = ProbePolicy(3, "min")
+            fsb_dual_solver = DualSolver()
         case "kfsb":
             probe_policy = ProbePolicy(config.kfsb_candidates, config.kfsb_reduceop)
     # "gain" measures child bounds directly; its fallback (when no measured
@@ -635,7 +640,7 @@ def verify_bab_batched(
         else config.branching_method
     )
     brancher = _build_branching_strategy(
-        brancher_method, neuron_only=climb is not None
+        brancher_method, dual_solver=fsb_dual_solver, neuron_only=climb is not None
     )
 
     multi_split_stats: Dict[str, int] = {
@@ -1133,6 +1138,9 @@ def verify_bab_batched(
             terminal_stats.update(terminal_calls)
             try:
                 if original_batch is None:
+                    if wave_blocks is not None:
+                        # A held block's Lift refers to cores and a slab the relief may replace.
+                        wave_blocks.drop_lifts()
                     before_relief = planner.offload_count, planner.warm_drop_count
                     planner._relieve(pool)
                     prepop_relieved = before_relief != (
@@ -1947,7 +1955,7 @@ def verify_bab_batched(
                 frontier_checkpoint = climb_checkpoint = None
                 checkpoint_tensors = ()
                 if slab_pool is not None:
-                    slab_pool.transaction = None
+                    slab_pool.commit_transaction()
 
         if planner.wave_oom:
             # Leave the exception handler before allocating during recovery:

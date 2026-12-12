@@ -26,7 +26,8 @@ def _relax_terms(v, l, u, a, HAS_ALPHA: tl.constexpr):
     on = l >= 0
     off = u <= 0
     amb = (l < 0) & (u > 0)
-    slope = u / tl.maximum(u - l, 1e-12)
+    # Same rule as the reference: no floor on an ambiguous width, unit denominator elsewhere.
+    slope = u / tl.where(amb, u - l, 1.0)
     if HAS_ALPHA:
         d = tl.where(v >= 0, a, slope)
         d = tl.where(on, 1.0, d)

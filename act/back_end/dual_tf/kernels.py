@@ -37,10 +37,11 @@ class ConvGeometry:
     dilation: tuple[int, int]
 
 
-ConvArgs = tuple[int, int, int, int]
+ConvArgs = tuple[tuple[int, int], tuple[int, int], tuple[int, int], int]
+"""(height, width) stride, padding and dilation, and groups."""
 
 CONV_TRANSPOSE_BUDGET_BYTES = 1 << 30
-"""Largest conv_transpose2d result one call may produce under the fast policy."""
+"""Largest block of a backward Conv2D result one conv_transpose2d call writes under the fast policy."""
 
 
 @contextmanager
@@ -55,19 +56,16 @@ def fast_kernels(enabled: bool, *, interval_conv: bool = False) -> Iterator[None
         _FAST.reset(token)
 
 
-def conv_transpose_chunk(rows: int, in_numel: int, out_channels: int,
-                         element_size: int, reference_chunk: int) -> int:
-    """Output channels per conv_transpose2d call in a backward Conv2D pass.
+def conv_transpose_rows(rows: int, row_numel: int, element_size: int) -> int | None:
+    """Rows per conv_transpose2d call in a backward Conv2D pass, or None for the reference.
 
-    The reference splits every layer into ``reference_chunk``-channel calls.
-    The fast policy uses one call, splitting only as far as needed to keep
-    each call's ``[rows, in_numel]`` result within the byte budget.
+    Every call returns a full ``[rows, in_channels, H, W]`` block whatever the
+    output channels it reads, so the fast policy bounds memory by splitting rows:
+    each call writes at most the byte budget into the preallocated result.
     """
     if not _FAST.get():
-        return reference_chunk
-    result_bytes = rows * in_numel * element_size
-    pieces = max(1, -(-result_bytes // CONV_TRANSPOSE_BUDGET_BYTES))
-    return -(-out_channels // pieces)
+        return None
+    return max(1, min(rows, CONV_TRANSPOSE_BUDGET_BYTES // max(1, row_numel * element_size)))
 
 
 def relu_relax_backward(v: torch.Tensor, l: torch.Tensor, u: torch.Tensor,

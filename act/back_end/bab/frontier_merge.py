@@ -87,9 +87,10 @@ class SlabMerge:
         mine, theirs = rows[own], rows[~own]
         rewritten = slots[mine]
         released = slots[~plan.alive[:n_pending]]
-        # Release before staging: a failed wave restores the free stack by its depth.
+        # Released slots stay off the free stack until the wave commits, so the
+        # children pushed below cannot overwrite a row a failed wave restores.
         pool.journal(rewritten, _REWRITTEN, released)
-        slab.release(released)
+        pool.release(released)
         slab.S[rewritten] = merged_signs[own]
         slab.eta[rewritten] = slab.eta[rewritten] * slab.S[rewritten].ne(0).unsqueeze(1).to(slab.eta)
         slab.rev[rewritten] = -1

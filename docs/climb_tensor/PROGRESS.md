@@ -1533,7 +1533,7 @@ unchanged; how many blocks to use is section 10 Q4. No other preset changed.
 - `config.py`, `backend.yaml`: the two fields (validated positive integer), YAML
   defaults and preset entries.
 - `climb_ab.py`: random MLP weights are drawn on the CPU generator's device and
-  then moved to the managed device and dtype. Before this, the A/B tool could not
+  then moved to the managed device and dtype. Before this, the A/B script could not
   run its random nets on CUDA ("Expected a 'cuda' device type for generator") or
   in float32. On CPU float64 the move is a no-op (gate 4 is IDENTICAL).
 
@@ -2323,6 +2323,98 @@ run's result, which branch and bound reached after a failed PGD pass.
 - The fifth run's 326 against 325 therefore came from attack-found `sat`
   answers, and its option choice used CIFAR100 medium 1755 and 5123, which it
   then gained; it is not an independent verification lead.
+- alpha-beta-CROWN rerun without its attack (`--pgd_order skip`) on its 145
+  `sat` and timeout rows: none of its 70 counterexamples is found within 100 s
+  (ACT's branch and bound finds 67 of the same 71), and CIFAR100 medium 9585
+  becomes `unsat` (100.7 s): 256 decided by verification. Both verifiers prove
+  255 `unsat` on the other rows, 254 of them on the same instances (ACT alone
+  TinyImageNet 4435, alpha-beta-CROWN alone CIFAR100 medium 4164).
+
+## Frontier planner: host budget and a GPU-resident frontier
+
+On 64 of the 78 rows the sixth run left unsolved, the frontier planner
+retried after out-of-memory failures that no CUDA allocation raised: once the
+frontier had moved to host memory, every push failed the host budget (half of
+the free pages, 9 GiB on a host with 488 GiB available) and each failure
+halved the wave and lowered the batch cap for the rest of the run (CIFAR100
+medium 2267: 9 retries, the last 30 s at one lane).
+
+- `1d9da0a`: the host budget is half of `MemAvailable`, and the planner's own
+  budget checks no longer lower the batch cap. 2267 reaches 27,817 nodes in
+  95 s (14,989 before) with no retry. On the 78 unsolved rows, rows that had
+  retries reach about twice the nodes and TinyImageNet 4713 becomes `sat` by
+  branch and bound in 19 s (valid witness); the other 77 stay unknown (work
+  half 0/37, locked half 0/36). With the kFSB row cap of `03a81b8` alone,
+  4713 stays unknown with 8 retries.
+- `4114e73`: runner `--no-frontier-offload` keeps the frontier on the GPU: the
+  planner moved it to host memory before shrinking the wave, and later waves
+  ran at 60-70% of the GPU rate. Rows that had moved reach 9-55% more nodes
+  (2267 32,557; CIFAR100 large 9214 10,657 against 6,875), the others are
+  unchanged, and none of the 37 work-half rows is decided, so the option
+  stays opt-in.
+- The remaining unsolved rows are open for alpha-beta-CROWN too (72 of 77);
+  at the GPU rate they now reach (about 31-34k nodes on CIFAR100 medium,
+  13-19k on TinyImageNet, 9-12k on CIFAR100 large) they need a stronger search
+  or tighter bounds, not more throughput.
+
+## Second review: soundness fixes
+
+A second review of this branch found false properties certified, frontier
+rows lost and a change of `fsb`. Each case is now in
+`act/back_end/bab/soundness_regressions.py` (CUDA when available, float32 and
+float64, run in the ACT BaB workflow) and fails on `4114e73`.
+
+- Narrow ReLU intervals (C6): the upper slope `u / max(u - l, 1e-12)` (dual
+  reference, Triton kernel, forward LeakyReLU) fell below `u / (u - l)` on
+  intervals narrower than `1e-12`, and the scored `babsr` options certified
+  `10^13 ReLU(10^-13 x) <= 0.5` on `[-1, 1]`. Ambiguous lanes divide by the
+  exact width.
+- Conv2D geometry (C7, second part): `_conv_args` reduced pairs to their first
+  value and the backward pass dropped dilation and groups and took the output
+  padding from the height only; stride `(1, 2)` with padding `(0, 1)`
+  certified a false property. Pairs are kept per axis, dilation and groups
+  reach the backward pass, and other parameter forms raise. The VNN-COMP
+  ResNets use symmetric geometry only.
+- Backward Conv2D memory (H4): splitting output channels does not shrink the
+  `[rows, in_channels, H, W]` result of each call; the fast policy splits rows
+  into a preallocated result. The claim that channel chunks sum bit for bit
+  like one call is removed.
+- MaxPool cache (C8): a cached dominant input was checked against the pooled
+  box only, which two parent boxes with different dominant inputs can share
+  (lower bound -1 for an objective of -2). A dominance is used only where it
+  holds under the parent bounds of the pass (clamped at 0 for a ReLU parent).
+- Wave blocks (C2): a block left the held queue before its Lift was
+  collected, so an out-of-memory failure in the collect lost its rows; it now
+  leaves after the collect, and recovery drops the pending Lifts.
+- Merge rollback (C3): a slot released by a merge could be reused by a child
+  of the same wave and then marked live again by a rollback. Released slots
+  reach the free stack when the wave commits.
+- Configuration (C5): `BaBConfig.validate()` runs again when
+  `verify_bab_batched` starts, so CLIMB with `spec_row_lanes` set after
+  construction is refused.
+- Input-split rows (H1): the tensor frontier stores the root box only; rows
+  with their own box use the compatibility pool instead of coming back
+  widened to the root.
+- `fsb` (H2): `a635bb0` mapped `fsb` to the batched filtered probe, which
+  turned `climb_refined` on random MLPs 47 and 113 from certified to unknown
+  within 24 nodes. `fsb` is the original FSB again (traces equal to
+  `4bab424`) and keeps the weakness `a635bb0` found (tied probes fall back to
+  BaBSR); the batched probe is `kfsb`, and `kfsb_candidates=3`,
+  `kfsb_reduceop="min"` reproduce what `fsb` had become.
+- SAT witnesses (H3): before publishing `sat`, the runner reads the witness
+  back, parses the original VNNLIB 2.0 property with its own reader
+  (`vnncomp/witness_check.py`) and runs the model converted from the original
+  ONNX file on that input; otherwise it writes `unknown`.
+- Not done: strict rounding-error bounds for certificates (C1 relations, C4
+  fast-kernel accumulation, the unrounded `--interval-conv` fallback of C7).
+  Until then a float32 certificate can rest on rounding that cancels a small
+  margin, as the review's cases show (float64 does not certify those cases).
+
+With every option off, on GPU 1 in float64 against `4114e73`: `climb_plain`,
+`climb_tensor` with merge and the default A/B suite identical, the 25 default
+paths identical (including the conv net whose extra mask core comes from the
+MaxPool dominance, Step 3 below), `check_parity` and the eight CLIMB CI
+commands pass.
 
 ## Plan section 11 stops and accepted deviations
 

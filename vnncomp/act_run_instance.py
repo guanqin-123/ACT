@@ -110,8 +110,20 @@ def run_vnncomp_instance(args) -> None:
             raise RuntimeError(
                 f"Cannot write a counterexample because {args.vnnlib!r} has no VNNLIB 2.0 I/O declarations"
             )
-        write_vnncomp_result(args.output, "sat", x=x, y=raw_forward(x),
+        from vnncomp.witness_check import check_witness
+
+        # Publish only a witness that, read back from the file, lies in the original box and
+        # violates the original property on the model converted directly from the ONNX file.
+        draft = Path(f"{args.output}.witness")
+        write_vnncomp_result(draft, "sat", x=x, y=raw_forward(x),
                              in_decl=io_decls[0], out_decl=io_decls[1])
+        valid, details = check_witness(draft, Path(args.vnnlib), io_decls[0], io_decls[1], raw_forward)
+        print(f"[witness] valid={valid} {details}", file=sys.stderr, flush=True)
+        if valid:
+            os.replace(draft, args.output)
+        else:
+            draft.unlink(missing_ok=True)
+            write_vnncomp_result(args.output, "unknown")
 
     if args.fuzzing_seconds > 0 and remaining() > 1.0:
         per_model_fuzz = min(args.fuzzing_seconds, remaining() / n_models)

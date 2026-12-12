@@ -394,6 +394,17 @@ class BaBConfig:
     method: str | None = None
 
     def __post_init__(self) -> None:
+        self.validate()
+        if self.method is not None:
+            self.method, solver_tier = select_bert_method(self.method)
+            if self.solver_tier == "lp":
+                self.solver_tier = solver_tier
+
+    def validate(self) -> None:
+        """Raise ConfigError for an invalid or unsound combination of fields.
+
+        The dataclass is mutable, so verify_bab_batched calls this again before it runs.
+        """
         if (isinstance(self.kfsb_candidates, bool)
                 or not isinstance(self.kfsb_candidates, int) or self.kfsb_candidates < 1):
             raise ConfigError("kfsb_candidates must be a positive integer")
@@ -499,10 +510,6 @@ class BaBConfig:
                 f"top_k={self.top_k} is not supported by bounding={self.bounding!r}; "
                 f"it applies only to the order-ranked pools {TOP_K_BOUNDINGS}"
             )
-        if self.method is not None:
-            self.method, solver_tier = select_bert_method(self.method)
-            if self.solver_tier == "lp":
-                self.solver_tier = solver_tier
 
 
 def _validate_bab_presets(

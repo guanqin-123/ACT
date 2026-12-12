@@ -440,14 +440,17 @@ def _int_param(value: object, default: int) -> int:
     return value if isinstance(value, int) else default
 
 
-def _conv_args(layer: Layer) -> Tuple[int, int, int, int]:
-    """Scalar stride, padding, dilation and groups of a Conv2D layer."""
+def _conv_args(layer: Layer) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], int]:
+    """(height, width) stride, padding and dilation, and groups, of a Conv2D layer.
+
+    A parameter that is not one or two integers (e.g. asymmetric four-sided
+    padding) raises: collapsing it to one value would analyse another convolution.
+    """
     stride, padding, dilation = (
-        value[0] if isinstance(value, (list, tuple)) else value
-        for value in (layer.params.get("stride", 1), layer.params.get("padding", 0),
-                      layer.params.get("dilation", 1))
+        pair_2d(layer.params.get(name, default))
+        for name, default in (("stride", 1), ("padding", 0), ("dilation", 1))
     )
-    return stride, padding, dilation, layer.params.get("groups", 1)
+    return stride, padding, dilation, int(layer.params.get("groups", 1))
 
 
 def _box_dense(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -606,7 +609,9 @@ def _sum_linear_bounds(lins: List[LinearBound]) -> LinearBound:
     )
 
 
-_MAXPOOL_CACHE_KEYS = ("maxpool_argmax_flat", "maxpool_dominant", "maxpool_lb", "maxpool_ub")
+_MAXPOOL_CACHE_KEYS = (
+    "maxpool_argmax_flat", "maxpool_dominant", "maxpool_lb", "maxpool_ub", "maxpool_parent_kind",
+)
 
 
 class ForwardPrefixCache:
@@ -877,6 +882,9 @@ def compute_forward_bounds(net: Net, input_lb: torch.Tensor, input_ub: torch.Ten
         )
         _store_forward_state(bounds_dict, box_state, lin_state, frame_dict,
                              lid, stored, out, lin, frame)
+        if kind == LayerKind.MAXPOOL2D.value and len(preds) == 1:
+            # The backward pass encloses the pooled inputs from the parent's public bounds.
+            layer.cache["maxpool_parent_kind"] = by_id[preds[0]].kind.upper()
         if _gui.enabled and not _observer_shared:
             _observe_forward(layer, stored, post_activation)
 
@@ -1120,7 +1128,9 @@ def _fwd_lrelu(lin: LinearBound, lb: torch.Tensor, ub: torch.Tensor, alpha: floa
     on = lb >= 0
     off = ub <= 0
     amb = ~(on | off)
-    denom = (ub - lb).clamp(min=1e-12)
+    # Ambiguous lanes have lb < 0 < ub, so ub - lb >= ub > 0: a floor would shrink the upper slope
+    # below (ub - alpha * lb) / (ub - lb) on narrow intervals. Other lanes do not use it.
+    denom = torch.where(amb, ub - lb, torch.ones_like(lb))
     alpha_tensor = torch.full_like(lb, alpha)
     up_slope = torch.where(
         amb,
@@ -1235,11 +1245,8 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[Linear
         return None
 
     k_h, k_w = int(weight.shape[2]), int(weight.shape[3])
-    stride_i = cast(int, stride)
-    padding_i = cast(int, padding)
-    dilation_i = cast(int, dilation)
-    out_h = (in_h + 2 * padding_i - dilation_i * (k_h - 1) - 1) // stride_i + 1
-    out_w = (in_w + 2 * padding_i - dilation_i * (k_w - 1) - 1) // stride_i + 1
+    out_h = (in_h + 2 * padding[0] - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+    out_w = (in_w + 2 * padding[1] - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
     chunk = _lin_bound_lane_chunk(B, out_c * out_h * out_w, input_dim, lin.b_lb,
                                   _LIN_BOUND_CHUNK_TRANSIENT_CONV2D, layer.id, "conv2d")
     if chunk is None:

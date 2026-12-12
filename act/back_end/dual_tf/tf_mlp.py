@@ -453,7 +453,10 @@ def dual_relu_backward(nu: torch.Tensor, bounds: Bounds, M: int = 1,
     if fused is not None:
         return fused
 
-    slope = u / (u - l).clamp(min=1e-12)
+    # Ambiguous lanes have l < 0 < u, so u - l >= u > 0 and the upper slope needs no floor;
+    # a floor would shrink it below u / (u - l) on narrow intervals. Stable lanes take a unit
+    # denominator: their slope is masked out, and 0 / 0 would poison the gradient.
+    slope = u / torch.where(amb, u - l, torch.ones_like(u))
     if alpha is not None:
         assert alpha.dim() >= 2, f"alpha must be batched, got {alpha.shape}"
         alpha_bmn = alpha.unsqueeze(1).expand(B, M, n) if alpha.dim() == 2 else alpha

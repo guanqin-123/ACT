@@ -274,6 +274,12 @@ jobs:
       # BRANCHING strategies — which neuron / dimension to split.
       # BaBSR / FSB neuron scoring (needs a dual tier).
       # ===================================================================
+      - name: Soundness regressions and SAT witness check
+        run: |
+          cd ${{ github.workspace }}
+          coverage run -p -m act.back_end.bab.soundness_regressions
+          coverage run -p -m vnncomp.witness_check
+
       - name: BaB branching — BaBSR / FSB
         run: |
           cd ${{ github.workspace }}

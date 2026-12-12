@@ -47,6 +47,13 @@ class PackedPhases:
     keys: Mapping[int, int]
 
 
+def _is_root_box(box: torch.Tensor, root: torch.Tensor) -> bool:
+    """Whether every row of ``box`` is the ``[1, D]`` root row; views of that row need no device read."""
+    if box.stride(0) == 0 and box.data_ptr() == root.data_ptr():
+        return True
+    return bool(torch.equal(box, root.expand_as(box)))
+
+
 class TensorFrontier:
     """Growable row storage; the pool owns reachability and slot order."""
 
@@ -119,7 +126,13 @@ class TensorFrontier:
         return copied
 
     def can_store(self, batch: SubproblemBatch) -> bool:
-        """Use the compatibility pool for unrelated alpha trees or alpha cohorts."""
+        """Use the compatibility pool for own input boxes, unrelated alpha trees or alpha cohorts.
+
+        The slab keeps one input box, the root's, and rebuilds every row with it; rows of an
+        input split own a narrower box and would come back widened to the root.
+        """
+        if not (_is_root_box(batch.lb, self.lb) and _is_root_box(batch.ub, self.ub)):
+            return False
         if batch.decision_literals is None or batch.decision_literals.shape[1] > self.shape.decisions:
             return False
         for lid, values in (batch.incremental_alpha or {}).items():
@@ -206,8 +219,12 @@ class TensorFrontier:
                                for lid, value in (batch.split_signs or {}).items()})
 
     def release(self, slots: torch.Tensor) -> None:
-        self.free[self.nfree:self.nfree + slots.numel()] = slots.to(torch.int32)
         self.live[slots] = False
+        self.return_slots(slots)
+
+    def return_slots(self, slots: torch.Tensor) -> None:
+        """Put slots that are no longer live back on the free stack."""
+        self.free[self.nfree:self.nfree + slots.numel()] = slots.to(torch.int32)
         self.nfree += slots.numel()
 
     def reset_schema(self) -> None:

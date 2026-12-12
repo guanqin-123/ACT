@@ -19,7 +19,7 @@ from act.back_end.core import Bounds, Layer, ParamValue
 from act.back_end.layer_schema import LayerKind
 from act.back_end.interval_tf.tf_cnn import _conv1d_to_linear_matrix
 from act.back_end.utils import avgpool2d_denominators, avgpool2d_output_hw, pair_2d
-from .kernels import conv_transpose_chunk
+from .kernels import conv_transpose_rows
 from .tf_mlp import forward_dense, backward_dense
 
 from .tf_forward import (
@@ -132,10 +132,10 @@ def _fit_width(v_flat: torch.Tensor, expected: int) -> torch.Tensor:
 def backward_conv2d(L: Any, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
                     preds: List[int], M: int = 1, alpha=None
                     ) -> Tuple[List[torch.Tensor], torch.Tensor]:
-    stride, padding, _, _ = _conv_args(L)
+    stride, padding, dilation, groups = _conv_args(L)
     nu_out, contrib = dual_conv2d_backward(
         nu, L.params["weight"], L.params.get("bias"),
-        stride=stride, padding=padding,
+        stride=stride, padding=padding, dilation=dilation, groups=groups,
         input_shape=L.params.get("input_shape"),
         output_shape=L.params.get("output_shape"),
     )
@@ -145,22 +145,24 @@ def backward_conv2d(L: Any, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
 
 def dual_conv2d_backward(
     nu: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None,
-    stride: int = 1, padding: int = 0,
+    stride: int | tuple[int, int] = 1, padding: int | tuple[int, int] = 0,
+    dilation: int | tuple[int, int] = 1, groups: int = 1,
     input_shape: Optional[tuple[int, ...]] = None, output_shape: Optional[tuple[int, ...]] = None,
     channel_chunk_size: int = _CONV_CHANNEL_CHUNK_SIZE,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Conv2D backward via F.conv_transpose2d (naturally batched).
+    """Conv2D backward ``nu -> W^T nu`` via F.conv_transpose2d.
 
-    Channel-folding: processes out_channels in chunks of
-    ``channel_chunk_size`` to bound peak memory. Sum over chunks is
-    bit-identical to unchunked conv_transpose2d (PyTorch's reduction is
-    sequential pairwise on contiguous memory). Peak intermediate memory
-    drops by ``channel_chunk_size / out_channels`` vs the unchunked path.
+    The reference policy sums ``channel_chunk_size``-channel calls (one call
+    when ``groups > 1``); the fast policy makes one call per block of rows
+    (:func:`conv_transpose_rows`). The two accumulate in different orders, so
+    their float results need not agree bit for bit.
     """
-    assert weight.dim() == 4, f"weight must be 4D [oC,iC,kH,kW], got {weight.shape}"
+    assert weight.dim() == 4, f"weight must be 4D [oC,iC/groups,kH,kW], got {weight.shape}"
     assert nu.dim() >= 2, f"nu must be batched (>=2D), got {nu.shape}"
+    stride, padding, dilation = pair_2d(stride), pair_2d(padding), pair_2d(dilation)
     B = nu.shape[0]
-    oC, iC, kH, kW = weight.shape
+    oC, iC_per_group, kH, kW = weight.shape
+    iC = iC_per_group * groups
 
     v_flat = nu.flatten(start_dim=1)                              # [B, n_out]
     n = v_flat.shape[-1]
@@ -178,44 +180,36 @@ def dual_conv2d_backward(
     expected = oC * oH * oW
     v_4d = _fit_width(v_flat, expected).view(B, oC, oH, oW)
 
-    # Derive output_padding so conv_transpose2d exactly recovers the original
-    # input spatial size (stride > 1 loses an increment of up to stride-1).
-    output_padding = 0
-    if input_shape is not None:
-        shape = list(input_shape)
-        if len(shape) >= 4:
-            iH = shape[-2]
-        elif len(shape) == 3:
-            iH = shape[-2]
-        else:
-            iH = None
-        if iH is not None:
-            computed_h = (v_4d.shape[-2] - 1) * stride - 2 * padding + kH
-            op_h = iH - computed_h
-            if op_h > 0:
-                output_padding = op_h
-
-    in_numel = iC * ((oH - 1) * stride - 2 * padding + kH + output_padding) * (
-        (oW - 1) * stride - 2 * padding + kW + output_padding)
-    chunk = conv_transpose_chunk(B, in_numel, oC, v_4d.element_size(), channel_chunk_size)
-    if chunk >= oC:
-        v_out_4d: torch.Tensor = F.conv_transpose2d(v_4d, weight, None,
-                                                    stride=stride, padding=padding,
-                                                    output_padding=output_padding)
+    # A stride > 1 maps several input sizes to one output size; output_padding
+    # recovers the original one, separately for height and width.
+    full = [(o - 1) * s - 2 * p + d * (k - 1) + 1
+            for o, s, p, d, k in zip((oH, oW), stride, padding, dilation, (kH, kW))]
+    output_padding = [0, 0]
+    if input_shape is not None and len(input_shape) >= 3:
+        for axis, size in enumerate(tuple(input_shape)[-2:]):
+            extra = int(size) - full[axis]
+            if not 0 <= extra < max(stride[axis], dilation[axis]):
+                raise ValueError(
+                    f"Conv2D backward: input size {tuple(input_shape)[-2:]} does not match output "
+                    f"({oH}, {oW}), stride {stride}, padding {padding} and dilation {dilation}"
+                )
+            output_padding[axis] = extra
+    conv_kw = dict(stride=stride, padding=padding, output_padding=tuple(output_padding),
+                   groups=groups, dilation=dilation)
+    in_h, in_w = full[0] + output_padding[0], full[1] + output_padding[1]
+    rows = conv_transpose_rows(B, iC * in_h * in_w, v_4d.element_size())
+    if rows is not None:
+        v_out_4d = v_4d.new_empty((B, iC, in_h, in_w))
+        for start in range(0, B, rows):
+            v_out_4d[start:start + rows] = F.conv_transpose2d(v_4d[start:start + rows], weight, None, **conv_kw)
+    elif groups > 1 or channel_chunk_size >= oC:
+        v_out_4d = F.conv_transpose2d(v_4d, weight, None, **conv_kw)
     else:
-        first_chunk_end = min(chunk, oC)
-        v_out_4d = F.conv_transpose2d(v_4d[:, :first_chunk_end, :, :],
-                                      weight[:first_chunk_end, :, :, :], None,
-                                      stride=stride, padding=padding,
-                                      output_padding=output_padding)
-        for c_start in range(chunk, oC, chunk):
-            c_end = min(c_start + chunk, oC)
+        v_out_4d = F.conv_transpose2d(v_4d[:, :channel_chunk_size], weight[:channel_chunk_size], None, **conv_kw)
+        for c_start in range(channel_chunk_size, oC, channel_chunk_size):
+            c_end = c_start + channel_chunk_size
             v_out_4d = v_out_4d + F.conv_transpose2d(
-                v_4d[:, c_start:c_end, :, :],
-                weight[c_start:c_end, :, :, :], None,
-                stride=stride, padding=padding,
-                output_padding=output_padding,
-            )
+                v_4d[:, c_start:c_end], weight[c_start:c_end], None, **conv_kw)
     v_out = v_out_4d.flatten(start_dim=1)
 
     if bias is not None:
@@ -294,6 +288,52 @@ def _cache_box_matches(cached: Any, current: torch.Tensor) -> bool:
     if cached.dtype != current.dtype or cached.shape != current.shape:
         return False
     return bool(torch.equal(cached.to(device=current.device), current))
+
+
+_OUTPUT_BOUNDS_KINDS = frozenset(kind.value for kind in (
+    LayerKind.INPUT, LayerKind.INPUT_SPEC, LayerKind.CONV2D, LayerKind.DENSE, LayerKind.ADD,
+    LayerKind.AVGPOOL2D, LayerKind.MAXPOOL2D, LayerKind.FLATTEN,
+))
+"""Layer kinds whose public bounds are the box their children read."""
+
+
+def _dominance_holds(L: Layer, parent: Optional[Bounds], idx_flat: torch.Tensor) -> torch.Tensor:
+    """``[B, n_out]`` mask of windows whose argmax input's lower bound reaches every other input's upper bound.
+
+    The parent's outputs are enclosed by its public bounds (clamped at 0 for a
+    ReLU, whose public bounds are its pre-activation box); for any other parent
+    kind no window is known to be dominated.
+    """
+    none = torch.zeros(idx_flat.shape, dtype=torch.bool, device=idx_flat.device)
+    kind = L.cache.get("maxpool_parent_kind")
+    if parent is None or (kind != LayerKind.RELU.value and kind not in _OUTPUT_BOUNDS_KINDS):
+        return none
+    lb, ub = parent.lb.flatten(start_dim=1), parent.ub.flatten(start_dim=1)
+    if kind == LayerKind.RELU.value:
+        lb, ub = lb.clamp(min=0), ub.clamp(min=0)
+    c, h, w = (int(d) for d in L.params["input_shape"][-3:])
+    kernel = pair_2d(L.params.get("kernel_size", 2))
+    stride = pair_2d(L.params.get("stride", L.params.get("kernel_size", 2)))
+    padding = pair_2d(L.params.get("padding", 0))
+    dilation = pair_2d(L.params.get("dilation", 1))
+    if lb.shape[1] != c * h * w or L.params.get("ceil_mode", False):
+        return none
+    pads = (padding[1], padding[1], padding[0], padding[0])
+    span = kernel[0] * kernel[1]
+
+    def windows(values: torch.Tensor, fill: float) -> torch.Tensor:
+        padded = F.pad(values.view(-1, c, h, w), pads, value=fill)
+        cols = F.unfold(padded, kernel, dilation=dilation, stride=stride)
+        return cols.view(cols.shape[0], c, span, -1).transpose(2, 3).reshape(cols.shape[0], -1, span)
+
+    index = torch.arange(c * h * w, device=ub.device, dtype=torch.float64)
+    members = windows(index, -1.0)
+    upper = windows(ub, -torch.inf)
+    if upper.shape[1] != idx_flat.shape[1]:
+        return none
+    is_argmax = members == idx_flat.unsqueeze(-1).to(members.dtype)
+    others = torch.where(is_argmax, torch.full_like(upper, -torch.inf), upper).amax(dim=-1)
+    return lb.gather(1, idx_flat) >= others
 
 
 def backward_maxpool2d(L, nu, bounds_dict, preds, M: int = 1, alpha=None):
@@ -375,8 +415,14 @@ def backward_maxpool2d(L, nu, bounds_dict, preds, M: int = 1, alpha=None):
         and _cache_box_matches(cached_ub, bounds.ub.flatten(start_dim=1))
     )
     if cache_ok:
-        dom = dominant.to(device=nu.device).unsqueeze(1)              # [B, 1, n]
-        idx = idx_flat.to(device=nu.device).unsqueeze(1).expand(B_actual, M, n)
+        idx_flat = idx_flat.to(device=nu.device)
+        # Two parent boxes can pool to the same output box with different dominant
+        # inputs, so a cached dominance counts only where it still holds for the
+        # parent bounds of this call. Non-dominant windows route positive nu to the
+        # argmax input, which is valid for any input of the window.
+        holds = _dominance_holds(L, bounds_dict.get(preds[0]) if len(preds) == 1 else None, idx_flat)
+        dom = (dominant.to(device=nu.device) & holds).unsqueeze(1)    # [B, 1, n]
+        idx = idx_flat.unsqueeze(1).expand(B_actual, M, n)
         pass_nu = torch.where(dom, v, v.clamp(min=0))                 # [B, M, n]
         v_out.view(B_actual, M, n_in).scatter_add_(2, idx, pass_nu)
         contrib_BMn = torch.where(dom, torch.zeros_like(v), v.clamp(max=0)) * ub_b

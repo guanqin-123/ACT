@@ -41,10 +41,13 @@ class SlabCheckpoint:
     capacity: int
     sign_keys: dict[int, int]
     undo: list[SlotUndo] = field(default_factory=list)
+    deferred: list[torch.Tensor] = field(default_factory=list)
+    """Slots released during the wave; they reach the free stack only when it commits."""
 
     def tensors(self) -> Iterator[torch.Tensor]:
         for entry in self.undo:
             yield from (entry.slots, *entry.fields.values(), entry.released)
+        yield from self.deferred
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,11 +166,34 @@ class SlabTopKBounding(DiverseTopKBounding):
         }
 
     def begin_transaction(self) -> SubproblemBatch | SlabCheckpoint | None:
+        self.commit_transaction()
         slab = self.slab
         if slab is None:
             return super().checkpoint()
         self.transaction = SlabCheckpoint(slab, self.slots, slab.nfree, slab.capacity, dict(slab.sign_keys))
         return self.transaction
+
+    def commit_transaction(self) -> None:
+        """Close the wave's transaction; the slots it released become reusable."""
+        transaction, self.transaction = self.transaction, None
+        if transaction is not None and self.slab is transaction.slab:
+            for slots in transaction.deferred:
+                transaction.slab.return_slots(slots)
+
+    def release(self, slots: torch.Tensor) -> None:
+        """Drop slots from the frontier.
+
+        Inside a transaction they leave the frontier but not the occupied set: a
+        push in the same wave cannot reuse them, so a rollback that marks them
+        live again finds their rows intact.
+        """
+        slab = self.slab
+        assert slab is not None, "CLIMB invariant violated: releasing slots without a slab"
+        if self.transaction is None:
+            slab.release(slots)
+            return
+        slab.live[slots] = False
+        self.transaction.deferred.append(slots)
 
     def frontier_lower_bound(self) -> float | None:
         slab = self.slab
@@ -323,7 +349,7 @@ class SlabTopKBounding(DiverseTopKBounding):
         assert slab is not None
         survivors, dropped = update.survivors, update.dropped
         self.journal(survivors, ("S", "rev"), dropped)
-        slab.release(dropped)
+        self.release(dropped)
         if slab.shape.stamps:
             self.stamp(survivors[(slab.S[survivors] != update.phases.signs).any(1)])
         slab.S[survivors] = update.phases.signs
