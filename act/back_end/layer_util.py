@@ -13,7 +13,10 @@
 #===---------------------------------------------------------------------===#
 
 from __future__ import annotations
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import chain
+from typing import Any, overload
 import difflib
 import logging
 
@@ -45,6 +48,132 @@ if TYPE_CHECKING:
 
 import torch
 Tensor = torch.Tensor
+COMPACT_ID_THRESHOLD = 1 << 16
+
+
+@dataclass(frozen=True, slots=True)
+class AttentionLayout:
+    """Row-major attention heads, independent of the model and bound domain.
+
+    The leading axes (for example objectives or shared generators) are opaque.
+    Only the final token and feature axes participate in a split or join.
+    """
+
+    tokens: int
+    heads: int
+    head_dim: int
+
+    def __post_init__(self):
+        if any(type(n) is not int or n < 1 for n in (self.tokens, self.heads, self.head_dim)):
+            raise ValueError("attention dimensions must be positive integers")
+
+    @property
+    def width(self) -> int:
+        return self.heads * self.head_dim
+
+    def head_slice(self, head: int) -> slice:
+        if not 0 <= head < self.heads:
+            raise ValueError(f"head index {head} outside [0, {self.heads})")
+        start = head * self.head_dim
+        return slice(start, start + self.head_dim)
+
+    def split(self, x: Tensor) -> Tensor:
+        if x.shape[-2:] != (self.tokens, self.width):
+            raise ValueError(f"expected [..., {self.tokens}, {self.width}], got {x.shape}")
+        return x.reshape(*x.shape[:-2], self.tokens, self.heads, self.head_dim).transpose(-3, -2)
+
+    def join(self, x: Tensor) -> Tensor:
+        if x.shape[-3:] != (self.heads, self.tokens, self.head_dim):
+            raise ValueError(f"expected [..., {self.heads}, {self.tokens}, {self.head_dim}], got {x.shape}")
+        return x.transpose(-3, -2).reshape(*x.shape[:-3], self.tokens, self.width)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class VarIds(Sequence[int]):
+    """A read-only sequence of variable IDs, stored in operand order.
+
+    Repeated or overlapping runs are meaningful, e.g. both operands of x+x.
+    Each run is a contiguous interval, never a count or an inferred shape.
+    """
+
+    runs: tuple[range, ...]
+
+    def __post_init__(self):
+        if not isinstance(self.runs, tuple) or any(
+            not isinstance(r, range) or r.step != 1 or not r or r.start < 0 for r in self.runs
+        ):
+            raise ValueError("Expected nonempty ascending ranges of nonnegative variable IDs")
+
+    @staticmethod
+    def runs_of(ids: Sequence[int]) -> tuple[range, ...]:
+        if isinstance(ids, VarIds):
+            return ids.runs
+        runs = []
+        start = stop = None
+        for v in ids:
+            if not isinstance(v, int) or v < 0:
+                raise ValueError(f"Invalid var id {v}")
+            if v != stop:
+                if start is not None:
+                    runs.append(range(start, stop))
+                start = v
+            stop = v + 1
+        if start is not None:
+            runs.append(range(start, stop))
+        return tuple(runs)
+
+    def __len__(self) -> int:
+        return sum(map(len, self.runs))
+
+    def __iter__(self):
+        return chain.from_iterable(self.runs)
+
+    def __contains__(self, item):
+        return any(item in r for r in self.runs)
+
+    @overload
+    def __getitem__(self, key: int) -> int: ...
+    @overload
+    def __getitem__(self, key: slice) -> Sequence[int]: ...
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            subset = range(len(self))[key]
+            if subset.step != 1:
+                return [self[i] for i in subset]
+            runs = []
+            offset = 0
+            for r in self.runs:
+                part = r[max(0, subset.start - offset):max(0, subset.stop - offset)]
+                if part:
+                    runs.append(part)
+                offset += len(r)
+            return VarIds(tuple(runs))
+        if key < 0:
+            key += len(self)
+        for r in self.runs:
+            if 0 <= key < len(r):
+                return r[key]
+            key -= len(r)
+        raise IndexError("variable index out of range")
+
+    def __add__(self, other):
+        return VarIds(self.runs + self.runs_of(other))
+
+    def __radd__(self, other):
+        return VarIds(self.runs_of(other) + self.runs)
+
+    def __eq__(self, other):
+        if isinstance(other, VarIds) and self.runs == other.runs:
+            return True
+        if not isinstance(other, Sequence):
+            return NotImplemented
+        return len(self) == len(other) and all(x == y for x, y in zip(self, other))
+
+    def copy(self) -> VarIds:
+        return self
+
+
+VariableIds = list[int] | VarIds
 
 # ------------------------------
 # Strict validation & helpers
@@ -151,9 +280,14 @@ def validate_graph(layers: list["Layer"]) -> None:
         seen.add(ly.id)
         validate_layer(ly)
     for ly in layers:
-        for v in ly.in_vars + ly.out_vars:
-            if not isinstance(v, int) or v < 0:
-                raise ValueError(f"Invalid var id {v} in layer {ly.id}")
+        for ids in (ly.in_vars, ly.out_vars):
+            if type(ids) is VarIds:
+                # The immutable range representation validates every run at
+                # construction, with step 1 and a nonnegative first element.
+                continue
+            for v in ids:
+                if not isinstance(v, int) or v < 0:
+                    raise ValueError(f"Invalid var id {v} in layer {ly.id}")
 
 def validate_wrapper_graph(layers: list["Layer"]) -> None:
     """Hard assertions for the wrapper layout."""
@@ -221,7 +355,7 @@ def validate_conset_ops(conset) -> None:
             )
 
 def create_layer(id: int, kind: str, params: dict[str, Any],
-                 in_vars: list[int], out_vars: list[int]) -> "Layer":
+                 in_vars: VariableIds, out_vars: VariableIds) -> "Layer":
     """Create and validate a layer."""
     try:
         from .core import Layer

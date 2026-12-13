@@ -314,7 +314,12 @@ class InputBranching(BranchingStrategy):
         unstable_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         widths = batch.widths()
-        scores = widths.masked_fill(widths <= 0, float("-inf"))
+        # A positive real width need not admit a representable midpoint.
+        # Use exactly the computation split_input uses when making children.
+        midpoint = (batch.lb + batch.ub) / 2
+        usable = (torch.isfinite(midpoint) & torch.isfinite(widths)
+                  & (midpoint > batch.lb) & (midpoint < batch.ub))
+        scores = widths.masked_fill(~usable, float("-inf"))
         embedding_mask = _perturbed_embedding_input_mask(net, batch)
         if embedding_mask is not None:
             mask = embedding_mask.unsqueeze(0).expand_as(widths)

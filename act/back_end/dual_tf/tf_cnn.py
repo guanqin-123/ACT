@@ -21,15 +21,27 @@ from act.back_end.interval_tf.tf_cnn import _conv1d_to_linear_matrix
 from act.back_end.utils import avgpool2d_denominators, avgpool2d_output_hw, pair_2d
 from .kernels import conv_transpose_rows
 from .tf_mlp import forward_dense, backward_dense
+from .tf_spatial import forward_spatial, backward_spatial
 
 from .tf_forward import (
     LinearBound, Frame,
     _fwd_conv2d, _fwd_conv2d_interval, _fwd_maxpool2d, _fwd_maxpool2d_lin,
     _fwd_avgpool2d, _concretize, _intersect_boxes, _compose_forward, _box_result, _conv_args,
+    _convtranspose2d_shapes, _fwd_convtranspose2d,
 )
 
 
 # Forward registry handlers. Each returns (stored, out, lin, frame).
+
+
+def _small_conv1d(layer: Layer) -> bool:
+    """Bound both the historical dense matrix and the tap index mesh."""
+    import math
+
+    x, y = layer.get_tuple("input_shape"), layer.get_tuple("output_shape")
+    if len(x) != 3 or len(y) != 3:
+        return False
+    return math.prod(y) * max(math.prod(x), layer.params["weight"][0].numel()) <= 2**20
 
 
 def _conv1d_as_dense(layer: Layer, reference: torch.Tensor) -> Layer:
@@ -62,7 +74,10 @@ def forward_conv1d(
     parent_frames: List[Frame], preds: List[int], post_activation: bool,
     device: torch.device, dtype: torch.dtype,
 ) -> Tuple[Bounds, Bounds, LinearBound, Frame]:
-    """Propagate Conv1d through its exact affine map, retaining valid frames."""
+    """Retain the existing dense path only for small layers."""
+    if not _small_conv1d(L):
+        return forward_spatial(L, parent_boxes, parent_lins, parent_frames, preds,
+                               post_activation, device, dtype)
     return forward_dense(
         _conv1d_as_dense(L, parent_boxes[0].lb), parent_boxes, parent_lins,
         parent_frames, preds, post_activation, device, dtype,
@@ -74,6 +89,8 @@ def backward_conv1d(
     preds: List[int], M: int = 1, alpha=None,
 ) -> Tuple[List[torch.Tensor], torch.Tensor]:
     """Exact Conv1d adjoint, with the solver's negative affine-bias convention."""
+    if not _small_conv1d(L):
+        return backward_spatial(L, nu, bounds_dict, preds, M, alpha)
     return backward_dense(_conv1d_as_dense(L, nu), nu, bounds_dict, preds, M, alpha)
 
 
@@ -220,6 +237,41 @@ def dual_conv2d_backward(
     return v_out, contrib
 
 
+# ---- CONVTRANSPOSE2D ----
+def forward_convtranspose2d(
+    L: Layer, parent_boxes: List[Bounds], parent_lins: List[LinearBound],
+    parent_frames: List[Frame], preds: List[int], post_activation: bool,
+    device: torch.device, dtype: torch.dtype,
+) -> Tuple[Bounds, Bounds, LinearBound, Frame]:
+    if len(preds) != 1 or len(parent_boxes) != 1:
+        raise ValueError("CONVTRANSPOSE2D expects one predecessor")
+    box, frame = parent_boxes[0], parent_frames[0]
+    lb, ub, lin = _fwd_convtranspose2d(L, box.lb, box.ub, parent_lins[0], frame)
+    return _compose_forward(lin, lb, ub, frame, None, post_activation, device, dtype)
+
+
+def backward_convtranspose2d(
+    L: Layer, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
+    preds: List[int], M: int = 1, alpha=None,
+) -> Tuple[List[torch.Tensor], torch.Tensor]:
+    """Adjoint on all B*M objective rows, with ACT's negative bias convention."""
+    if len(preds) != 1:
+        raise ValueError("CONVTRANSPOSE2D expects one predecessor")
+    (_, h, w), (co, oh, ow) = _convtranspose2d_shapes(L)
+    if nu.ndim < 2 or nu.flatten(1).shape[1] != co * oh * ow:
+        raise ValueError("CONVTRANSPOSE2D objective width does not match output")
+    v = nu.reshape(nu.shape[0], co, oh, ow)
+    stride, padding, dilation, groups = _conv_args(L)
+    adjoint = F.conv2d(v, L.params["weight"], None, stride, padding, dilation, groups)
+    # PyTorch allows output_padding >= stride when dilation is larger.
+    # The last floor(output_padding / stride) windows then correspond to
+    # nonexistent input sites. Restrict the adjoint to the actual input grid.
+    adjoint = adjoint[:, :, :h, :w].flatten(1)
+    bias = L.params.get("bias")
+    contrib = nu.new_zeros(nu.shape[0]) if bias is None else -(v.sum((-1, -2)) @ bias)
+    return [adjoint], contrib
+
+
 # ---- MAXPOOL2D ----
 def forward_maxpool2d(
     L: Layer,
@@ -291,7 +343,8 @@ def _cache_box_matches(cached: Any, current: torch.Tensor) -> bool:
 
 
 _OUTPUT_BOUNDS_KINDS = frozenset(kind.value for kind in (
-    LayerKind.INPUT, LayerKind.INPUT_SPEC, LayerKind.CONV2D, LayerKind.DENSE, LayerKind.ADD,
+    LayerKind.INPUT, LayerKind.INPUT_SPEC, LayerKind.CONV2D, LayerKind.CONVTRANSPOSE2D,
+    LayerKind.DENSE, LayerKind.ADD,
     LayerKind.AVGPOOL2D, LayerKind.MAXPOOL2D, LayerKind.FLATTEN,
 ))
 """Layer kinds whose public bounds are the box their children read."""

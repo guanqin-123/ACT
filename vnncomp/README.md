@@ -218,3 +218,28 @@ This is the maintained support record, not a one-time PR report.
 5. When upstream fixes remove a limitation, update its row and evidence rather
    than leaving contradictory status notes. Preserve evidence scope when a test
    used an integration engine containing additional patches.
+
+## Optional vision root verification
+
+Pass `--vision-root` to use the real-arithmetic interval replay for the two
+pinned VNN-COMP 2026 ViT models. The network and property readers accept
+specific graph digests and one complete 32×32 RGB box with nine logit rivals.
+The flag is off by default. An unrecognized graph still uses the general
+pipeline. An unsupported property of a recognized graph fails closed.
+
+The replay works with binary64 interval enclosures under IEEE arithmetic,
+gradual underflow and conventional dot-product rounding bounds. It targets
+the real-valued mathematical graph with fixed ONNX constants. Each margin
+must have a checked lower bound strictly greater than 1e-5 within the deadline.
+The pinned VGG-16 specialization is diagnostic only. It returns UNKNOWN
+without an interval-checked certificate.
+
+Set `VIT_DIR` to the local `vit_2023` benchmark directory, then run this example from the verifier root.
+
+```bash
+python -m vnncomp.act_run_instance \
+  "$VIT_DIR/onnx/pgd_2_3_16.onnx" \
+  "$VIT_DIR/vnnlib/pgd_2_3_16_6910.vnnlib" \
+  /tmp/vit-6910.result 100 --vision-root --device cuda --dtype float64 \
+  --cuda-memory-mib 24576 --fuzzing-seconds 0
+```

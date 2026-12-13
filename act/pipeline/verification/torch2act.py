@@ -45,6 +45,7 @@
 #===---------------------------------------------------------------------===#
 
 from __future__ import annotations
+from bisect import bisect_left
 import logging
 import operator
 from typing import Any, ClassVar, cast
@@ -67,11 +68,13 @@ except (ImportError, RuntimeError):
 
 from act.back_end.core import Net, Layer
 from act.back_end.layer_schema import ACT_TO_TORCH, LayerKind
-from act.back_end.layer_util import create_layer
+from act.back_end.layer_util import (
+    AttentionLayout, COMPACT_ID_THRESHOLD, create_layer, VariableIds, VarIds,
+)
 from act.back_end.utils import avgpool2d_output_hw
 from act.pipeline.verification.utils import (
     _prod, _normalize_tuple, _normalize_axes, _reduce_output_shape,
-    _assert_dag, _assert_dataflow, _broadcast_constant, ONNX_HANDLERS,
+    _assert_dag, _assert_dataflow, _broadcast_constant, _ids_covered, _join_ids, ONNX_HANDLERS,
 )
 
 # Imports needed for main() test harness
@@ -123,11 +126,11 @@ class _LayerGraphBuilder:
         # Layer building state
         self.layers: list[Layer] = []
         self.next_var = 0
-        self.prev_out: list[int] = []
+        self.prev_out: VariableIds = []
         self.shape: tuple[int, ...] = input_shape
         
         # Graph tracking (populated by FX tracing)
-        self.node_outputs: dict[str, list[int]] = {}
+        self.node_outputs: dict[str, VariableIds] = {}
         self.node_shapes: dict[str, tuple[int, ...]] = {}
         self.node_to_layer_id: dict[str, int] = {}
         self.graph_edges: dict[str, list[str]] = {}
@@ -196,18 +199,18 @@ class _LayerGraphBuilder:
     # Helper Methods
     # -------------------------------------------------------------------------
     
-    def _alloc_ids(self, n: int) -> list[int]:
+    def _alloc_ids(self, n: int) -> VariableIds:
         """Allocate n consecutive variable IDs."""
-        ids = list(range(self.next_var, self.next_var + n))
+        ids = range(self.next_var, self.next_var + n)
         self.next_var += n
-        return ids
+        return VarIds((ids,)) if n >= COMPACT_ID_THRESHOLD else list(ids)
     
-    def _same_size_forward(self) -> list[int]:
+    def _same_size_forward(self) -> VariableIds:
         """Allocate same number of output vars as current prev_out."""
         return self._alloc_ids(len(self.prev_out))
     
     def _add_layer(self, kind: str, params: dict[str, Any],
-                   in_vars: list[int], out_vars: list[int]) -> int:
+                   in_vars: VariableIds, out_vars: VariableIds) -> int:
         """Add a layer and return its ID."""
         layer = create_layer(
             id=len(self.layers),
@@ -550,7 +553,8 @@ class _LayerGraphBuilder:
         hidden_size = int(input_shape[len(input_shape) - 1])
         num_heads = int(getattr(self_attn, "num_attention_heads", 1))
         head_dim = int(getattr(self_attn, "attention_head_size", hidden_size))
-        if num_heads <= 0 or head_dim <= 0 or num_heads * head_dim != hidden_size:
+        layout = AttentionLayout(seq_len, num_heads, head_dim)
+        if layout.width != hidden_size:
             raise ValueError(
                 f"Transformer attention dimensions require {num_heads} * {head_dim} == {hidden_size}."
             )
@@ -654,7 +658,7 @@ class _LayerGraphBuilder:
                             "w_src": prob_id,
                             "v_src": v_id,
                             "query_position": pos,
-                            "feature": head * head_dim + feature,
+                            "feature": layout.head_slice(head).start + feature,
                             "input_shape": (1, seq_len),
                             "output_shape": (1, 1),
                         },
@@ -736,23 +740,21 @@ class _LayerGraphBuilder:
     ) -> dict[str, Any]:
         weight = projection.weight.detach()
         bias = projection.bias.detach() if projection.bias is not None else None
+        seq_len = int(input_shape[-2]) if len(input_shape) >= 3 else 1
         if head is not None:
-            start = head * head_dim
-            stop = start + head_dim
-            if not 0 <= head < num_heads or stop > weight.shape[0]:
-                raise ValueError(
-                    f"Transformer projection head {head} is outside {num_heads} heads."
-                )
-            weight = weight[start:stop]
+            rows = AttentionLayout(seq_len, num_heads, head_dim).head_slice(head)
+            if rows.stop > weight.shape[0]:
+                raise ValueError(f"projection has too few rows for attention head {head}")
+            weight = weight[rows]
             if bias is not None:
-                bias = bias[start:stop]
+                bias = bias[rows]
         params: dict[str, Any] = {
             "role": role,
             "weight": weight,
             "hidden_size": int(projection.in_features),
             "num_heads": num_heads,
             "head_dim": head_dim,
-            "seq_len": int(input_shape[-2]) if len(input_shape) >= 3 else 1,
+            "seq_len": seq_len,
             "input_shape": input_shape,
             "output_shape": output_shape,
         }
@@ -1087,7 +1089,7 @@ class _LayerGraphBuilder:
         if not all(self.layers[lid].in_vars for lid in chain):
             return
         for prev, cur in zip(chain, chain[1:]):
-            if not set(self.layers[cur].in_vars) <= set(self.layers[prev].out_vars):
+            if not _ids_covered(self.layers[cur].in_vars, [self.layers[prev].out_vars]):
                 return
         self._node_first_layer_id[node_name] = first_layer_id
     
@@ -2115,13 +2117,9 @@ class _LayerGraphBuilder:
         if not inputs:
             return
         
-        all_vars = []
-        total_size = 0
-        for inp in inputs:
-            if inp.name in self.node_outputs:
-                vars_list = self.node_outputs[inp.name]
-                all_vars.extend(vars_list)
-                total_size += len(vars_list)
+        all_vars = _join_ids([self.node_outputs[inp.name] for inp in inputs
+                              if inp.name in self.node_outputs])
+        total_size = len(all_vars)
         
         if not all_vars:
             return
@@ -2365,7 +2363,7 @@ class TorchToACT:
 
         # State
         self.layers: list[Layer] = []
-        self.prev_out: list[int] = []
+        self.prev_out: VariableIds = []
         self.shape: tuple[int, ...] = tuple(int(s) for s in shape)
         self._body_shape: tuple[int, ...] = self.shape
         self._model_preds: dict[int, list[int]] = {}
@@ -2420,6 +2418,8 @@ class TorchToACT:
                 f"{B} lanes of {per_sample} model coordinates"
             )
         one_lane_vars = self.layers[0].out_vars[:per_sample]
+        if len(one_lane_vars) >= COMPACT_ID_THRESHOLD:
+            one_lane_vars = VarIds(VarIds.runs_of(one_lane_vars))
         self.layers[0].out_vars = one_lane_vars
         self.layers[0].params["batch_size"] = B
         for layer in self.layers[1:]:
@@ -2531,27 +2531,41 @@ class TorchToACT:
         # to INPUT_SPEC (latest-id producer), never INPUT id 0 -- the dual
         # backward harvests ν only at _find_input_layer_id==INPUT_SPEC, so
         # routing to INPUT would silently drop the term and yield an unsound bound.
-        producer: dict[int, int] = {}
-        for layer in self.layers:
-            for v in layer.out_vars:
-                if v not in producer or layer.id > producer[v]:
-                    producer[v] = layer.id
         multi_operand_kinds = {
             LayerKind.MUL.value, LayerKind.ADD.value,
             LayerKind.SUB.value, LayerKind.MATMUL.value,
             LayerKind.DIV.value,
         }
+        # Only the first ID of each operand is queried below. Keep the same
+        # latest-producer rule, without a dict entry per video activation.
+        requests = []
         for layer in self.layers:
             if layer.kind not in multi_operand_kinds:
                 continue
             x_vars = layer.params.get("x_vars")
             y_vars = layer.params.get("y_vars")
-            if not isinstance(x_vars, (list, tuple)) or not isinstance(y_vars, (list, tuple)):
+            if not isinstance(x_vars, (list, tuple, VarIds)) or not isinstance(y_vars, (list, tuple, VarIds)):
                 continue
             if not x_vars or not y_vars:
                 continue
-            px = producer.get(int(x_vars[0]))
-            py = producer.get(int(y_vars[0]))
+            requests.append((layer, int(x_vars[0]), int(y_vars[0])))
+        keys = {v for _, x, y in requests for v in (x, y)}
+        ordered = sorted(keys)
+        producer: dict[int, int] = {}
+        if keys:
+            for layer in self.layers:
+                ids = layer.out_vars
+                if isinstance(ids, VarIds):
+                    hits = (v for r in ids.runs for v in ordered[
+                        bisect_left(ordered, r.start):bisect_left(ordered, r.stop)])
+                else:
+                    hits = (v for v in ids if v in keys)
+                for v in hits:
+                    if v not in producer or layer.id > producer[v]:
+                        producer[v] = layer.id
+        for layer, x, y in requests:
+            px = producer.get(x)
+            py = producer.get(y)
             if px is None or py is None:
                 continue
             want = [px, py]

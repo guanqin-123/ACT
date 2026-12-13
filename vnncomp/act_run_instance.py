@@ -21,6 +21,8 @@ flow: onnx+vnnlib load, ACTFuzzer PGD pre-attack (FALSIFY), auto/escalation dual
 from __future__ import annotations
 
 import argparse
+import json
+import signal
 from dataclasses import replace
 import logging
 import os
@@ -34,6 +36,10 @@ from pathlib import Path
 # an editable install.
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
+
+_START = time.monotonic()
+if __name__ == "__main__" and hasattr(signal, "setitimer"):
+    signal.setitimer(signal.ITIMER_REAL, 99.8)
 
 import torch
 
@@ -54,8 +60,14 @@ def run_vnncomp_instance(args) -> None:
         log.warning("[env] WARNING: running on CPU - expect timeouts. torch cannot see a GPU; "
                     "check the NVIDIA driver (nvidia-smi must work).")
 
-    t0 = time.monotonic()
+    t0 = _START if __name__ == "__main__" else time.monotonic()
     initialize_device(args.device, args.dtype)
+    allocator_bytes = None
+    if args.device == "cuda":
+        from act.back_end.bab.frontier_memory import configure_cuda_allocator
+        allocator_bytes = configure_cuda_allocator(getattr(args, "cuda_memory_mib", None))
+        if allocator_bytes is not None:
+            log.info("[memory] CUDA allocator limit %.1f MiB", allocator_bytes / 2**20)
 
     from act.back_end.bab.bab import verify_bab_batched
     from act.back_end.verifier import verify_once
@@ -72,9 +84,31 @@ def run_vnncomp_instance(args) -> None:
     def remaining() -> float:
         return args.timeout - (time.monotonic() - t0) - args.margin
 
+    if getattr(args, "vision_root", False):
+        # Keep a fail-closed result even if the hard process timer interrupts
+        # the root check. Pinned graphs never fall back to an unchecked path.
+        write_vnncomp_result(args.output, "unknown")
+        from vnncomp.vision_root import try_vision_root
+        verdict = try_vision_root(args.onnx, args.vnnlib, args.device,
+                                  deadline=t0 + args.timeout - args.margin)
+        if not remaining() > 0:
+            log.info("[vision-root] budget expired")
+            return
+        if verdict is not None:
+            if verdict == "unsat":
+                write_vnncomp_result(args.output, "unsat")
+                if not remaining() > 0:
+                    write_vnncomp_result(args.output, "unknown")
+                    return
+            log.info("[vision-root] status=%s elapsed_s=%.4f", verdict, time.monotonic()-t0)
+            return
+        log.info("[vision-root] unrecognized graph, using the general pipeline")
+
     instance = load_vnncomp_instance(args.onnx, args.vnnlib, merge_relus=True)
     raw_model = instance.raw_model
     param = next(raw_model.parameters(), None)
+    if param is None:
+        param = next((b for b in raw_model.buffers() if b.is_floating_point()), None)
     io_decls = extract_vnnlib_2_io_decls(args.vnnlib)
 
     input_dim = int(instance.inputs[0].tensor.numel()) if instance.inputs else 0
@@ -103,25 +137,76 @@ def run_vnncomp_instance(args) -> None:
         spec = wrapped.input_spec.spec
         return spec.lb, spec.ub
 
-    def write_sat(x: torch.Tensor) -> None:
-        if io_decls is None:
-            raise RuntimeError(
-                f"Cannot write a counterexample because {args.vnnlib!r} has no VNNLIB 2.0 I/O declarations"
-            )
-        from vnncomp.witness_check import check_witness
+    def write_sat(x: torch.Tensor) -> bool:
+        from vnncomp.case_witness import prepare_case_witness
+        from vnncomp.onnx_replay import exact_assignment, inside_box, original_forward
+        from vnncomp.witness_check import check_witness, original_property
 
-        # Publish only a witness that, read back from the file, lies in the original box and
-        # violates the original property on the model converted directly from the ONNX file.
+        # Validation failures leave no publishable assignment. Keep the original
+        # ONNX result in the assignment even for lifted verification models.
         draft = Path(f"{args.output}.witness")
-        write_vnncomp_result(draft, "sat", x=x, y=raw_forward(x),
-                             in_decl=io_decls[0], out_decl=io_decls[1])
-        valid, details = check_witness(draft, Path(args.vnnlib), io_decls[0], io_decls[1], raw_forward)
-        log.info(f"[witness] valid={valid} {details}")
-        if valid:
-            os.replace(draft, args.output)
-        else:
+        write_vnncomp_result(args.output, "unknown")
+        try:
+            if io_decls is None:
+                from vnncomp.dense_witness import write_dense_witness
+                write_dense_witness(draft, args.onnx, args.vnnlib, x, input_dim, raw_forward)
+                log.info("[witness] valid=True dense multi-input")
+                log.info("[onnx-replay] valid=True dense multi-input")
+                os.replace(draft, args.output)
+                return True
+            spec = Path(args.vnnlib)
+            x, forward = prepare_case_witness(args.onnx, io_decls, x, input_dim, raw_forward)
+            prop = original_property(spec.read_text(), *io_decls)
+            x = inside_box(x, spec, io_decls, prop=prop)
+            onnx_forward = original_forward(args.onnx, io_decls) if forward is raw_forward else forward
+            exact_assignment(draft, io_decls, x, onnx_forward(x))
+            valid, details = check_witness(draft, spec, *io_decls, forward, prop=prop)
+            log.info(f"[witness] valid={valid} {details}")
+            if not valid:
+                return False
+            valid, details = check_witness(draft, spec, *io_decls, onnx_forward,
+                                           prop=prop, require_output_match=True)
+            log.info(f"[onnx-replay] valid={valid} {details}")
+            if valid:
+                os.replace(draft, args.output)
+            return valid
+        except Exception as exc:
+            log.info(f"[witness] valid=False {type(exc).__name__}: {exc}")
+            return False
+        finally:
             draft.unlink(missing_ok=True)
-            write_vnncomp_result(args.output, "unknown")
+
+    if (getattr(args, "quantized_box_recovery", False) and io_decls is None
+            and n_models == 1 and remaining() > 1.):
+        # Candidate-only heuristic. On any miss the original disjunct and
+        # the original box go through the ordinary verification pipeline.
+        from act.back_end.solver.quantized_box import local_objective, recover_boxes
+        from vnncomp.dense_witness import dense_predicate
+        began = time.monotonic()
+        try:
+            predicate = dense_predicate(args.vnnlib)
+            objective = None
+            if predicate is not None:
+                maximize, matches = predicate
+                lo, hi = (t.reshape(1, -1) for t in lane_box(wrapped_models[0]))
+                if lo.numel() == input_dim:
+                    objective = local_objective(raw_model, lo, hi, maximize)
+            if objective is not None:
+                log.info("[qdq-box] quantizers=%d center_pre_q=%.7g", objective.quantizers,
+                         objective.pre_quantization)
+                for idx, x in enumerate(recover_boxes(raw_model, lo, hi, objective, maximize)):
+                    if remaining() <= 1.:
+                        break
+                    value = raw_forward(x).item()
+                    log.info("[qdq-box] candidate=%d converted=%.9g", idx, value)
+                    if matches(value) and write_sat(x):
+                        log.info("[qdq-box] replayed elapsed_s=%.4f peak_cuda_bytes=%d",
+                                 time.monotonic()-began,
+                                 torch.cuda.max_memory_allocated() if args.device == "cuda" else 0)
+                        return
+            del objective
+        except (RuntimeError, ValueError, TypeError, ArithmeticError, NotImplementedError) as exc:
+            log.info("[qdq-box] recovery unavailable (%s)", exc)
 
     if args.fuzzing_seconds > 0 and remaining() > 1.0:
         per_model_fuzz = min(args.fuzzing_seconds, remaining() / n_models)
@@ -167,11 +252,35 @@ def run_vnncomp_instance(args) -> None:
             return min(remaining(), deadline - time.monotonic())
 
         def _verify(tier, budget):
+            if tier != "dual" and getattr(args, "quantized_affine", False):
+                from act.back_end.dual_tf.tf_smooth import quantize_affine
+                with quantize_affine():
+                    return _verify_tier(tier, budget)
+            return _verify_tier(tier, budget)
+
+        def _verify_tier(tier, budget):
             cfg, dual_cfg = build_vnncomp_bab_config(args.config, llm_backend=args.llm_backend, llm_model=args.llm_model,
                                                        llm_timeout=args.llm_timeout, solver_tier=tier)
+            for key in ("child_policy", "kfsb_top2", "kfsb_compact", "climb_probes", "climb_by_row",
+                        "multi_bounds", "multi_dual", "phase_cuts", "recover_witness", "profile_search",
+                        "phase_lp", "interval_root", "substitute", "screen_rows", "substitution_candidates",
+                        "column_cuts", "pattern_pivot", "climb_lift_rows", "shifted_cuts", "expand_cuts",
+                        "reuse_dual", "replay_prices", "bias_columns", "full_columns", "lane_columns"):
+                setattr(cfg, key, getattr(args, key))
+            if args.plain_root:
+                cfg.root_bounds_reuse = "plain"
             cfg.child_n_iters = args.child_n_iters
             cfg.root_warm_n_iters = args.root_warm_n_iters
             cfg.frontier_mem_safety = args.frontier_mem_safety
+            if allocator_bytes is not None:
+                # The floor of eight can exceed an entire device on large
+                # convolutional networks. One live lane must be admissible.
+                cfg.auto_batch_floor = 1
+                cfg.frontier_mem_safety = cfg.frontier_mem_safety or .8
+                refine_cap = max(1, allocator_bytes // (64 * 2**20))
+                cfg.intermediate_refine_max_tensor_mib = min(
+                    cfg.intermediate_refine_max_tensor_mib or refine_cap, refine_cap)
+
             if args.branching is not None:
                 cfg.branching_method = args.branching
             cfg.frontier_lane_window = args.frontier_lane_window
@@ -202,13 +311,48 @@ def run_vnncomp_instance(args) -> None:
                 cfg.intermediate_refine = "none"
                 cfg.frontier_cap = 0
             clear_violation_check_module_cache()
-            res = verify_bab_batched(net, solver_factory=TorchLPSolver, config=cfg,
-                                     max_batch_size=args.max_batch_size, time_budget_s=max(1.0, budget),
-                                     dual_config=dual_cfg)
+            res = None
+            screen_stats = {}
+            if args.column_cuts and cfg.climb_by_row:
+                cfg.climb_theta = .85
+            if args.fast_root and not low_dim and tier == "dual_alpha_eta" and budget_left() > 3.:
+                # The cheap pass proves the entire property or gives it back
+                # untouched. Both passes share this instance's monotonic clock.
+                quick = replace(cfg, intermediate_refine_iters=0, phase_lp=False,
+                                recover_witness=False, root_screen_only=True, column_cuts=False, climb_lift_rows=False,
+                                shifted_cuts=False, expand_cuts=False, reuse_dual=False, replay_prices=False,
+                                bias_columns=False, full_columns=False, lane_columns=False,
+                                substitution_candidates=128, max_nodes=min(cfg.max_nodes, 512),
+                                presolve_time_fraction=0.)
+                began = time.monotonic()
+                res = verify_bab_batched(net, solver_factory=TorchLPSolver, config=quick,
+                                         max_batch_size=args.max_batch_size,
+                                         time_budget_s=max(0., min(budget_left(), budget, 15.)),
+                                         dual_config=dual_cfg)
+                screen_stats = dict(quick_nodes=res.metadata.get("nodes", 0),
+                                    quick_s=round(time.monotonic() - began, 4))
+                log.info("[root-screen] status=%s elapsed_s=%.4f nodes=%s", res.status.name,
+                         time.monotonic()-began, res.metadata.get("nodes"))
+                if res.status not in (VerifyStatus.CERTIFIED, VerifyStatus.FALSIFIED) and budget_left() > .5:
+                    res = None
+                    budget = max(0., min(budget_left(), budget - (time.monotonic()-began)))
+                    clear_violation_check_module_cache()
+            if res is None:
+                res = verify_bab_batched(net, solver_factory=TorchLPSolver, config=cfg,
+                                         max_batch_size=args.max_batch_size, time_budget_s=max(0., budget),
+                                         dual_config=dual_cfg)
+            if args.device == "cuda":
+                res.metadata.setdefault("peak_cuda_allocated_bytes", torch.cuda.max_memory_allocated())
             summary = {key: res.metadata[key] for key in (
-                "nodes", "resolved_by", "reason", "max_wave_lanes", "multi_split_k_used",
+                "nodes", "substitution_nodes", "resolved_by", "reason", "max_wave_lanes", "multi_split_k_used",
                 "peak_cuda_allocated_bytes", "oom_failures", "oom_retries",
+                "column_pruned", "reserve_nodes", "reserve_pruned", "saved_bounds",
+                "projected_out", "reused_rows", "warm_nodes", "expanded_rows", "substitution_s",
+                "lane_nodes", "lane_pruned",
             ) if key in res.metadata}
+            summary.update(screen_stats)
+            if args.profile_search:
+                log.info("[profile-json] " + json.dumps(res.metadata, default=str))
             log.info(f"[bab] tier={tier} status={res.status.name} {summary}")
             return res
 
@@ -257,6 +401,41 @@ def main() -> int:
     ap.add_argument("output")
     ap.add_argument("timeout", type=float)
     ap.add_argument("--config", default="gain", choices=["fsb", "babsr", "gain", "gain+llm", *VNNCOMP_CLIMB_PRESETS])
+    ap.add_argument("--substitution-candidates", type=int, default=128,
+                    help="maximum number of preactivation rows in the substitution basis")
+    ap.add_argument("--child-policy", choices=["full", "shared", "adaptive"], default="full")
+    for option, description in {
+        "kfsb-top2": "probe two distinct candidates",
+        "kfsb-compact": "reuse shared intervals during probes",
+        "climb-probes": "apply certified phase exclusions from kFSB to the same parent's children",
+        "climb-by-row": "isolate CLIMB libraries by original output row",
+        "phase-cuts": "propagate certified two- and three-neuron implications",
+        "multi-bounds": "project cached joint supports onto child intervals",
+        "multi-dual": "add sparse joint ReLU cuts to the optimized dual",
+        "plain-root": "reuse root bounds without split refresh",
+        "screen-rows": "optimize only rows unresolved by the initial fixed dual pass",
+        "interval-root": "seed backward refinement from cheap interval bounds",
+        "substitute": "try affine residual substitution for open root rows",
+        "phase-lp": "recover primal candidates from fixed ReLU patterns before root refinement",
+        "pattern-pivot": "try nearby activation patterns after a near-tie in the root LP",
+        "fast-root": "try fixed-slope intermediate bounds before full refinement",
+        "climb-lift-rows": "replay partial activation proofs before bounding new children",
+        "shifted-cuts": "share dual slack with unbranched preactivations",
+        "expand-cuts": "widen the residual basis when a short first pass cannot close a row",
+        "replay-prices": "inherit column price proposals with fresh child support checks",
+        "bias-columns": "prioritize negative residual coefficients when expanding column cuts",
+        "lane-columns": "split and replay residual columns independently in each live domain",
+        "full-columns": "expand replay to all residual columns within the matrix budget",
+        "reuse-dual": "start from projected sign tables and replay inherited column prices",
+        "column-cuts": "allocate objective slack to correlated residual bounds",
+        "quantized-affine": "propagate affine supports through quantizers on the iterative dual tier",
+        "vision-root": "use certificate-gated root checks on pinned ViTs and diagnostic bounds on VGG16",
+        "quantized-box-recovery": "propose candidates from a local affine model of scalar Q/DQ networks",
+        "recover-witness": "recover feasible witnesses from dual iterates",
+        "profile-search": "emit component timings and root rows",
+        "onnx-replay": "compatibility flag, strict CPU ONNX replay is always enabled",
+    }.items():
+        ap.add_argument("--" + option, action="store_true", help=description)
     ap.add_argument("--branching", choices=["kfsb"], help="Override the preset's branching method")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                     choices=["cpu", "cuda"])
@@ -272,7 +451,7 @@ def main() -> int:
     ap.add_argument("--max-batch-size", default="auto",
                     help="int or 'auto' (net/GPU-aware, avoids OOM)")
     ap.add_argument("--margin", type=float, default=5.0,
-                    help="seconds reserved before the harness kill (timeout+60)")
+                    help="seconds reserved inside the process budget")
     ap.add_argument("--llm-backend", default="openrouter")
     ap.add_argument("--llm-model", default="google/gemini-2.5-flash-lite")
     ap.add_argument("--llm-timeout", type=float, default=30.0,
@@ -280,6 +459,8 @@ def main() -> int:
     ap.add_argument("--solver-tier", default="auto",
                     choices=["auto", "lp", "dual", "dual_alpha", "dual_alpha_eta"],
                     help="'auto' = cheap one-shot 'dual' bound, then escalate to 'dual_alpha_eta'")
+    ap.add_argument("--cuda-memory-mib", type=int, default=None,
+                    help="PyTorch allocator ceiling in MiB. Default reserves half of shared memory on GB10")
     ap.add_argument("--frontier-mem-safety", type=float, default=0.0,
                     help="CUDA memory fraction for the BaB memory planner, which sizes K from "
                          "measured per-lane bytes and halves K after an OOM; 0 disables it")
@@ -320,8 +501,10 @@ def main() -> int:
                          "input-domain splitting with full per-node bound recomputation "
                          "(the ACAS Xu regime); 0 disables the profile")
     args = ap.parse_args()
-    if args.timeout <= 0:
-        ap.error("timeout must be greater than zero")
+    if not 0 < args.timeout <= 100:
+        ap.error("timeout must be in (0, 100] seconds")
+    if __name__ == "__main__" and hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, max(.001, args.timeout - (time.monotonic() - _START) - .2))
     if args.attack_steps <= 0 or args.attack_restarts < 0:
         ap.error("--attack-steps must be positive and --attack-restarts non-negative")
     if args.margin < 0:

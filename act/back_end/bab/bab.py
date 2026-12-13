@@ -36,6 +36,7 @@ from act.config.config import (
     VALID_BOUNDINGS,
     VALID_SOLVER_TIERS,
 )
+from act.back_end.bab.child_policy import ChildPolicy
 from act.back_end.bab.node import (
     _shared_box,
     slice_bounds_dict,
@@ -93,6 +94,7 @@ from act.util.counterexample import validate_counterexamples
 from act.back_end.solver.solver_base import Solver, SolveStatus
 from act.back_end.solver.solver_dual import (
     DualBatchResult,
+    _variable_index,
     RelationTerm,
     DualSolver,
     _alpha_tree_select_spec_rows,
@@ -104,7 +106,7 @@ from act.back_end.solver.solver_dual import (
 from act.back_end.verifier import (
     gather_input_spec_layers,
     get_assert_layer,
-    get_input_ids,
+    find_entry_layer_id,
     seed_from_input_specs,
     setup_and_solve_batch,
 )
@@ -173,6 +175,12 @@ def _build_bounding(
 def _net_bound_elements(net: Net) -> int:
     """Total bound-carrying variables; a proxy for per-lane memory cost."""
     return sum(len(l.out_vars) for l in net.layers if l.out_vars)
+
+
+def _gain_probe_count(parents: int, capacity: int) -> int:
+    """A measured comparison needs both children of at least two choices."""
+    candidates = min(3, capacity // (2 * max(1, parents)))
+    return candidates if candidates >= 2 else 0
 
 
 def _select_spec_rows(
@@ -275,6 +283,9 @@ def _solve_dual_batch(
     memory_planner: Optional[FrontierMemoryPlanner] = None,
     climb_metrics: Optional[ClimbMetrics] = None,
     relations: Optional[RelationTerm] = None,
+    fixed_slopes=None,
+    phase_cache=None,
+    retain_root_alpha: bool = False,
 ) -> DualBatchResult:
     """Prepare BaB-specific bounds/state policy, then call ``DualSolver``.
 
@@ -368,6 +379,8 @@ def _solve_dual_batch(
     if base_reference_bounds is None:
         base_reference_bounds = bounds_dict
 
+    if phase_cache is not None:
+        bounds_dict = phase_cache.tighten(bounds_dict, batch.split_signs)
     out_kind = assert_layer.params["kind"]
     if not isinstance(out_kind, str):
         raise TypeError(
@@ -441,6 +454,9 @@ def _solve_dual_batch(
         out_spec,
         optimize=optimize,
         dual_config=capped_dual_config,
+        recover_witness=config.recover_witness,
+        fixed_slopes=fixed_slopes,
+        screen_rows=config.screen_rows and not is_child_batch,
         input_shape=tuple(batched_bounds.lb.shape[1:]),
         keep_rows=keep_rows,
         split_signs=batch.split_signs if eta_enabled else None,
@@ -493,7 +509,11 @@ def _solve_dual_batch(
         ):
             batch.incremental_alpha = batch.incremental_eta = batch.incremental_lambda = None
             batch.warm_state_present.fill_(False)
-            result = replace(result, alpha_state=None, eta_state=None, lambda_state=None)
+            # The presolve has one read-only consumer per query, independent
+            # of the optimizer state carried through the frontier. Dropping
+            # lane state must not replace its optimized slopes by chords.
+            result = replace(result, alpha_state=result.alpha_state if retain_root_alpha else None,
+                             eta_state=None, lambda_state=None)
             if memory_planner is not None:
                 memory_planner.warm_drop_count += 1
     return result
@@ -602,7 +622,7 @@ def verify_bab_batched(
             from GPU memory; ``config.auto_batch_cap`` on CPU). There is no
             implicit default: callers pass the central
             ``BackendConfig.bab_max_batch_size`` or an explicit value.
-        time_budget_s: wall-clock budget (default 300 s).
+        time_budget_s: wall-clock budget (default 100 s).
         trace: if a list is supplied, one dict per iteration is appended with
             keys iter, K, pool_before, pool_after, pruned_unsat, branched,
             falsified_lane, max_depth, spec_rows_kept, elapsed_s.
@@ -618,10 +638,10 @@ def verify_bab_batched(
     # Fields may have been changed since construction: refuse unsound combinations here too.
     config.validate()
     progress_emitter = BaBProgressEmitter(on_progress) if (on_progress is not None or _gui.enabled) else None
-    budget_s = time_budget_s if time_budget_s is not None else 300.0
-    if not math.isfinite(budget_s) or budget_s < 0.0:
+    budget_s = time_budget_s if time_budget_s is not None else 100.0
+    if not 0.0 <= budget_s <= 100.0:
         raise ValueError(
-            f"time_budget_s must be finite and non-negative, got {budget_s}"
+            f"time_budget_s must be in [0, 100], got {budget_s}"
         )
     presolve_budget_s = (
         config.presolve_time_fraction * budget_s
@@ -661,7 +681,9 @@ def verify_bab_batched(
         case "fsb":
             fsb_dual_solver = DualSolver()
         case "kfsb":
-            probe_policy = ProbePolicy(config.kfsb_candidates, config.kfsb_reduceop)
+            probe_policy = ProbePolicy(config.kfsb_candidates, config.kfsb_reduceop,
+                                       top2=config.kfsb_top2, compact=config.kfsb_compact,
+                                       learn=config.climb_probes)
     # "gain" measures child bounds directly; its fallback (when no measured
     # decision is available) is BaBSR — it reuses the dual ν scores and
     # degrades to width-based only when ν/bounds are absent, which is strictly
@@ -692,10 +714,35 @@ def verify_bab_batched(
     planner: Optional[FrontierMemoryPlanner] = None
     slab_pool: SlabTopKBounding | None = None
 
+    policy = ChildPolicy(config.child_policy)
+    substitution_nodes = 0
+    cut_stats = {}
+    row_climb = None
+    if config.climb_by_row:
+        from act.back_end.bab.row_climb import RowClimb
+        row_climb = RowClimb(config, net, assert_layer.params["kind"], dual_config)
+    probes = dict(probe_proofs=0, probe_pruned=0, probe_forced=0)
+    profile = dict(bound_s=0., branch_s=0., core_s=0., bounded=0, pruned=0, history=[])
+
     def _branching_metadata() -> Dict[str, Any]:
         _assert_multi_split_invariants(multi_split_stats)
         meta: Dict[str, Any] = dict(multi_split_stats)
         meta.update(terminal_stats)
+        if config.profile_search:
+            meta["search_profile"] = profile
+        if config.substitute:
+            meta["substitution_nodes"] = substitution_nodes
+            meta.update(cut_stats)
+        if config.child_policy != "full":
+            meta["child_lanes"] = policy.lanes
+        if config.climb_probes:
+            meta.update(probes)
+        if row_climb is not None:
+            meta.update(row_climb.metadata())
+        if config.multi_dual:
+            meta["multi_dual_rows"] = relations.count if relations else 0
+        if phase_cuts is not None:
+            meta.update(phase_cuts.metadata())
         if planner is not None:
             meta.update(planner.metadata())
         if slab_pool is not None:
@@ -703,6 +750,7 @@ def verify_bab_batched(
         meta.update(
             any_dropped_max_depth=any_dropped_max_depth,
             dropped_max_depth_nodes=dropped_max_depth_nodes,
+            unsplittable_inputs=unsplittable_inputs,
             dropped_frontier_cap_nodes=dropped_frontier_cap_nodes,
             any_retired_no_relu_candidate=any_retired_no_relu_candidate,
             any_retired_terminal=any_retired_terminal,
@@ -782,6 +830,7 @@ def verify_bab_batched(
         root_bounds.lb.device, config.frontier_mem_safety, config.frontier_offload,
         4 * max(1, _net_bound_elements(net)) * 256, config.frontier_lane_window,
     )
+    planner.calibrate_initial_lane(pool)
     if auto_batch and root_bounds.lb.device.type == "cuda":
         effective_batch = auto_initial_batch(
             _net_bound_elements(net), config,
@@ -798,7 +847,8 @@ def verify_bab_batched(
     input_shape: tuple[int, ...] = tuple(root_bounds.lb.shape[1:])
 
     per_lane_dim = int(root_bounds.lb[0].numel())
-    n_input_vars = len(get_input_ids(net))
+    input_ids = net.by_id[find_entry_layer_id(net)].out_vars
+    n_input_vars = len(input_ids)
     if n_input_vars != per_lane_dim:
         raise ValueError(
             f"verify_bab_batched: INPUT layer declares {n_input_vars} variables "
@@ -806,6 +856,33 @@ def verify_bab_batched(
             f"converted with a batched input shape (B baked into INPUT vars); "
             f"synthesize per-instance (B=1) models before BaB."
         )
+
+    if config.phase_lp and _remaining() > 0.:
+        from act.back_end.solver.phase_lp import recover_root
+        start_lp = _monotonic()
+        lp_stats = {}
+        witness = recover_root(net, root_bounds, assert_layer, start_lp + min(18., _remaining()), lp_stats)
+        method = "phase_lp"
+        # Candidate LPs never contract the proof domain. When the fixed pattern
+        # stalls close to a tie, let selected ReLUs change phase in a new LP.
+        if (witness is None and config.pattern_pivot and _remaining() > .25
+                and min(lp_stats.get("margins", ()) or [float("inf")]) <= .02):
+            from act.back_end.solver.pattern_pivot import recover_pattern
+            pivot_stats = {}
+            witness = recover_pattern(net, root_bounds, assert_layer,
+                                      _monotonic() + min(17., _remaining()), pivot_stats,
+                                      limit=352, branches=18)
+            lp_stats["pattern"] = pivot_stats
+            method = "pattern_pivot"
+        lp_stats["elapsed_s"] = _monotonic() - start_lp
+        profile["phase_lp"] = lp_stats
+        if witness is not None and _remaining() > 0.:
+            if progress_emitter is not None:
+                progress_emitter.finish_terminal(wave=0, status=VerifyStatus.FALSIFIED.name,
+                    reason=method, frontier_size=0, node_id=None, parent_id=-1, depth=0)
+            return VerifyResult(VerifyStatus.FALSIFIED, counterexample=witness.detach().cpu(),
+                                metadata={"nodes": 1, "iterations": 0, "resolved_by": method,
+                                          **({"search_profile": profile} if config.profile_search else {})})
 
     root_batch = SubproblemBatch.from_bounds(root_bounds)
     if root_batch.batch_size == 1 and _neuron_branching_supported(config):
@@ -838,12 +915,12 @@ def verify_bab_batched(
     if presolve_tier in ("dual", "dual_alpha", "dual_alpha_eta") and (
         reuse_mode != "none" or refine_mode != "none"
     ):
-        root_fwd, _, _ = compute_forward_bounds(
-            net,
-            root_bounds.lb,
-            root_bounds.ub,
-            forward_lin_max_perturbed=dual_config.forward_lin_max_perturbed,
-        )
+        from act.back_end.dual_tf.tf_forward import interval_seed
+        with interval_seed() if config.interval_root else nullcontext():
+            root_fwd, _, _ = compute_forward_bounds(
+                net, root_bounds.lb, root_bounds.ub,
+                forward_lin_max_perturbed=dual_config.forward_lin_max_perturbed,
+            )
         if refine_mode != "none":
             root_fwd = DualSolver().refine_intermediate_bounds(
                 net,
@@ -888,6 +965,7 @@ def verify_bab_batched(
                 time_cap=_root_time_cap(),
                 climb_metrics=climb.metrics if climb is not None else None,
                 relations=relations,
+                retain_root_alpha=config.substitute or config.child_policy != "full",
             )
         except TimeoutError:
             presolve = None
@@ -904,6 +982,14 @@ def verify_bab_batched(
                 torch.maximum(presolve.margins.abs(), presolve.thresholds.abs()),
             ).any(dim=0)
             total_rows = int(unproven.numel())
+            if config.profile_search:
+                profile.update(root_elapsed_s=_elapsed(), root_open_rows=torch.where(unproven)[0].tolist(),
+                               root_thresholds=presolve.thresholds.tolist(), root_slack=presolve_slack.tolist())
+            policy.seed(presolve.alpha_state)
+            if config.profile_search:
+                profile.update(root_alpha_layers=len(presolve.alpha_state or {}),
+                               root_warm_retained=root_batch.incremental_alpha is not None,
+                               policy_alpha_layers=len(policy.root))
             if not bool(unproven.any().item()):
                 if progress_emitter is not None:
                     progress_emitter.finish_terminal(
@@ -921,11 +1007,79 @@ def verify_bab_batched(
                         "spec_rows_total": total_rows,
                         "spec_rows_kept": 0,
                         "resolved_by": "root_presolve",
+                        **({"search_profile": profile} if config.profile_search else {}),
                         **(climb.metadata() if climb is not None else {}),
                         **(_climb_storage_metadata() if climb is not None else {}),
                     },
                 )
             keep = torch.where(unproven)[0]
+            # Row compaction or presplitting may discard the entire root
+            # solution. Check concrete inputs before either transformation.
+            if (config.recover_witness and presolve.witness_input is not None
+                    and SolveStatus.SAT in presolve.solution.statuses and _remaining() > 0.0):
+                valid = validate_counterexamples(
+                    net, presolve.witness_input, tolerance=0.0,
+                ).tolist()
+                for lane, status in enumerate(presolve.solution.statuses):
+                    if status != SolveStatus.SAT or not valid[lane]:
+                        continue
+                    if progress_emitter is not None:
+                        progress_emitter.finish_terminal(
+                            wave=0, status=VerifyStatus.FALSIFIED.name,
+                            reason="root_witness", frontier_size=0,
+                            node_id=int(root_batch.node_id[lane]) if root_batch.node_id is not None else None,
+                            parent_id=-1, depth=0,
+                        )
+                    return VerifyResult(
+                        VerifyStatus.FALSIFIED,
+                        counterexample=presolve.witness_input[lane].detach().cpu().clone(),
+                        metadata={
+                            "nodes": root_batch.batch_size, "iterations": 0, "lane": lane,
+                            "pool_remaining": 0, "resolved_by": "root_witness",
+                            **({"search_profile": profile} if config.profile_search else {}),
+                            "spec_rows_total": total_rows, "spec_rows_kept": int(keep.numel()),
+                            "root_elapsed_s": _elapsed(),
+                            **(climb.metadata() if climb is not None else {}),
+                            **(_climb_storage_metadata() if climb is not None else {}),
+                        },
+                    )
+            if (config.substitute and node_root_fwd is not None and _remaining() > 0
+                    and assert_layer.params["kind"] == OutKind.TOP1_ROBUST):
+                from act.back_end.bab.substitution import prove_rows
+                lift = (row_climb if config.climb_lift_rows and config.spec_row_lanes
+                        and config.column_cuts else None)
+                keep, reports = prove_rows(
+                    net, node_root_fwd, presolve, keep, _monotonic() + (.93 if config.expand_cuts else .8) * _remaining(),
+                    min(config.max_nodes, 1_500_000), config.profile_search, config.substitution_candidates,
+                    column_cuts=config.column_cuts, row_climb=lift, shifted=config.shifted_cuts,
+                    expand=config.expand_cuts, reuse=config.reuse_dual, replay=config.replay_prices,
+                    bias_columns=config.bias_columns, full_columns=config.full_columns,
+                    lane_columns=config.lane_columns,
+                )
+                substitution_nodes = sum(r.get("nodes", 0) for r in reports)
+                profile["substitution"] = reports
+                if config.expand_cuts:
+                    waves = [r for entry in reports for r in
+                             (entry, entry.get("first_pass", {}), entry.get("screen", {}))]
+                    cut_stats = {k: sum(r.get(k, 0) for r in waves) for k in
+                                 ("column_pruned", "reserve_nodes", "reserve_pruned",
+                                  "saved_bounds", "projected_out", "warm_nodes", "reused_rows",
+                                  "lane_nodes", "lane_pruned")}
+                    cut_stats["expanded_rows"] = sum("first_pass" in r for r in reports)
+                    cut_stats["substitution_s"] = round(sum(
+                        r.get("build_s", 0.) + r.get("elapsed_s", 0.) for r in reports), 4)
+                if keep.numel() == 0:
+                    if progress_emitter is not None:
+                        progress_emitter.finish_terminal(
+                            wave=0, status=VerifyStatus.CERTIFIED.name, reason="substitution",
+                            frontier_size=0, node_id=None, parent_id=-1, depth=0,
+                        )
+                    return VerifyResult(VerifyStatus.CERTIFIED, metadata={
+                        "nodes": substitution_nodes, "substitution_nodes": substitution_nodes, **cut_stats,
+                        "spec_rows_total": total_rows, "spec_rows_kept": 0, "pool_remaining": 0,
+                        "iterations": 0, "resolved_by": "substitution",
+                        **({"search_profile": profile} if config.profile_search else {}),
+                    })
             if int(keep.numel()) < total_rows:
                 spec_keep_rows = keep
                 root_batch.incremental_alpha = _alpha_tree_select_spec_rows(
@@ -979,6 +1133,25 @@ def verify_bab_batched(
                 root_batch = presplit
                 node_counter += root_batch.batch_size
 
+    if config.root_screen_only:
+        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+            "nodes": substitution_nodes, "reason": "incomplete_root_screen",
+            **({"search_profile": profile} if config.profile_search else {}),
+        })
+    phase_cuts = None
+    if (config.phase_cuts or config.multi_bounds or config.multi_dual) and presolve is not None and node_root_fwd is not None:
+        from act.back_end.bab.phase_cuts import find_phase_cuts
+
+        phase_cuts = find_phase_cuts(
+            net, node_root_fwd, presolve.neuron_sensitivities() or {}, spec_keep_rows,
+            dual_config, cap=config.climb_relation_pairs_cap,
+            max_tensor_mib=config.intermediate_refine_max_tensor_mib, time_cap=_root_time_cap(),
+        )
+
+        if config.multi_dual:
+            from act.back_end.bab.multi_neuron import compile_term
+            relations = compile_term(phase_cuts.support, node_root_fwd)
+
     # A completed root solve can replace a second solve after its optimization
     # window expires, but only while its spec axis and lane domain still match.
     if spec_keep_rows is not None or bool((root_batch.depths > 0).any().item()):
@@ -1027,7 +1200,7 @@ def verify_bab_batched(
             any_dropped_frontier_cap = True
 
     start = run_started
-    processed = 0
+    processed = substitution_nodes
     iteration = 0
 
     def _trace_row(
@@ -1088,6 +1261,7 @@ def verify_bab_batched(
     any_oom_exhausted = False
     pending_oom_nodes = 0
     dropped_max_depth_nodes = 0
+    unsplittable_inputs = 0
     pending_children: List[SubproblemBatch] = []
     pending_phases: PackedPhases | None = None
     pending_phase_owner: TensorFrontier | None = None
@@ -1100,6 +1274,13 @@ def verify_bab_batched(
         """Share provenance, frontier caps and CLIMB accounting for every split."""
         nonlocal node_counter, any_dropped_frontier_cap, dropped_frontier_cap_nodes
         nonlocal pending_phases, pending_phase_owner
+        if row_climb is not None and config.climb_lift_rows and phases is None:
+            start_core = _monotonic()
+            children, parent_index = row_climb.before_push(children, parent_index)
+            if config.profile_search:
+                profile["core_s"] += _monotonic() - start_core
+            if not len(parent_index):
+                return
         if provenance:
             assert parents.node_id is not None
             children.parent_id = parents.node_id.index_select(
@@ -1165,7 +1346,7 @@ def verify_bab_batched(
     def _recover_wave() -> bool:
         """Restore uncommitted domains after the failed traceback is released."""
         nonlocal any_dropped_max_depth, any_oom_exhausted, any_retired_no_relu_candidate, any_retired_terminal
-        nonlocal checkpoint_tensors, climb_checkpoint, dropped_max_depth_nodes, effective_batch
+        nonlocal checkpoint_tensors, climb_checkpoint, dropped_max_depth_nodes, effective_batch, unsplittable_inputs
         nonlocal frontier_checkpoint, node_counter, original_batch, pending_oom_nodes
         nonlocal processed
         restored = original_batch is None
@@ -1182,7 +1363,7 @@ def verify_bab_batched(
             # and valid learned cores even when the main wave retries.
             node_counter = counter_before
             (any_dropped_max_depth, any_retired_no_relu_candidate,
-             any_retired_terminal, dropped_max_depth_nodes) = retirement_before
+             any_retired_terminal, dropped_max_depth_nodes, unsplittable_inputs) = retirement_before
             terminal_calls = {
                 key: terminal_stats[key]
                 for key in ("terminal_lp_calls", "terminal_lp_lanes")
@@ -1273,9 +1454,9 @@ def verify_bab_batched(
             progress_emitter.begin_wave()
         # Optimizer output may mutate warm state, never domain geometry.
         counter_before: int = node_counter
-        retirement_before: tuple[bool, bool, bool, int] = (
+        retirement_before: tuple[bool, bool, bool, int, int] = (
             any_dropped_max_depth, any_retired_no_relu_candidate,
-            any_retired_terminal, dropped_max_depth_nodes,
+            any_retired_terminal, dropped_max_depth_nodes, unsplittable_inputs,
         )
         terminal_before: Dict[str, Any] = dict(terminal_stats) if planner.active else {}
         if planner.active and terminal_stats:
@@ -1343,6 +1524,10 @@ def verify_bab_batched(
             k_actual = original_batch.batch_size
             batch_max_depth = int(original_batch.depths.max().item()) if trace is not None else 0
             batch = original_batch.to(root_bounds.lb.device) if planner.active else original_batch
+            if phase_cuts is not None and config.phase_cuts:
+                batch = phase_cuts.apply(batch)
+            bound_start = _monotonic() if config.profile_search else 0.
+            stage = None
             if climb is not None:
                 climb.after_pop(len(pool) + k_actual + (wave_blocks.held_rows if wave_blocks is not None else 0))
 
@@ -1369,6 +1554,17 @@ def verify_bab_batched(
             elif solver_tier in ("dual", "dual_alpha", "dual_alpha_eta"):
                 has_root = bool((batch.depths == 0).any().item())
                 optimize = solver_tier != "dual"
+                wave_config, fixed = config, None
+                if not has_root and policy.root and batch.split_signs and neuron_branching_supported:
+                    # At the narrow top of the tree, favour precision over
+                    # sharing. Weak early splits multiply the entire frontier.
+                    stage = "full" if config.child_policy == "adaptive" and k_actual < 16 else policy.stage
+                    if stage == "shared":
+                        fixed = policy.slopes(batch.spec_rows if batch.spec_rows is not None else spec_keep_rows,
+                                              k_actual)
+                    elif stage == "eta":
+                        wave_config = replace(config, eta_only_children=True,
+                                              child_n_iters=min(2, config.child_n_iters or dual_config.n_iters))
                 if has_root and presolve is not None and _root_time_cap() <= 0.0:
                     dual_solve_result = presolve
                 else:
@@ -1388,8 +1584,10 @@ def verify_bab_batched(
                                 batched_bounds=batched_bounds,
                                 k_actual=k_actual,
                                 batch=batch,
-                                config=config,
+                                config=wave_config,
                                 dual_config=dual_config,
+                                fixed_slopes=fixed,
+                                phase_cache=phase_cuts if config.multi_bounds else None,
                                 optimize=optimize,
                                 keep_rows=spec_keep_rows,
                                 root_bounds_dict=node_root_fwd,
@@ -1423,6 +1621,12 @@ def verify_bab_batched(
                 climb.after_main_bound(k_actual)
 
             n_unsat = sum(1 for s in solution.statuses if s == SolveStatus.UNSAT)
+            if stage is not None:
+                policy.observe(stage, k_actual, n_unsat)
+            if config.profile_search:
+                profile["bound_s"] += _monotonic() - bound_start
+                profile["bounded"] += k_actual
+                profile["pruned"] += n_unsat
             branched_lanes = 0
             node_lower_bound = (-solution.max_viol).detach()
             if batch.lower_bound is not None:
@@ -1438,15 +1642,13 @@ def verify_bab_batched(
                 i for i, s in enumerate(solution.statuses) if s == SolveStatus.SAT
             ]
             if sat_lane_idx:
-                input_ids = get_input_ids(net)
-                input_index = torch.tensor(
-                    input_ids, device=solution.x.device, dtype=torch.long,
-                )
+                input_index = _variable_index(input_ids, solution.x.device)
                 sat_idx_t = torch.tensor(
                     sat_lane_idx, device=solution.x.device, dtype=torch.long,
                 )
-                x_full = solution.x.index_select(0, sat_idx_t)
-                x_input_flat = x_full.index_select(1, input_index)
+                # Select lanes and input coordinates together. The intermediate
+                # variables can be hundreds of times wider than the inputs.
+                x_input_flat = solution.x[sat_idx_t[:, None], input_index[None, :]]
                 x_input_shaped = (
                     x_input_flat.reshape(len(sat_lane_idx), *input_shape)
                     if input_shape
@@ -1504,11 +1706,23 @@ def verify_bab_batched(
                     _remaining, min(effective_batch, config.max_nodes - processed - k_actual),
                 )
 
+            if row_climb is not None and dual_solve_result is not None and _remaining() > 0:
+                core_start = _monotonic()
+                row_climb.learn(batch, dual_solve_result)
+                if config.profile_search:
+                    profile["core_s"] += _monotonic() - core_start
+
             if int(unresolved_idx.numel()) > 0:
                 unresolved = batch.select(unresolved_idx)
                 unresolved.lower_bound = node_lower_bound.index_select(
                     0, unresolved_idx.to(node_lower_bound.device)
                 )
+                if row_climb is not None and dual_solve_result is not None:
+                    core_start = _monotonic()
+                    unresolved, kept = row_climb.restrict(unresolved)
+                    unresolved_idx = unresolved_idx.index_select(0, kept)
+                    if config.profile_search:
+                        profile["core_s"] += _monotonic() - core_start
                 if climb is not None:
                     if planner.active:
                         memory_checkpoint = planner.offloaded, planner.evicted_nodes
@@ -1638,8 +1852,24 @@ def verify_bab_batched(
                         progress_emitter.mark_outcome(
                             unresolved.select(torch.where(~branch_mask)[0]), "retired_max_depth",
                         )
+                width_scores = None
+                if config.branching_method == "width" and not neuron_branching_supported:
+                    width_scores = brancher.compute_scores(unresolved, net)
+                    assert isinstance(width_scores, torch.Tensor)
+                    blocked = branch_mask & ~torch.isfinite(width_scores).any(dim=1)
+                    if bool(blocked.any().item()):
+                        # A retired lane is still unresolved. Keep a proof veto
+                        # even if all other lanes subsequently certify.
+                        unsplittable_inputs += int(blocked.sum().item())
+                        if progress_emitter is not None:
+                            progress_emitter.mark_outcome(
+                                unresolved.select(torch.where(blocked)[0]), "retired_input_unsplittable",
+                            )
+                        branch_mask = branch_mask & ~blocked
                 branch_idx = torch.where(branch_mask)[0]
                 if int(branch_idx.numel()) > 0:
+                    branch_start = _monotonic() if config.profile_search else 0.
+                    probe_proofs = None
                     branch_batch = unresolved.select(branch_idx)
                     children: Optional[SubproblemBatch] = None
                     parent_index = torch.empty(0, dtype=torch.long, device=branch_batch.lb.device)
@@ -1767,7 +1997,17 @@ def verify_bab_batched(
                                     lanes_with_relu_candidates(branch_batch, bd_branch, nu_branch),
                                     branch_batch, bd_branch, nu_branch, witness_preact_branch,
                                 )
-                            if branch_batch is not None and config.branching_method == "gain":
+                            gain_candidates = 0
+                            if (branch_batch is not None and config.branching_method == "gain"
+                                    and _remaining() > 0):
+                                gain_candidates = 3
+                                if planner.active:
+                                    # Each candidate used to materialize two more
+                                    # copies of every layer, even at batch size one.
+                                    free_rows = planner.snapshot(pool).available // planner.lane_bytes
+                                    gain_candidates = _gain_probe_count(branch_batch.batch_size,
+                                                               min(effective_batch, free_rows))
+                            if branch_batch is not None and gain_candidates:
                                 decision = gain_tested_decision(
                                     branch_batch,
                                     net,
@@ -1779,7 +2019,7 @@ def verify_bab_batched(
                                     bd_branch,
                                     nu_branch,
                                     input_shape,
-                                    solve_dual=_solve_dual_batch,
+                                    solve_dual=_solve_dual_batch, n_candidates=gain_candidates,
                                     steer=climb.steer_scores if climb is not None and config.climb_steer else None,
                                 )
                             if branch_batch is not None and decision is None:
@@ -1813,6 +2053,7 @@ def verify_bab_batched(
                                     if choices is not None:
                                         if climb is None:
                                             if bool(choices.valid.all()):
+                                                probe_proofs = choices.proofs
                                                 decision = SplitDecision(
                                                     kind="neuron", layer_id=choices.layers,
                                                     neuron_idx=choices.neurons,
@@ -1850,8 +2091,13 @@ def verify_bab_batched(
                                     children, parent_index, phases = slab.split_neurons(branch_batch, layers, neurons)
                                 else:
                                     children, parent_index = decision.apply(branch_batch, net)
+                                    if probe_proofs is not None:
+                                        from act.back_end.bab.row_climb import restrict_children
+                                        children, parent_index = restrict_children(
+                                            net, children, parent_index, probe_proofs, probes)
                     else:
-                        scores = brancher.compute_scores(branch_batch, net)
+                        scores = (width_scores.index_select(0, branch_idx) if width_scores is not None
+                                  else brancher.compute_scores(branch_batch, net))
                         legacy_decision = cast(Any, brancher).select(scores)
                         if isinstance(legacy_decision, SplitDecision):
                             decision = legacy_decision
@@ -1877,12 +2123,16 @@ def verify_bab_batched(
                             # splitting a zero-width dim yields identical children (livelock).
                             advised = torch.full_like(split_dims, int(_wave_policy.input_split_dim))
                             has_width = widths.gather(1, advised.unsqueeze(1)).squeeze(1) > 0
+                            if width_scores is not None:
+                                has_width &= torch.isfinite(scores.gather(1, advised.unsqueeze(1)).squeeze(1))
                             split_dims = torch.where(has_width, advised, split_dims)
                         decision.input_axis = split_dims
                         if _wave_policy is not None and _wave_policy.input_split_fanout is not None:
                             decision.fanout = int(_wave_policy.input_split_fanout)
                         children, parent_index = decision.apply(branch_batch, net)
 
+                    if config.profile_search:
+                        profile["branch_s"] += _monotonic() - branch_start
                     if children is not None:
                         assert branch_batch is not None
                         branched_lanes += branch_batch.batch_size
@@ -1936,6 +2186,10 @@ def verify_bab_batched(
             processed += k_actual
             wave_accounted = True
             wave_committed = True
+            if config.profile_search and (iteration <= 5 or iteration % 25 == 0):
+                profile["history"].append(dict(wave=iteration, elapsed_s=_elapsed(), frontier=len(pool),
+                                               frontier_lb=_frontier_lower_bound(pool),
+                                               wave_lb=float(node_lower_bound.min()), stage=stage))
             if isinstance(pool, MCTSBounding):
                 # Only a committed, concretely checked wave earns a visit/reward.
                 assert batch.node_id is not None
@@ -2005,7 +2259,7 @@ def verify_bab_batched(
                 terminal_batch = fallback_batch = fallback_children = incoming = None
                 extra_children = sources = terminal_result = None
                 bd_branch = nu_branch = witness_preact_branch = terminal_bounds = terminal_nu = None
-                multi = witness_branch = x_full = x_input_flat = x_input_shaped = None
+                multi = witness_branch = x_input_flat = x_input_shaped = None
                 k_lb = k_ub = node_lower_bound = None
                 frontier_checkpoint = climb_checkpoint = None
                 checkpoint_tensors = ()
@@ -2026,7 +2280,7 @@ def verify_bab_batched(
             terminal_batch = fallback_batch = fallback_children = incoming = None
             extra_children = sources = terminal_result = None
             bd_branch = nu_branch = witness_preact_branch = terminal_bounds = terminal_nu = None
-            multi = witness_branch = x_full = x_input_flat = x_input_shaped = None
+            multi = witness_branch = x_input_flat = x_input_shaped = None
             k_lb = k_ub = node_lower_bound = None
             presolve = None
             if not _recover_wave():
@@ -2045,6 +2299,7 @@ def verify_bab_batched(
         and not any_dropped_frontier_cap
         and not any_retired_no_relu_candidate
         and not any_retired_terminal
+        and not unsplittable_inputs
         and not any_oom_exhausted
         and planner.evicted_nodes == 0
         and pool_remaining == 0
@@ -2078,6 +2333,8 @@ def verify_bab_batched(
         if planner.evicted_nodes
         else "frontier_cap_eviction"
         if any_dropped_frontier_cap
+        else "no_representable_input_split"
+        if unsplittable_inputs
         else "terminal_lp_unproved_retirement"
         if any_retired_terminal
         else "climb_retired_without_relu_candidate"
@@ -2136,7 +2393,7 @@ def verify_bab(
         )
     budget = (
         time_budget_s if time_budget_s is not None
-        else (timelimit if timelimit is not None else 300.0)
+        else (timelimit if timelimit is not None else 100.0)
     )
     solver_tier = config.solver_tier
     if solver_tier not in VALID_SOLVER_TIERS:

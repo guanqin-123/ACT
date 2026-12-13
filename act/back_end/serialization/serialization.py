@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from act.back_end.core import Layer, Net
+from act.back_end.layer_util import COMPACT_ID_THRESHOLD, VariableIds, VarIds
 from act.front_end.spec_creator_base import LabeledInputTensor
 
 SERIALIZATION_VERSION = "2.1"
@@ -90,6 +91,9 @@ class TensorEncoder:
 
 def _encode_value(value: Any) -> Any:
     """Encode supported nested metadata while retaining the v2 tensor payload."""
+    if isinstance(value, VarIds):
+        # Operand metadata retains its existing list format.
+        return list(value)
     if isinstance(value, torch.Tensor):
         return TensorEncoder.encode_tensor(value)
     if isinstance(value, LabeledInputTensor):
@@ -149,9 +153,11 @@ def _decode_value(value: Any, target_device: Optional[str]) -> Any:
     raise TypeError(f"Unsupported JSON metadata value {type(value).__name__}")
 
 
-def _encode_vars(ids: List[int]) -> Dict[str, List[List[int]]]:
+def _encode_vars(ids: VariableIds) -> Dict[str, List[List[int]]]:
     """Encode variable ids as ``[start, stop)`` runs; ids are allocated sequentially,
     so a layer's list is a few runs even when it holds millions of ids."""
+    if isinstance(ids, VarIds):
+        return {"runs": [[r.start, r.stop] for r in ids.runs]}
     runs: List[List[int]] = []
     for var in ids:
         if runs and runs[-1][1] == var:
@@ -161,10 +167,13 @@ def _encode_vars(ids: List[int]) -> Dict[str, List[List[int]]]:
     return {"runs": runs}
 
 
-def _decode_vars(value: Any) -> List[int]:
+def _decode_vars(value: Any) -> VariableIds:
     if isinstance(value, list):  # format 2.0
         return value
-    return [var for start, stop in value["runs"] for var in range(start, stop)]
+    runs = tuple(range(start, stop) for start, stop in value["runs"])
+    if sum(map(len, runs)) >= COMPACT_ID_THRESHOLD:
+        return VarIds(runs)
+    return [var for run in runs for var in run]
 
 
 class LayerSerializer:

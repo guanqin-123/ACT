@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Tuple, Optional, Any, Union
 
 # Import validation functions
-from act.back_end.layer_util import validate_layer, validate_graph, validate_wrapper_graph
+from act.back_end.layer_util import VariableIds, validate_layer, validate_graph, validate_wrapper_graph
 from act.back_end.layer_schema import LayerKind
 from act.front_end.specs import InputGeometry, normalize_input_geometry
 
@@ -32,8 +32,8 @@ class Layer:
     id: int                                     # Unique layer identifier
     kind: str                                   # UPPER name (e.g., "DENSE", "CONV2D", "RELU")
     params: Dict[str, Any]                     # Schema-validated, including nested metadata
-    in_vars: List[int]                         # Input variable indices 
-    out_vars: List[int]                        # Output variable indices
+    in_vars: VariableIds                       # Input variable indices
+    out_vars: VariableIds                      # Output variable indices
     cache: Dict[str, Any] = field(default_factory=dict)  # Runtime values and metadata
     input_geometry: Optional[InputGeometry] = field(default=None, init=False, repr=False, compare=False)
 

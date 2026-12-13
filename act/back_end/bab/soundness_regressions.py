@@ -190,7 +190,7 @@ def fsb_keeps_original_behavior() -> None:
             config = replace(BaBConfig(**load_bab_preset("climb_refined")), branching_method="fsb",
                              max_nodes=24, max_depth=8)
             result = verify_bab_batched(net, solver_factory=TorchLPSolver, config=config, max_batch_size=4,
-                                        time_budget_s=120.0, dual_config=DualConfig(n_iters=12))
+                                        time_budget_s=100.0, dual_config=DualConfig(n_iters=12))
             assert result.status == VerifyStatus.CERTIFIED, f"random MLP {seed}: {result.status.name}"
 
 

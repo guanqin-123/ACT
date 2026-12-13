@@ -14,7 +14,9 @@ the values checked are the serialized ones. The caller supplies the model to run
 
 from __future__ import annotations
 
-import itertools
+import operator
+from decimal import Decimal
+from fractions import Fraction
 import math
 import re
 from dataclasses import dataclass
@@ -26,12 +28,7 @@ import torch
 TOKEN = re.compile(r";[^\n]*|[()]|[^();\s]+")
 VAR = re.compile(r"([XY])_(0|[1-9]\d*)")
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
-BOX_TOLERANCE = 1e-6
-"""Largest excess of a witness input over the original box, as in the VNN-COMP witness audit."""
-
 type Expr = str | tuple[Expr, ...]
-type Row = tuple[tuple[tuple[int, float], ...], float, bool]
-type Disjunct = frozenset[Row]
 type Decl = tuple[str, str, tuple[int, ...]]
 
 
@@ -41,11 +38,11 @@ class PropertyError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Property:
-    """Input box and unsafe output DNF (OR of ANDs of signed linear rows)."""
+    """Exact input box and all remaining assertions, preserving Boolean structure."""
 
-    lb: tuple[float, ...]
-    ub: tuple[float, ...]
-    unsafe: frozenset[Disjunct]
+    lb: tuple[Decimal, ...]
+    ub: tuple[Decimal, ...]
+    assertions: tuple[Expr, ...]
 
 
 def forms(text: str) -> list[tuple[Expr, int, int]]:
@@ -81,86 +78,73 @@ def _scalar(term: Expr, prefix: str) -> int | None:
     return int(match[2]) if match and match[1] == prefix else None
 
 
-def _number(term: Expr) -> float:
+def _number(term: Expr) -> Decimal:
     if isinstance(term, str) and NUMBER.fullmatch(term) and math.isfinite(float(term)):
-        return float(term)
+        return Decimal(term)
     raise PropertyError(f"Expected a finite numeric atom: {term!r}")
 
 
-def _output_dnf(expr: Expr, width: int) -> frozenset[Disjunct]:
-    if not isinstance(expr, tuple) or not expr:
-        raise PropertyError(f"Invalid output assertion: {expr!r}")
-    op, *args = expr
-    if op == "or" and args:
-        return frozenset().union(*(_output_dnf(arg, width) for arg in args))
-    if op == "and" and args:
-        return frozenset(frozenset().union(*branches) for branches in
-                         itertools.product(*(_output_dnf(arg, width) for arg in args)))
-    if op not in ("<=", ">=", "<", ">") or len(args) != 2:
-        raise PropertyError(f"Unsupported output constraint: {expr!r}")
-    if op in (">=", ">"):
-        args.reverse()
-    coeffs: dict[int, float] = {}
-    rhs = 0.0
-    for sign, arg in zip((1.0, -1.0), args, strict=True):
-        index = _scalar(arg, "Y")
-        if index is None:
-            rhs -= sign * _number(arg)
-        elif index < width:
-            coeffs[index] = coeffs.get(index, 0.0) + sign
-        else:
-            raise PropertyError(f"Output coordinate out of range: {arg!r}")
-    row = (tuple(sorted((i, v) for i, v in coeffs.items() if v)), rhs, op in ("<", ">"))
-    if not row[0]:
-        raise PropertyError(f"Expected a nonconstant output constraint: {expr!r}")
-    return frozenset((frozenset((row,)),))
+def _parse_flat(text: str, width: int) -> Property:
+    """Only unconditional coordinate bounds may tighten the candidate box."""
+    lb, ub = [Decimal("-Infinity")] * width, [Decimal("Infinity")] * width
+    remaining = []
 
+    def add(term):
+        if isinstance(term, tuple) and len(term) > 1 and term[0] == "and":
+            for child in term[1:]:
+                add(child)
+            return
+        if isinstance(term, tuple) and len(term) == 3 and term[0] in (">=", "<=", "=", "=="):
+            op, left, right = term
+            if _scalar(right, "X") is not None:
+                left, right = right, left
+                op = {">=": "<=", "<=": ">="}.get(op, op)
+            index = _scalar(left, "X")
+            if index is not None and isinstance(right, str) and NUMBER.fullmatch(right):
+                if index >= width:
+                    raise PropertyError("Input coordinate out of range")
+                value = _number(right)
+                if op != "<=":
+                    lb[index] = max(lb[index], value)
+                if op != ">=":
+                    ub[index] = min(ub[index], value)
+                return
+        remaining.append(term)
 
-def _parse_flat(text: str, sizes: tuple[int, int]) -> Property:
-    """Inclusive input box and unsafe formula over flat ``X_i`` / ``Y_j`` scalars."""
-    nin, nout = sizes
-    lb, ub = [-math.inf] * nin, [math.inf] * nin
-    unsafe: frozenset[Disjunct] = frozenset((frozenset(),))
     for form, _, _ in forms(text):
-        match form:
-            case ("assert", ((">=" | "<=") as op, left, right)) if (
-                _scalar(left, "X") is not None or _scalar(right, "X") is not None
-            ):
-                index = _scalar(left, "X")
-                if index is None:
-                    index = _scalar(right, "X")
-                    left, right = right, left
-                    op = ">=" if op == "<=" else "<="
-                if index is None or index >= nin:
-                    raise PropertyError(f"Input coordinate out of range: {left!r}")
-                bound = _number(right)
-                if op == ">=":
-                    lb[index] = max(lb[index], bound)
-                else:
-                    ub[index] = min(ub[index], bound)
-            case ("assert", body):
-                unsafe = frozenset(a | b for a in unsafe for b in _output_dnf(body, nout))
-            case _:
-                raise PropertyError(f"Unsupported form: {form!r}")
-    if any(not math.isfinite(a + b) or a > b for a, b in zip(lb, ub)):
+        if len(form) != 2 or form[0] != "assert":
+            raise PropertyError(f"Unsupported form: {form!r}")
+        add(form[1])
+    if any(not a.is_finite() or not b.is_finite() or a > b for a, b in zip(lb, ub)):
         raise PropertyError("The input box is incomplete or empty")
-    if not unsafe or not all(unsafe):
-        raise PropertyError("Missing unsafe output disjuncts")
-    return Property(tuple(lb), tuple(ub), unsafe)
+    if not remaining:
+        raise PropertyError("Missing unsafe output assertion")
+    return Property(tuple(lb), tuple(ub), tuple(remaining))
 
 
 def original_property(text: str, in_decl: Decl, out_decl: Decl) -> Property:
-    """Read a single-network VNNLIB 2.0 property; tensor indices become flat scalars."""
-    header = [(expr, end) for expr, _, end in forms(text)
-              if isinstance(expr, tuple) and expr and expr[0] in ("vnnlib-version", "declare-network")]
-    if not header or header[-1][0][0] != "declare-network":
-        raise PropertyError("Expected a VNNLIB 2.0 network declaration")
+    """Read one declared VNNLIB 2.0 network. Reject any unsupported syntax."""
+    text = re.sub(r";[^\n]*", "", text)
+    # Normalize spaces within declarations and indices before tokenization.
+    text = re.sub(r"\[\s*(?:\d+(?:\s*,\s*\d+)*)?\s*\]", lambda m: "".join(m[0].split()), text)
+    header = forms(text)[:2]
+    if len(header) != 2 or header[0][0] not in (("vnnlib-version", "<2.0>"), ("vnnlib-version", "2.0")):
+        raise PropertyError("Expected VNNLIB 2.0 header")
+    network, _, end = header[1]
+    if (len(network) != 4 or network[0] != "declare-network" or not isinstance(network[1], str)
+            or in_decl[0] == out_decl[0]):
+        raise PropertyError("Expected a single input and output")
+    for kind, decl, item in zip(("input", "output"), (in_decl, out_decl), network[2:], strict=True):
+        name, dtype, shape = decl
+        dims = "[" + ",".join(map(str, shape)) + "]"
+        if item != ("declare-" + kind, name, dtype, dims) or any(d <= 0 for d in shape):
+            raise PropertyError(f"{kind} declaration mismatch")
     names = {in_decl[0]: ("X", in_decl[2]), out_decl[0]: ("Y", out_decl[2])}
-    index = re.compile(rf"\b({'|'.join(map(re.escape, names))})\[([\d,\s]+)\]")
+    index = re.compile(rf"\b({'|'.join(map(re.escape, names))})\[([\d,]*)\]")
 
     def flatten(match: re.Match[str]) -> str:
         axis, dims = names[match[1]]
-        coordinates = tuple(map(int, match[2].split(",")))
+        coordinates = tuple(map(int, match[2].split(","))) if match[2] else ()
         if len(coordinates) != len(dims) or not all(0 <= c < d for c, d in zip(coordinates, dims)):
             raise PropertyError(f"Invalid index {match[0]}")
         flat = 0
@@ -168,57 +152,101 @@ def original_property(text: str, in_decl: Decl, out_decl: Decl) -> Property:
             flat = flat * width + coordinate
         return f"{axis}_{flat}"
 
-    body = index.sub(flatten, re.sub(r";[^\n]*", "", text[header[-1][1]:]))
-    return _parse_flat(body, (math.prod(in_decl[2]), math.prod(out_decl[2])))
+    if re.search(r"\b[XY]_\d+\b", text[end:]):
+        raise PropertyError("Legacy coordinates in VNNLIB 2.0")
+    return _parse_flat(index.sub(flatten, text[end:]), math.prod(in_decl[2]))
 
 
-def witness_input(path: Path, in_decl: Decl, out_decl: Decl) -> list[float]:
-    """The input values of a written ``sat`` witness; the claimed output is checked for form only."""
+def _satisfies(assertions, inputs, outputs):
+    """Evaluate the supported scalar fragment exactly, including mixed X/Y polynomials."""
+    operators = {"<": operator.lt, ">": operator.gt, "<=": operator.le, ">=": operator.ge,
+                 "=": operator.eq, "==": operator.eq, "!=": operator.ne}
+    saw_output = False
+
+    def evaluate(term):
+        nonlocal saw_output
+        if isinstance(term, str):
+            match = VAR.fullmatch(term)
+            if not match:
+                return Fraction(_number(term))
+            is_output = match[1] == "Y"
+            saw_output |= is_output
+            return Fraction((outputs if is_output else inputs)[int(match[2])])
+        if not term or not isinstance(term[0], str):
+            raise PropertyError("Malformed expression")
+        op = term[0]
+        # Evaluate all operands even under OR. An unsupported branch must fail closed.
+        args = [evaluate(child) for child in term[1:]]
+        if args and all(type(a) is bool for a in args):
+            if op == "or":
+                return any(args)
+            if op == "and":
+                return all(args)
+            if op == "not" and len(args) == 1:
+                return not args[0]
+        if args and all(isinstance(a, Fraction) for a in args):
+            if op in operators and len(args) == 2:
+                return operators[op](*args)
+            if op == "+":
+                return sum(args, Fraction())
+            if op == "*":
+                return math.prod(args)
+            if op == "-":
+                return -args[0] if len(args) == 1 else args[0] - sum(args[1:])
+        raise PropertyError(f"Unsupported operator or operands: {op}")
+
+    truth = [evaluate(term) for term in assertions]
+    if not saw_output or not all(type(v) is bool for v in truth):
+        raise PropertyError("Expected Boolean assertions with an output reference")
+    return all(truth)
+
+
+def _assignment(path, in_decl, out_decl):
     lines = iter(line.strip() for line in path.read_text().splitlines() if line.strip())
     if next(lines, "") != "sat":
         raise PropertyError("The result file does not start with sat")
-    values: list[list[float]] = []
+    blocks = []
     for name, dtype, shape in (in_decl, out_decl):
         dims = ",".join(str(int(d)) for d in shape)
         if next(lines, "") != f"{name} {dtype} [{dims}]":
             raise PropertyError(f"Invalid {name} header")
-        block = [float(next(lines, "nan")) for _ in range(math.prod(shape))]
-        if not all(map(math.isfinite, block)):
-            raise PropertyError(f"Missing or non-finite {name} values")
-        values.append(block)
+        blocks.append([_number(next(lines, "")) for _ in range(math.prod(shape))])
     if next(lines, None) is not None:
         raise PropertyError("Extra data after the witness")
-    return values[0]
+    return blocks
+
+
+def witness_input(path: Path, in_decl: Decl, out_decl: Decl) -> list[float]:
+    return list(map(float, _assignment(path, in_decl, out_decl)[0]))
 
 
 def check_witness(path: Path, vnnlib: Path, in_decl: Decl, out_decl: Decl,
-                  forward: Callable[[torch.Tensor], torch.Tensor]) -> tuple[bool, str]:
-    """Whether the written witness lies in the original box and the model violates the property there.
-
-    ``forward`` runs the original model on a float32 input of the declared shape;
-    an unreadable property or witness is reported as invalid.
-    """
+                  forward: Callable[[torch.Tensor], torch.Tensor], *,
+                  box_tolerance: float = 0., require_output_match=False, prop=None) -> tuple[bool, str]:
+    """Re-evaluate serialized decimals and float32 inputs against all original assertions."""
+    if box_tolerance != 0:
+        raise ValueError("Only exact input-box checks are supported")
     try:
-        prop = original_property(vnnlib.read_text(), in_decl, out_decl)
-        x = witness_input(path, in_decl, out_decl)
-    except (PropertyError, OSError, ValueError) as error:
+        prop = prop or original_property(vnnlib.read_text(), in_decl, out_decl)
+        x, claimed = _assignment(path, in_decl, out_decl)
+        feed = torch.tensor(list(map(float, x)), dtype=torch.float32, device="cpu")
+        actual = feed.tolist()
+        for i, (lo, hi, raw, cast) in enumerate(zip(prop.lb, prop.ub, x, actual, strict=True)):
+            if not (lo <= raw <= hi and lo <= cast <= hi):
+                return False, f"box excess at coordinate {i}"
+        y = forward(feed.reshape(in_decl[2])).detach().flatten().double().cpu().tolist()
+        if len(y) < len(claimed) or not all(map(math.isfinite, y)):
+            return False, "model output too short or non-finite"
+        # Lifted verification terms may follow the original model outputs.
+        if require_output_match and (len(y) != len(claimed) or list(map(float, claimed)) != y):
+            return False, "serialized output does not match ONNX replay"
+        y = y[:len(claimed)]
+        if not _satisfies(prop.assertions, actual, y) or (
+                actual != x and not _satisfies(prop.assertions, x, y)):
+            return False, "original assertions do not all hold"
+        return True, "all original assertions hold on serialized and float32 inputs"
+    except (PropertyError, OSError, ValueError, ArithmeticError, IndexError) as error:
         return False, f"{type(error).__name__}: {error}"
-    feed = torch.tensor(x, dtype=torch.float32)
-    excess = max(0.0, *(max(lo - v, v - hi) for values in (x, feed.tolist())
-                        for v, lo, hi in zip(values, prop.lb, prop.ub)))
-    if excess > BOX_TOLERANCE:
-        return False, f"box excess {excess:.9g} > {BOX_TOLERANCE:g}"
-    y = forward(feed.reshape(in_decl[2])).detach().flatten().double().cpu().tolist()
-    if len(y) < math.prod(out_decl[2]) or not all(map(math.isfinite, y)):
-        return False, "model output too short or non-finite"
-    best = -math.inf
-    for conjunction in prop.unsafe:
-        rows = [(rhs - math.fsum(c * y[j] for j, c in coeffs), strict) for coeffs, rhs, strict in conjunction]
-        margin = min(m for m, _ in rows)
-        best = max(best, margin)
-        if all(m > 0 if strict else m >= 0 for m, strict in rows):
-            return True, f"box excess={excess:.9g}; unsafe disjunct margin={margin:.9g}"
-    return False, f"no unsafe disjunct holds; best margin={best:.9g}"
 
 
 if __name__ == "__main__":

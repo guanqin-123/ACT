@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import os
+import logging
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
-from traceback import clear_frames
+from traceback import clear_frames, extract_tb
 from typing import TYPE_CHECKING, Iterable, Iterator
 
 import torch
@@ -28,6 +29,42 @@ PER_CLASS_ALPHA_MAX_BYTES = 1024 * 1024**2
 WARM_STATE_MAX_BYTES_PER_LANE = 32 * 1024**2
 
 
+# Capacity installed by the single-instance runner, per CUDA device.
+_ALLOCATOR_LIMITS: dict[int, int] = {}
+
+
+def _allocator_limit(total: int, free: int, host: int | None, group: int | None,
+                     shared: bool, requested_mib: int | None) -> int | None:
+    """Leave capacity for host tensors and driver allocations on unified memory."""
+    if requested_mib is not None:
+        if requested_mib < 1:
+            raise ValueError("cuda-memory-mib must be positive")
+        return min(total, requested_mib * 2**20)
+    if not shared:
+        return None
+    # A constraint on the host process alone need not catch CUDA allocations.
+    # Keep half of the remaining shared capacity outside the CUDA allocator.
+    usable = min(v for v in (total, free, host, group) if v is not None)
+    return max(1, usable // 2)
+
+
+def configure_cuda_allocator(requested_mib: int | None = None) -> int | None:
+    """Use a catchable allocator OOM before GB10 exhausts host memory."""
+    device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    shared = bool(getattr(props, "integrated", False)) or "GB10" in props.name
+    free, total = torch.cuda.mem_get_info(device)
+    limit = _allocator_limit(total, free, _meminfo_available(), _cgroup_headroom(),
+                             shared, requested_mib)
+    if limit is None:
+        return None
+    fraction = min(torch.cuda.get_per_process_memory_fraction(device),
+                   limit / props.total_memory)
+    torch.cuda.set_per_process_memory_fraction(fraction, device)
+    _ALLOCATOR_LIMITS[device] = int(fraction * props.total_memory)
+    return _ALLOCATOR_LIMITS[device]
+
+
 def _cuda_budget_bytes(safety: float, device: torch.device | None = None) -> float:
     """Return the shared CUDA budget from total and process-reclaimable bytes."""
     if device is None:
@@ -36,6 +73,11 @@ def _cuda_budget_bytes(safety: float, device: torch.device | None = None) -> flo
     else:
         free, total = torch.cuda.mem_get_info(device)
         reclaimable = free + torch.cuda.memory_reserved(device)
+    if _ALLOCATOR_LIMITS:
+        index = torch.device(device).index if device is not None else None
+        if index is None:
+            index = torch.cuda.current_device()
+        total = min(total, _ALLOCATOR_LIMITS.get(index, total))
     return min(float(total) * safety, float(reclaimable) * .9)
 
 
@@ -97,7 +139,7 @@ def _cgroup_headroom() -> int | None:
     if path is None:
         return None
     headroom: int | None = None
-    level = os.path.join("/sys/fs/cgroup", path.lstrip("/"))
+    level = os.path.join("/sys/fs/cgroup", os.path.normpath("/" + path.lstrip("/")).lstrip("/"))
     while True:
         try:
             with open(os.path.join(level, "memory.max")) as limit_file:
@@ -179,6 +221,23 @@ class FrontierMemoryPlanner:
         self.wave_oom = False
         self.wave_oom_budget = False
 
+    def calibrate_initial_lane(self, pool: BoundingStrategy) -> None:
+        """Do not mistake an unmeasured 256x working-set proxy for an allocation.
+
+        With a hard allocator cap we can try one lane and measure it safely.
+        Leave room for transfers, respecting at least two full bound tensors.
+        Never override an observed cost or change an uncapped device.
+        """
+        if (not self.active or self._observed_lane_bytes or not _ALLOCATOR_LIMITS
+                or self.device.type != "cuda"):
+            return
+        index = self.device.index
+        if (index if index is not None else torch.cuda.current_device()) not in _ALLOCATOR_LIMITS:
+            return
+        free = self.snapshot(pool).available
+        if free > 0 and self.lane_bytes > free:
+            self.lane_bytes = max(1, self.lane_bytes // 128, free * 3 // 4)
+
     @contextmanager
     def wave(self) -> Iterator[None]:
         """End the failed traceback's lifetime before the caller restores domains."""
@@ -188,6 +247,12 @@ class FrontierMemoryPlanner:
             yield
         except torch.cuda.OutOfMemoryError as error:
             if error.__traceback__ is not None:
+                if not isinstance(error, BudgetOutOfMemory) and not self.oom_retries:
+                    trace = extract_tb(error.__traceback__, limit=-6)
+                    where = " > ".join(f"{os.path.basename(frame.filename)}:{frame.lineno}"
+                                       for frame in trace)
+                    logging.getLogger(__name__).warning("CUDA allocation failed at %s (%s)",
+                                                        where, str(error)[:150])
                 clear_frames(error.__traceback__)
                 error.__traceback__ = None
             self.wave_oom = True

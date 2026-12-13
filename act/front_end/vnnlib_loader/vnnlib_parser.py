@@ -21,6 +21,7 @@ import math
 import torch
 import re
 
+from act.front_end.vnnlib_loader.dense_box import dense_box
 from act.front_end.specs import InputSpec, OutputSpec, InKind, OutKind
 
 if TYPE_CHECKING:
@@ -74,6 +75,9 @@ def parse_vnnlib_to_tensors(
         with open(vnnlib_path, 'r') as f:
             content = f.read()
         
+        dense = dense_box(content)
+        if dense is not None:
+            content = dense.reduced
         # VNNLIB 2.0 (declare-network) uses bracket vars X[i,..]/Y[j,..]; rewrite
         # them to flat X_n/Y_n so the shared bound-extraction logic below applies.
         if "(vnnlib-version" in content or "(declare-network" in content:
@@ -95,7 +99,8 @@ def parse_vnnlib_to_tensors(
         # (e.g. ACAS Xu prop_5..10).
         conjuncts = _assert_conjuncts(_parse_all_forms(content))
         simple_bodies = [b for b in conjuncts if _is_simple_x_bound(b)]
-        input_bounds = _extract_input_bounds(simple_bodies, num_inputs)
+        input_bounds = (dict(enumerate(dense.bounds)) if dense is not None else
+                        _extract_input_bounds(simple_bodies, num_inputs))
         # Relations between inputs (e.g. across the networks of a multi-network
         # file) also bound inputs that have no simple bound of their own.
         input_bounds = _tighten_bounds(
@@ -268,6 +273,9 @@ def parse_vnnlib_2_0(
     if len(_network_blocks(content)) >= 2:
         return _parse_vnnlib_2_0_multinet(content, labeled_tensor)
 
+    dense = dense_box(content)
+    if dense is not None:
+        content = dense.reduced
     inputs = _extract_all_vnnlib_2_decls(content, "input")
     rewritten, num_inputs, num_outputs = _single_network_rewrite(content)
     default_shape = inputs[0][1] if len(inputs) == 1 else (1, num_inputs)
@@ -280,7 +288,8 @@ def parse_vnnlib_2_0(
         )
     true_label = labeled_tensor.label if labeled_tensor is not None else None
     return _queries_from_rewritten(
-        rewritten, num_inputs, num_outputs, tensor_shape, true_label, vnnlib_path.name
+        rewritten, num_inputs, num_outputs, tensor_shape, true_label, vnnlib_path.name,
+        paired_bounds=dense.bounds if dense is not None else None,
     )
 
 
@@ -291,6 +300,8 @@ def _queries_from_rewritten(
     tensor_shape: Tuple[int, ...],
     true_label,
     name: str,
+    *,
+    paired_bounds: Optional[Tuple[Tuple[float, float], ...]] = None,
 ) -> List[Tuple[InputSpec, OutputSpec]]:
     """Shared core: turn a flat-name-rewritten 2.0 body into (InputSpec, OutputSpec)
     queries. Used by both single-network and isomorphic dual-network 2.0 parsing."""
@@ -304,7 +315,12 @@ def _queries_from_rewritten(
     assert_bodies = _assert_conjuncts(forms)
     simple_assert_bodies = [f for f in assert_bodies if _is_simple_x_bound(f)]
     complex_assert_bodies = [f for f in assert_bodies if not _is_simple_x_bound(f)]
-    bounds_dict = _extract_input_bounds(simple_assert_bodies, num_inputs)
+    if paired_bounds is not None:
+        if simple_assert_bodies or len(paired_bounds) != num_inputs:
+            raise VNNLibParseError("inconsistent dense input bounds")
+        bounds_dict = dict(enumerate(paired_bounds))
+    else:
+        bounds_dict = _extract_input_bounds(simple_assert_bodies, num_inputs)
     base_in_spec = _build_input_spec(num_inputs, tensor_shape, bounds_dict, [])
 
     if not complex_assert_bodies:
@@ -439,6 +455,9 @@ class LiftedTerms:
 def lifted_output_terms(vnnlib_path: Path) -> LiftedTerms:
     """The :class:`LiftedTerms` of a VNN-LIB 2.0 property."""
     content = Path(vnnlib_path).read_text()
+    dense = dense_box(content)
+    if dense is not None:
+        content = dense.reduced
     if len(_network_blocks(content)) >= 2:
         flat, layout = _multinet_rewrite(content)
         num_inputs, num_outputs = layout.num_inputs, layout.num_outputs

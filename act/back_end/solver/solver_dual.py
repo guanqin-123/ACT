@@ -22,6 +22,7 @@ from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui import verifier_gui as _obs
 from act.back_end.core import Bounds, Layer, Net, get_topo_order
 from act.back_end.layer_schema import LayerKind
+from act.back_end.layer_util import VariableIds, VarIds
 from act.back_end.dual_tf.tf_forward import (
     Frame, ForwardFrame, ForwardPrefixCache, _intersect_boxes, _reset_forward_box,
     forward_frame_row_lower_bounds, input_support,
@@ -41,6 +42,23 @@ from act.util.device_manager import get_default_device, get_default_dtype
 from act.util.stats import SpecBatchResult
 
 _monotonic = time.monotonic
+
+
+def _max_variable_id(ids: VariableIds) -> int:
+    """Runs are contiguous individually but can overlap or occur in any order."""
+    if isinstance(ids, VarIds):
+        return max((r.stop - 1 for r in ids.runs), default=-1)
+    return max(ids, default=-1)
+
+
+def _variable_index(ids: VariableIds, device: torch.device) -> torch.Tensor:
+    """Keep the input gather order without building a Python list of every ID."""
+    if isinstance(ids, VarIds):
+        if not ids.runs:
+            return torch.empty(0, device=device, dtype=torch.long)
+        parts = [torch.arange(r.start, r.stop, device=device, dtype=torch.long) for r in ids.runs]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+    return torch.tensor(ids, device=device, dtype=torch.long)
 
 
 @dataclass(frozen=True)
@@ -119,6 +137,10 @@ class RelationTerm:
     offsets: dict[int, int]
     count: int
 
+    def contribution(self, lid: int, nu: torch.Tensor, lam: torch.Tensor,
+                     M: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self.apply(lid, nu, lam, M), None
+
     def apply(self, lid: int, nu: torch.Tensor, lam: torch.Tensor, M: int) -> torch.Tensor:
         """Add ``-lambda * (r_i - r_j)`` to the coefficients ``nu [B*M, ...]`` on layer ``lid``'s outputs."""
         pairs = self.pairs[lid]
@@ -145,6 +167,8 @@ class DualResult(BoundResult):
     forward_margins: torch.Tensor | None = None
     lambda_state: torch.Tensor | None = None
     """Best relation multipliers ``[B, M or 1, RelationTerm.count]`` of an optimized bound."""
+    sce_sum: torch.Tensor | None = None
+    """Optional sum of dual input minimizers, used only for concrete witness proposals."""
 
     def row_lower_bounds(self) -> torch.Tensor:
         """Return the certified lower bounds."""
@@ -520,6 +544,8 @@ class DualSolver(Solver):
         LayerKind.DENSE.value,
         LayerKind.CONV1D.value,
         LayerKind.CONV2D.value,
+        LayerKind.CONV3D.value,
+        LayerKind.CONVTRANSPOSE2D.value,
         LayerKind.BIAS.value,
         LayerKind.BN.value,
         LayerKind.ADD.value,
@@ -605,6 +631,9 @@ class DualSolver(Solver):
         forward_frame: ForwardFrame | None = None,
         relations: RelationTerm | None = None,
         incremental_lambda: torch.Tensor | None = None,
+        recover_witness: bool = False,
+        fixed_slopes: AlphaState | None = None,
+        screen_rows: bool = False,
     ) -> DualBatchResult:
         """Solve and decode one prepared K-lane output-spec batch.
 
@@ -682,12 +711,39 @@ class DualSolver(Solver):
             return ~(~proven & active_mask).any(dim=-1)
 
         compute_certified_bound = cast(Any, self.compute_certified_bound)
-        if optimize:
+        started = _monotonic() if recover_witness else 0.0
+        if recover_witness:
+            from act.back_end.solver.primal_recovery import supports_recovery
+            recover_witness = supports_recovery(net, input_shape)
+        screened = pending = None
+        if (screen_rows and k_actual == 1 and out_spec.kind == OutKind.TOP1_ROBUST
+                and optimize and fixed_slopes is None and keep_rows is None and not split_signs
+                and incremental_alphas is None and relations is None
+                and not refresh_forward and forward_frame is None
+                and all(layer.kind in {"INPUT", "INPUT_SPEC", "CONV2D", "DENSE", "RELU",
+                                       "ADD", "FLATTEN", "ASSERT"} for layer in net.layers)):
+            # Evaluate the full root cheaply. Only optimize rows near or below
+            # their safety threshold. Preserve the original objective numbering.
+            screened = compute_certified_bound(net, bounds_dict, c_rows, M=m_specs, return_sce=True)
+            pending = torch.where(unproven_spec_rows(
+                screened.margins - thresholds[0], out_spec.kind,
+                torch.maximum(screened.margins.abs(), thresholds[0].abs()),
+            ))[0]
+        if pending is not None and not len(pending):
+            dual_result = screened
+        elif fixed_slopes is not None:
+            # One fixed pass returns both the bound and branching sensitivities.
+            dual_result = compute_certified_bound(
+                net, bounds_dict, c_rows, M=m_specs, alpha=fixed_slopes,
+                split_signs=split_signs, local_phase_clamp=True, return_sce=True,
+                return_nu_per_layer=return_nu,
+            )
+        elif optimize:
             dual_result = compute_certified_bound(
                 net,
                 bounds_dict,
-                c_rows,
-                M=m_specs,
+                c_rows if pending is None else c_rows.index_select(0, pending),
+                M=m_specs if pending is None else len(pending),
                 optimize=True,
                 optimize_alpha=optimize_alpha,
                 refresh_forward=refresh_forward,
@@ -704,14 +760,35 @@ class DualSolver(Solver):
                 lam=incremental_lambda,
                 return_optimized=True,
                 return_sce=True,
+                collect_primal=recover_witness and dual_config.n_iters > 1,
                 per_class_alpha=dual_config.per_class_alpha,
                 forward_frame=forward_frame,
                 dual_config=dual_config,
                 stop_criterion=(
                     lambda values: lanes_certified(values).all()
-                ) if dual_config.stop_when_verified else None,
+                ) if dual_config.stop_when_verified and pending is None else None,
                 **({"return_nu_per_layer": True} if return_nu else {}),
             )
+            if pending is not None:
+                # Padding in already-certified columns is never used to
+                # establish a bound. Descendant selection drops those rows.
+                def expand(t):
+                    if t.ndim == 2:
+                        return t
+                    return t.new_zeros((1, m_specs, t.size(-1))).index_copy_(1, pending, t)
+
+                def merge(old, new):
+                    if old is None or new is None:
+                        return None
+                    return old.index_copy(0, pending, new)
+
+                dual_result = replace(
+                    dual_result, alpha_state=_alpha_tree_map(dual_result.alpha_state, expand),
+                    margins=merge(screened.margins, dual_result.margins),
+                    dual_margins=merge(screened.dual_margins, dual_result.dual_margins),
+                    forward_margins=merge(screened.forward_margins, dual_result.forward_margins),
+                    sce=merge(screened.sce, dual_result.sce), nu_per_layer=None,
+                )
         else:
             dual_result = compute_certified_bound(
                 net,
@@ -751,7 +828,7 @@ class DualSolver(Solver):
             for is_certified in certified.tolist()
         )
         nvars = (
-            max((max(layer.out_vars) for layer in net.layers if layer.out_vars), default=-1)
+            max((_max_variable_id(layer.out_vars) for layer in net.layers), default=-1)
             + 1
         )
         x_candidate = torch.zeros(k_actual, nvars, device=device, dtype=dtype)
@@ -765,8 +842,7 @@ class DualSolver(Solver):
             raise ValueError(
                 f"Expected exactly one INPUT layer, found {len(input_layers)}."
             )
-        input_ids_list = list(input_layers[0].out_vars)
-        input_ids = torch.tensor(input_ids_list, device=device, dtype=torch.long)
+        input_ids = _variable_index(input_layers[0].out_vars, device)
         if sce is not None:
             sce_flat = sce.flatten(start_dim=1).to(device=device)
             row_offsets = (
@@ -774,6 +850,27 @@ class DualSolver(Solver):
                 + candidate_rows.to(device=device)
             )
             chosen_sce = sce_flat.index_select(0, row_offsets)
+            if (recover_witness and SolveStatus.SAT in statuses
+                    and (dual_config.max_time <= 0 or _monotonic() - started < dual_config.max_time)):
+                from act.back_end.solver.primal_recovery import recover_candidate
+                input_lid = self._find_input_layer_id(net)
+                if input_lid is not None:
+                    # The root merges optimized margins and SCE back into the
+                    # original order. The iterate sum still has only pending
+                    # rows. Keep recovery entirely on that same compact axis.
+                    extrema = sce.reshape(-1, *input_shape)
+                    recovery_slack = slack
+                    if pending is not None:
+                        extrema = extrema.index_select(0, pending)
+                        recovery_slack = slack.index_select(1, pending)
+                    hit = recover_candidate(
+                        net, bounds_dict[input_lid], extrema,
+                        dual_result.sce_sum, self.last_alpha_iterations if optimize else 0,
+                        recovery_slack, ~certified,
+                    )
+                    if hit is not None:
+                        lane, witness = hit
+                        chosen_sce[lane] = witness.flatten()
             x_candidate[:, input_ids] = chosen_sce.to(device=device, dtype=dtype)
         else:
             statuses = tuple(
@@ -882,6 +979,7 @@ class DualSolver(Solver):
         relations: RelationTerm | None = None,
         lam: torch.Tensor | None = None,
         _split_bounds_hardened: bool = False,
+        collect_primal: bool = False,
     ) -> DualResult:
         """Batched certified lower bound on c^T @ output (DAG-aware).
 
@@ -1040,6 +1138,7 @@ class DualSolver(Solver):
                 stop_criterion=stop_criterion,
                 relations=relations,
                 incremental_lambda=lam,
+                collect_primal=collect_primal,
             )
             if return_optimized:
                 return result
@@ -1120,7 +1219,9 @@ class DualSolver(Solver):
                 if relations is not None and lam is not None and lid in relations.pairs:
                     # The relation term acts on this layer's outputs before its
                     # handler, so nu is the coefficient the handler relaxes.
-                    nu_here = relations.apply(lid, nu_here, lam, M)
+                    nu_here, shift = relations.contribution(lid, nu_here, lam, M)
+                    if shift is not None:
+                        obj = obj + shift
 
                 if return_nu_per_layer and k == LayerKind.RELU.value:
                     nu_snapshot[lid] = nu_here.detach().clone()
@@ -1428,6 +1529,7 @@ class DualSolver(Solver):
         stop_criterion: Callable[[torch.Tensor], bool | torch.Tensor] | None = None,
         relations: RelationTerm | None = None,
         incremental_lambda: torch.Tensor | None = None,
+        collect_primal: bool = False,
     ) -> DualResult:
         """Joint α/η optimization: iterative dual lower-bound refinement.
 
@@ -1593,7 +1695,10 @@ class DualSolver(Solver):
                 relations=relations, lam=lam, _split_bounds_hardened=not refresh_forward,
             )
 
-        best = BestDualIterate(c.new_full((B, M), float("-inf")), policy.stagnation_tol)
+        best = BestDualIterate(
+            c.new_full((B, M), float("-inf")), policy.stagnation_tol,
+            collect_primal=collect_primal,
+        )
         for lid, tree in alphas.items():
             for saved, value in zip(
                 _alpha_tree_leaves(best_alpha_state[lid]), _alpha_tree_leaves(tree), strict=True,
@@ -1619,6 +1724,7 @@ class DualSolver(Solver):
             margins=best.combined(), sce=best.sce, alpha_state=best_alpha_state, eta_state=best_eta_state,
             dual_margins=best.bounds.flatten(), forward_margins=best.forward,
             lambda_state=best_lambda,
+            sce_sum=best.sce_sum,
         )
 
     def _harden_split_bounds(

@@ -23,6 +23,8 @@ from __future__ import annotations
 import logging
 import math
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 
@@ -145,6 +147,19 @@ def forward_frame_row_lower_bounds(frame: ForwardFrame, c: torch.Tensor, M: int)
 # dense linear-bound A matrix; caller ``forward_X`` falls back to
 # interval-only via ``_box_X`` + ``_reset_forward_box``. Sound (interval
 # is always sound), looser bounds at the bailed layer.
+_INTERVAL_SEED = ContextVar("interval_seed", default=False)
+
+
+@contextmanager
+def interval_seed():
+    """Skip dense symbolic identities and use the existing interval fallback."""
+    token = _INTERVAL_SEED.set(True)
+    try:
+        yield
+    finally:
+        _INTERVAL_SEED.reset(token)
+
+
 _DENSE_LIN_BOUND_MAX_DIM: int = 10_000
 
 
@@ -941,6 +956,8 @@ def _fwd_dense(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
     :func:`_lin_bound_lane_chunk`) and reassembled; interval fallback is kept
     only for the case where a single lane does not fit.
     """
+    if _INTERVAL_SEED.get():
+        return None
     W = layer.params["weight"]
     lin = _match_lin_input_dim(lin, W.shape[1])
     B = lin.b_lb.shape[0]
@@ -1148,7 +1165,7 @@ def _explicit_lin(lin: LinearBound) -> Optional[LinearBound]:
     if lin.A_lb is not None and lin.A_ub is not None:
         return lin
     B, n = lin.b_lb.shape
-    if n > _DENSE_LIN_BOUND_MAX_DIM:
+    if _INTERVAL_SEED.get() or n > _DENSE_LIN_BOUND_MAX_DIM:
         return None
     eye = torch.eye(n, device=lin.b_lb.device, dtype=lin.b_lb.dtype).unsqueeze(0).expand(B, n, n)
     return LinearBound(
@@ -1217,7 +1234,7 @@ def _fwd_conv2d(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[Linear
 
     if lin.A_lb is None or lin.A_ub is None:
         B, curr_dim = lin.b_lb.shape
-        if curr_dim > _DENSE_LIN_BOUND_MAX_DIM:
+        if _INTERVAL_SEED.get() or curr_dim > _DENSE_LIN_BOUND_MAX_DIM:
             return None
         device, dtype = lin.b_lb.device, lin.b_lb.dtype
         eye = torch.eye(curr_dim, device=device, dtype=dtype).unsqueeze(0).expand(B, curr_dim, curr_dim)
@@ -1386,6 +1403,101 @@ def _fwd_conv2d_interval(layer: Layer, lb: torch.Tensor, ub: torch.Tensor
     if bias is not None:
         mid = mid + bias.view(1, -1, 1, 1)
     return (mid - spread).flatten(start_dim=1), (mid + spread).flatten(start_dim=1)
+
+
+def _convtranspose2d_shapes(layer: Layer) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Check the NCHW geometry once per call. Never infer a square grid."""
+    p = layer.params
+    x, y = layer.get_tuple("input_shape"), layer.get_tuple("output_shape")
+    if (len(x) not in (3, 4) or len(y) not in (3, 4)
+            or p.get("padding_mode", "zeros") != "zeros"
+            or p.get("data_format", "NCHW") not in ("CHW", "NCHW")):
+        raise ValueError("CONVTRANSPOSE2D needs explicit channel-first shapes and zero padding")
+    # pair_2d casts its elements to int. Reject fractional or string-valued
+    # parameters before that conversion could silently alter the map.
+    for name in ("kernel_size", "stride", "padding", "dilation", "output_padding", "groups"):
+        raw = p.get(name, 1)
+        values = raw if isinstance(raw, (tuple, list)) else (raw,)
+        if not all(type(v) is int for v in values):
+            raise ValueError(f"CONVTRANSPOSE2D {name} must contain integers")
+    ci, h, w = x[-3:]
+    co, oh, ow = y[-3:]
+    stride, padding, dilation, groups = _conv_args(layer)
+    extra = pair_2d(p.get("output_padding", 0))
+    kernel = pair_2d(p["kernel_size"])
+    weight, bias = p["weight"], p.get("bias")
+    if (min(ci, co, h, w, oh, ow, groups, *stride, *dilation, *kernel) <= 0
+            or min(*padding, *extra) < 0 or ci % groups or co % groups
+            or ci != p["in_channels"] or co != p["out_channels"]
+            or tuple(weight.shape) != (ci, co // groups, *kernel)
+            or (bias is not None and tuple(bias.shape) != (co,))):
+        raise ValueError("inconsistent CONVTRANSPOSE2D channels, parameters or weights")
+    for n, out, s, pad, d, k, op in zip((h, w), (oh, ow), stride, padding, dilation, kernel, extra):
+        if op >= max(s, d) or out != (n - 1) * s - 2 * pad + d * (k - 1) + op + 1:
+            raise ValueError("inconsistent CONVTRANSPOSE2D output shape or output_padding")
+    return (ci, h, w), (co, oh, ow)
+
+
+def _fwd_convtranspose2d(
+    layer: Layer, lb: torch.Tensor, ub: torch.Tensor,
+    lin: LinearBound | None = None, frame: Frame | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, LinearBound | None]:
+    """Use the Conv2D interval and symbolic kernels on the zero-inserted grid.
+
+    An input site i contributes tap k to output i*s - p + k*d. Reversing
+    the taps makes this a unit-stride correlation with padding d*(K-1)-p.
+    Output padding extends the trailing edge only. Groups stay disjoint.
+    """
+    (ci, h, w), (co, oh, ow) = _convtranspose2d_shapes(layer)
+    if lb.shape != ub.shape or lb.ndim < 2 or lb.flatten(1).shape[1] != ci * h * w:
+        raise ValueError("CONVTRANSPOSE2D input box does not match its declared shape")
+    stride, padding, dilation, groups = _conv_args(layer)
+    extra = pair_2d(layer.params.get("output_padding", 0))
+    weight = layer.params["weight"]
+    kh, kw = weight.shape[-2:]
+    kernel = weight.reshape(groups, ci // groups, co // groups, kh, kw)
+    kernel = kernel.transpose(1, 2).flatten(0, 1).flip((-2, -1)).contiguous()
+    ph, pw = (d * (k - 1) - p for d, k, p in zip(dilation, (kh, kw), padding))
+    # Negative correlation padding removes sites from both ends.
+    ch, cw = max(-ph, 0), max(-pw, 0)
+    gh, gw = (h - 1) * stride[0] + 1, (w - 1) * stride[1] + 1
+    nh, nw = gh + extra[0], gw + extra[1]
+
+    def expand(t: torch.Tensor) -> torch.Tensor:
+        # The optional last axis indexes the original symbolic coordinates.
+        if (nh, nw) == (h, w) and not (ch or cw):
+            return t
+        tail = t.shape[2:]
+        grid = t.new_zeros(t.shape[0], ci, nh, nw, *tail)
+        grid[:, :, :gh:stride[0], :gw:stride[1]] = t.reshape(t.shape[0], ci, h, w, *tail)
+        return grid[:, :, ch:nh - ch, cw:nw - cw].flatten(1, 3)
+
+    conv = Layer(layer.id, LayerKind.CONV2D.value, {
+        "in_channels": ci, "out_channels": co, "kernel_size": (kh, kw),
+        "weight": kernel, "bias": layer.params.get("bias"),
+        "stride": 1, "padding": (max(ph, 0), max(pw, 0)), "dilation": dilation,
+        "groups": groups, "input_shape": (1, ci, nh - 2 * ch, nw - 2 * cw),
+        "output_shape": (1, co, oh, ow),
+    }, [], [])
+    low, high = _fwd_conv2d_interval(conv, expand(lb.flatten(1)), expand(ub.flatten(1)))
+    # Keep compact input coordinates through a generator. A lazy identity
+    # refers to the old grid, so it must never be reused on the enlarged one.
+    if lin is None or frame is None or lin.A_lb is None or lin.A_ub is None:
+        return low, high, None
+    # Guard the expanded input allocation too: it can exceed the size of
+    # the output coefficient matrices when the channel count decreases.
+    chunk = _lin_bound_lane_chunk(
+        len(lb), max(ci * nh * nw, co * oh * ow), lin.A_lb.shape[-1], lb,
+        _LIN_BOUND_CHUNK_TRANSIENT_CONV2D + 1, layer.id, "convtranspose2d")
+    if chunk is None:
+        return low, high, None
+
+    def compose(start: int, end: int) -> LinearBound | None:
+        sub = _lin_lanes(lin, start, end)
+        expanded = LinearBound(expand(sub.A_lb), expand(sub.b_lb), expand(sub.A_ub), expand(sub.b_ub))
+        return _fwd_conv2d(conv, expanded, frame)
+
+    return low, high, _run_lanes(len(lb), chunk, compose)
 
 
 def _fwd_maxpool2d(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2027,6 +2139,12 @@ def refresh_bounds(
             parent = values[preds[0]]
             lb, ub = _fwd_conv2d_interval(layer, parent.lb, parent.ub)
             lb, ub = lb.flatten(1), ub.flatten(1)
+        elif kind == LayerKind.CONVTRANSPOSE2D.value:
+            parent = values[preds[0]]
+            lb, ub, _ = _fwd_convtranspose2d(layer, parent.lb, parent.ub)
+        elif kind in (LayerKind.CONV1D.value, LayerKind.CONV3D.value):
+            from .tf_spatial import interval_spatial
+            lb, ub = interval_spatial(layer, values[preds[0]])
         elif kind == LayerKind.ADD.value:
             # Use operand multiplicity, not unique predecessor identities.
             summed = _sum_interval_bounds([values[pid] for pid in preds])

@@ -14,11 +14,13 @@
 # remain under no_grad via their own outer guards.
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from typing import Tuple, Callable, Dict, Any, List, Final
 from act.back_end.core import Bounds
-from act.back_end.interval_tf.tf_mlp import _sin_interval, _cos_interval, _quantize_params_flat, _quantize_qdq_value
+from act.back_end.interval_tf.tf_mlp import _sin_interval, _cos_interval
 from .tf_forward import (
     LinearBound, Frame, _reset_forward_box, _box_result, _concretize,
     _fwd_elementwise_planes, _intersect_boxes,
@@ -168,7 +170,21 @@ def dual_smooth_backward(
 
     l = l_B.unsqueeze(1)                                          # [B, 1, n]
     u = u_B.unsqueeze(1)                                          # [B, 1, n]
-    k_lower, b_lower, k_upper, b_upper = planes_fn(l, u)
+    # The curvature and degeneracy checks synchronize with the host. For
+    # fixed bounds perform them during warm-up, before CUDA graph capture.
+    # Never cache a differentiable plane or share it between activations.
+    cacheable = not (bounds.lb.requires_grad or bounds.ub.requires_grad
+                     or bounds.lb.is_inference() or bounds.ub.is_inference())
+    cached = bounds.__dict__.get("_smooth_planes") if cacheable else None
+    if (cached is not None and cached[0] is planes_fn and cached[1] == l.shape
+            and cached[2] == (bounds.lb._version, bounds.ub._version)):
+        planes = cached[3]
+    else:
+        planes = planes_fn(l, u)
+        if cacheable and not any(t.requires_grad for t in planes):
+            object.__setattr__(bounds, "_smooth_planes",
+                               (planes_fn, l.shape, (bounds.lb._version, bounds.ub._version), planes))
+    k_lower, b_lower, k_upper, b_upper = planes
 
     v = v_flat.view(B, M, n)                                      # [B, M, n] view
     v_pos = v >= 0                                                # [B, M, n]
@@ -373,6 +389,122 @@ def dual_cos_backward(nu: torch.Tensor, bounds: Bounds, M: int = 1):
 
 # ---- QUANTIZE / QDQ real-valued map ----
 
+_AFFINE_QDQ = ContextVar("affine_qdq", default=False)
+
+
+@contextmanager
+def quantize_affine():
+    """Route a separate dual sweep through quantizers.
+
+    A scalar interval alone can be tighter at its endpoints. Keep that sweep
+    as the default and use these planes to expose correlations across a QDQ.
+    """
+    token = _AFFINE_QDQ.set(True)
+    try:
+        yield
+    finally:
+        _AFFINE_QDQ.reset(token)
+
+
+def _qdq_image(L: Any, bounds: Bounds):
+    """Compute the monotone image, broadcasting parameters across lanes.
+
+    The converter expands per-axis scales to one flattened *sample*. Scalar
+    parameters, including the code range, need no activation-sized arrays.
+    """
+    p = L.params
+    if bounds.lb.shape != bounds.ub.shape:
+        raise ValueError("QDQ interval endpoints have different shapes")
+    B = bounds.lb.shape[0] if bounds.lb.ndim >= 2 else 1
+    lo, hi = bounds.lb.reshape(B, -1), bounds.ub.reshape(B, -1)
+    qmin, qmax = float(p["qmin"]), float(p["qmax"])
+    if not (qmin.is_integer() and qmax.is_integer() and qmin <= qmax):
+        raise ValueError("QDQ requires an ordered integral code range")
+
+    def param(x):
+        v = x.to(lo).reshape(-1)
+        if v.numel() in (1, lo.shape[1]):
+            return v.unsqueeze(0)
+        if v.numel() == lo.numel():
+            return v.reshape_as(lo)
+        raise ValueError(f"QDQ parameter size {v.numel()} incompatible with {tuple(lo.shape)}")
+
+    s, z = p["scale"], p["zero_point"]
+    scale, zp = param(s), param(z)
+    # Validation is data-independent. Avoid synchronizing every activation in
+    # every backward sweep or checking a CUDA scalar inside graph capture.
+    cache = getattr(L, "cache", None)
+    key = None if s.is_inference() or z.is_inference() else (
+        s._version, z._version, lo.device, lo.dtype, qmin, qmax)
+    prev = cache.get("_qdq_valid") if cache is not None else None
+    if (prev is None or key is None or prev[0] is not s or prev[1] is not z or prev[2] != key):
+        if not bool((torch.isfinite(scale) & (scale > 0)).all() &
+                    ((zp >= qmin) & (zp <= qmax) & (zp == zp.round())).all()):
+            raise ValueError("QDQ requires positive finite scales and in-range integer zero points")
+        if cache is not None and key is not None:
+            cache["_qdq_valid"] = (s, z, key)
+    # NaN or inverted boxes cannot establish a singleton. Retain the full
+    # quantizer range for that coordinate, including when an endpoint is infinite.
+    ordered = lo <= hi
+    # Rounding x/s to a floating half-integer can make ties-to-even choose
+    # the wrong code relative to the real quotient. Enclose both sides of
+    # that transition, allowing also for a rounded reciprocal and multiply.
+    # An exact power-of-two scale changes only the exponent near any tie.
+    f = torch.finfo(lo.dtype)
+    exact = torch.frexp(scale)[0] == .5
+    step = torch.where(exact, 0., 4 * f.eps * torch.ones_like(scale))
+    low_code, high_code = qmin - zp, qmax - zp
+
+    def endpoint(x, direction):
+        ratio = x / scale
+        pad = torch.where(torch.isfinite(ratio), ratio.abs(), 0.) * step
+        code = torch.round(ratio + direction * pad).clamp(min=low_code, max=high_code)
+        value = scale * code
+        # A representable code times the scale may need one more ulp to
+        # include the real dequantized value. Zero remains exactly zero.
+        neighbor = torch.nextafter(value.detach(), torch.full_like(scale, direction * torch.inf))
+        if value.requires_grad:
+            # nextafter has no autograd derivative. Treat only its one-ulp
+            # correction as fixed during a differentiable sweep.
+            neighbor = torch.where(torch.isfinite(value),
+                                   neighbor + (value - value.detach()), neighbor)
+        return torch.where(exact | (code == 0), value, neighbor)
+
+    a = endpoint(torch.where(ordered, lo, -torch.inf), -1.)
+    b = endpoint(torch.where(ordered, hi, torch.inf), 1.)
+    return lo, hi, scale, a, b
+
+
+def _qdq_planes(lo, hi, scale, a, b):
+    """Return monotone lower/upper affine supports of a saturated staircase.
+
+    Let [a,b] be the endpoint image and e the half-step plus rounding guard.
+    Except at the top code, Q(x) >= x-e, so Q(x) >= min(b, x-e).
+    Also Q(x) >= a. A lower line of slope k in [0,1] can start at
+    (a+e,a) if its height at hi is at most b. Reflect for the upper line.
+    This needs no enumeration of thresholds or floating point comparisons
+    that distinguish the two tie-to-even directions.
+    """
+    f = torch.finfo(lo.dtype)
+    mag = torch.maximum(scale, torch.maximum(a.abs(), b.abs()))
+    # In the non-clipped range both x and s*round(x/s) are O(mag).
+    # Allow for the division, product, and for rounding the supporting lines.
+    guard = (8 * f.eps) * mag + 8 * f.tiny
+    err = scale * .5 + guard
+    width = b - a
+    live = (torch.isfinite(lo) & torch.isfinite(hi) & (lo < hi)
+            & torch.isfinite(width) & (width > scale * .5) & (scale >= f.tiny))
+    denom = torch.where(live, width, 1.)
+    lower = denom / torch.maximum(denom, hi - (a + err))
+    upper = denom / torch.maximum(denom, b - err - lo)
+    # Explicitly cap both intercepts using the actual rounded slope.
+    c_lo = torch.minimum((1. - lower) * a - lower * err, b - lower * hi) - guard
+    c_hi = torch.maximum((1. - upper) * b + upper * err, a - upper * lo) + guard
+    live = live & torch.isfinite(c_lo) & torch.isfinite(c_hi)
+    return (torch.where(live, lower, 0.), torch.where(live, c_lo, a),
+            torch.where(live, upper, 0.), torch.where(live, c_hi, b))
+
+
 @torch.no_grad()
 def forward_quantize(
     L: Any, parent_boxes: List[Bounds], parent_lins: List[LinearBound],
@@ -381,13 +513,8 @@ def forward_quantize(
 ) -> Tuple[Bounds, Bounds, LinearBound, Frame]:
     parent_box = parent_boxes[0]
     pre_lb, pre_ub = parent_box.lb, parent_box.ub
-    n = pre_lb.numel()
-    scale, zp, qmin, qmax = _quantize_params_flat(L.params, f"quantize:{L.id}", n, pre_lb.device, pre_lb.dtype)
-    lo = pre_lb.reshape(-1)
-    hi = torch.maximum(pre_ub.reshape(-1), lo)
-    z_lo = _quantize_qdq_value(lo, scale, zp, qmin, qmax)
-    z_hi = _quantize_qdq_value(hi, scale, zp, qmin, qmax)
-    out = Bounds(torch.minimum(z_lo, z_hi).reshape_as(pre_lb), torch.maximum(z_lo, z_hi).reshape_as(pre_ub))
+    _, _, _, a, b = _qdq_image(L, parent_box)
+    out = Bounds(a.reshape_as(pre_lb), b.reshape_as(pre_ub))
     stored = out if post_activation else Bounds(pre_lb, pre_ub)
     lin, frame = _reset_forward_box(out.lb, out.ub, device, dtype)
     return stored, out, lin, frame
@@ -405,13 +532,18 @@ def backward_quantize(L: Any, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
 
 
 def dual_quantize_backward(L: Any, nu: torch.Tensor, bounds: Bounds, M: int = 1):
-    n = bounds.lb.numel()
-    scale, zp, qmin, qmax = _quantize_params_flat(L.params, f"quantize:{L.id}", n, bounds.lb.device, bounds.lb.dtype)
-    lo = bounds.lb.reshape(-1)
-    hi = torch.maximum(bounds.ub.reshape(-1), lo)
-    z_lo = _quantize_qdq_value(lo, scale, zp, qmin, qmax).reshape_as(bounds.lb)
-    z_hi = _quantize_qdq_value(hi, scale, zp, qmin, qmax).reshape_as(bounds.ub)
-    return _dual_constant_box_backward(nu, torch.minimum(z_lo, z_hi), torch.maximum(z_lo, z_hi), M)
+    lo, hi, scale, a, b = _qdq_image(L, bounds)
+    if (M < 1 or len(nu) % M or len(lo) not in (1, len(nu) // M)
+            or nu.flatten(1).shape[1] != lo.shape[1]):
+        raise ValueError("QDQ objective and preactivation dimensions do not align")
+    if not _AFFINE_QDQ.get() or lo.dtype not in (torch.float32, torch.float64):
+        return _dual_constant_box_backward(nu, a, b, M)
+    k_lo, b_lo, k_hi, b_hi = _qdq_planes(lo, hi, scale, a, b)
+    v = nu.reshape(len(nu) // M, M, -1)
+    pos = v >= 0
+    slope = torch.where(pos, k_lo[:, None], k_hi[:, None])
+    bias = torch.where(pos, b_lo[:, None], b_hi[:, None])
+    return (v * slope).reshape(len(nu), -1), (v * bias).sum(-1).reshape(-1)
 
 
 if __name__ == "__main__":

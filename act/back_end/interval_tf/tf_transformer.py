@@ -176,7 +176,11 @@ def softmax_rowsize(L: Layer, bounds: Bounds) -> Optional[int]:
         return int(bounds.lb.shape[-1])
     shape = tuple(int(d) for d in cast(Tuple[int, ...], input_shape))
     axis = axis if axis >= 0 else len(shape) + axis
-    if axis == len(shape) - 1 and bounds.lb.numel() % shape[axis] == 0:
+    # In row-major order a suffix of singleton dimensions leaves the
+    # reduced axis contiguous. Never group entries across verifier lanes.
+    if (0 <= axis < len(shape) and shape[axis] > 0
+            and all(size == 1 for size in shape[axis + 1:])
+            and bounds.lb.flatten(1).shape[1] % shape[axis] == 0):
         return int(shape[axis])
     return None
 

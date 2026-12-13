@@ -24,9 +24,11 @@ from .tf_mlp import (
 )
 from .tf_cnn import (
     backward_conv1d, forward_conv1d,
+    backward_convtranspose2d, forward_convtranspose2d,
     backward_conv2d, backward_maxpool2d, backward_avgpool2d, backward_upsample,
     forward_conv2d, forward_maxpool2d, forward_avgpool2d, forward_upsample,
 )
+from .tf_spatial import forward_spatial, backward_spatial
 from .tf_smooth import (
     _dual_constant_box_backward, forward_square, backward_square,
     backward_sigmoid, backward_tanh, backward_erf, backward_sqrt, backward_sin, backward_cos, backward_quantize,
@@ -546,6 +548,8 @@ class DualTF:
         (LayerKind.QUANTIZE.value, forward_quantize, backward_quantize),
         (LayerKind.CONV1D.value, forward_conv1d, backward_conv1d),
         (LayerKind.CONV2D.value, forward_conv2d, backward_conv2d),
+        (LayerKind.CONV3D.value, forward_spatial, backward_spatial),
+        (LayerKind.CONVTRANSPOSE2D.value, forward_convtranspose2d, backward_convtranspose2d),
         (LayerKind.MAXPOOL2D.value, forward_maxpool2d, backward_maxpool2d),
         (LayerKind.AVGPOOL2D.value, forward_avgpool2d, backward_avgpool2d),
         (LayerKind.UPSAMPLE.value, forward_upsample, backward_upsample),

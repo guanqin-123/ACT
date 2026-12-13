@@ -1410,62 +1410,44 @@ def coarsen(
         )
         retained &= ~(eligible[:, None] & (costs == 0).all(1))
         return literals.masked_fill(~retained, 0)
-    next_in_cost_order: Dict[int, int] = {}
-    for lane in range(n_lanes):
-        valid_slots = torch.where(literals[lane] != 0)[0]
-        if valid_slots.numel() == 0:
-            continue
-        lane_costs = costs[lane].index_select(1, valid_slots)
-        lane_slack = slack[lane]
-        if not bool(torch.isfinite(lane_costs).all().item()) or not bool(
-            torch.isfinite(lane_slack).all().item()
-        ):
-            continue
-        delta = delta_abs + delta_rel * lane_slack.abs()
-        if bool((lane_slack <= delta).any().item()):
-            continue
-        budget = theta * lane_slack - delta
-        denominator = budget.clamp(min=torch.finfo(budget.dtype).tiny)
-        ratios = (lane_costs / denominator[:, None]).amax(dim=0)
-        ordered = sorted(
-            range(valid_slots.numel()),
-            key=lambda pos: (
-                float(ratios[pos].item()),
-                int(literals[lane, valid_slots[pos]].abs().item()) - 1,
-                int(valid_slots[pos].item()),
-            ),
-        )
-        running = torch.zeros_like(lane_slack)
-        for position in ordered:
-            candidate = running + lane_costs[:, position]
-            slot = int(valid_slots[position].item())
-            if not bool((candidate <= budget.clamp(min=0)).all().item()):
-                next_in_cost_order[lane] = slot
-                break
-            retained[lane, slot] = False
-            running = candidate
+    if not n_lanes or not width:
+        return literals.clone()
 
-    candidates: List[int] = []
-    next_slots: List[int] = []
+    # Padding has no cost even when the caller leaves nonfinite sentinels there.
+    costs = costs.masked_fill(~retained[:, None, :], 0.)
+    delta = delta_abs + delta_rel * slack.abs()
+    eligible = (
+        (torch.isfinite(slack) & (slack > delta)).all(1)
+        & torch.isfinite(costs).all(dim=(1, 2))
+    )
+    budget = theta * slack - delta
+    denominator = budget.clamp_min(torch.finfo(budget.dtype).tiny)
+    ratios = (costs / denominator[:, :, None]).amax(1)
+
+    # Two stable sorts preserve signed column and slot tie breaks. Even a
+    # finite cost can yield an infinite ratio for a near-zero budget.
+    columns = literals.abs().masked_fill(~retained, torch.iinfo(literals.dtype).max)
+    by_column = columns.argsort(dim=1, stable=True)
+    priority = ratios.masked_fill(~retained, torch.inf).gather(1, by_column)
+    order = by_column.gather(1, priority.argsort(dim=1, stable=True))
+    ordered_costs = costs.gather(2, order[:, None, :].expand_as(costs))
+    fits = (ordered_costs.cumsum(2) <= budget.clamp_min(0)[:, :, None]).all(1)
+    rank = torch.arange(width, device=literals.device)
+    first_blocked = torch.where(fits, width, rank).amin(1)
+    delete = eligible[:, None] & (rank < first_blocked[:, None])
+    proposal = literals.masked_fill(torch.zeros_like(retained).scatter_(1, order, delete), 0)
+
     if recheck_k > 0:
-        for lane, slot in next_in_cost_order.items():
-            candidates.append(lane)
-            next_slots.append(slot)
-            if len(candidates) == recheck_k:
-                break
-    if candidates:
-        assert recheck is not None
-        rows = torch.tensor(candidates, dtype=torch.long, device=literals.device)
-        candidate_mask = retained.index_select(0, rows).clone()
-        for local, slot in enumerate(next_slots):
-            candidate_mask[local, slot] = False
-        candidate = literals.index_select(0, rows).masked_fill(~candidate_mask, 0)
-        passing = recheck(candidate, rows)
-        for local, passed in enumerate(passing.tolist()):
-            if passed:
-                retained[candidates[local], next_slots[local]] = False
-
-    return literals.masked_fill(~retained, 0)
+        # Exactly one optional batched replay, in original lane order.
+        rows = torch.where(eligible & (first_blocked < width))[0][:recheck_k]
+        if rows.numel():
+            assert recheck is not None
+            slots = order[rows, first_blocked[rows]]
+            candidate = proposal.index_select(0, rows)
+            candidate.scatter_(1, slots[:, None], 0)
+            passing = recheck(candidate, rows)
+            proposal[rows, slots] = proposal[rows, slots].masked_fill(passing, 0)
+    return proposal
 
 
 def validate_climb_config(config: BaBConfig) -> None:

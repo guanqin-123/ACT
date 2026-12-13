@@ -435,6 +435,9 @@ def _matmul_shapes(x_shape, y_shape):
     return G, I, K, J
 
 
+_MATMUL_BOX_WORKSPACE_BYTES = 128 * 2**20
+
+
 def _matmul_mccormick_box(x_l, x_u, y_l, y_u, G, I, K, J):
     """Four-corner McCormick interval box of ``Z`` flattened to ``[B, G*I*J]``."""
     B = x_l.shape[0]
@@ -442,7 +445,29 @@ def _matmul_mccormick_box(x_l, x_u, y_l, y_u, G, I, K, J):
     xu = x_u.reshape(B, G, I, K).unsqueeze(-1)
     yl = y_l.reshape(B, G, K, J).unsqueeze(-3)
     yu = y_u.reshape(B, G, K, J).unsqueeze(-3)
-    lo, hi = four_corner_envelope(xl, xu, yl, yu, sum_axis=-2)
+    # At stack time the four products coexist with four stacked copies.
+    # Tile only independent batch, group and output rows. Each reduction
+    # still sees the entire K by J grid, the minimum possible tile here.
+    itemsize = max(t.element_size() for t in (xl, xu, yl, yu))
+    rows = max(1, _MATMUL_BOX_WORKSPACE_BYTES // max(1, 8 * K * J * itemsize))
+    if B * G * I <= rows:
+        lo, hi = four_corner_envelope(xl, xu, yl, yu, sum_axis=-2)
+        return lo.reshape(B, -1), hi.reshape(B, -1)
+
+    ni = min(I, rows)
+    ng = min(G, rows // ni)
+    nb = min(B, rows // (ng * ni))
+    for b in range(0, B, nb):
+        for g in range(0, G, ng):
+            group = (slice(b, b + nb), slice(g, g + ng))
+            for i in range(0, I, ni):
+                dst = (*group, slice(i, i + ni))
+                lower, upper = four_corner_envelope(
+                    xl[dst], xu[dst], yl[group], yu[group], sum_axis=-2)
+                if b == g == i == 0:
+                    lo = lower.new_empty((B, G, I, J))
+                    hi = upper.new_empty((B, G, I, J))
+                lo[dst], hi[dst] = lower, upper
     return lo.reshape(B, -1), hi.reshape(B, -1)
 
 
@@ -764,6 +789,18 @@ def _finish_vector_forward(
     return stored, out, lin, frame
 
 
+# One row-local plane has one coefficient per output and input in that
+# row. Several planes and intermediate arrays coexist. Bound the size
+# before constructing even the identity seed or pairwise differences.
+_SOFTMAX_PLANE_BYTES = 16 * 2**20
+
+
+def _large_softmax(x: torch.Tensor, row: int) -> bool:
+    if row < 1 or x.ndim < 2 or x.flatten(1).shape[1] % row:
+        raise ValueError(f"Invalid SOFTMAX row width {row} for {tuple(x.shape)}")
+    return x.numel() * row * x.element_size() > _SOFTMAX_PLANE_BYTES
+
+
 def forward_softmax(L, parent_boxes, parent_lins, parent_frames, preds,
                     post_activation, device, dtype):
     """Dual forward box for row-wise softmax via the local relaxation envelope.
@@ -774,13 +811,20 @@ def forward_softmax(L, parent_boxes, parent_lins, parent_frames, preds,
     pre-activation box is stored for the backward pass when bounds are kept
     pre-activation.
     """
-    from .tf_forward import _intersect_boxes
+    from .tf_forward import _box_result, _intersect_boxes
 
     parent_box = parent_boxes[0]
     pre_lb, pre_ub = parent_box.lb, parent_box.ub
     row = softmax_rowsize(L, parent_box)
     if row is None:
-        raise NotImplementedError("Dual SOFTMAX requires contiguous last-axis rows")
+        raise NotImplementedError("Dual SOFTMAX requires contiguous rows")
+    if _large_softmax(pre_lb, row) or row == 1:
+        # Every probability lies in [0, 1]. A singleton row is exactly 1.
+        # Reset the symbolic coordinates and preserve the preactivation
+        # contract expected by backward_softmax.
+        lo = torch.ones_like(pre_lb) if row == 1 else torch.zeros_like(pre_lb)
+        _, out, lin, frame = _box_result(lo, torch.ones_like(pre_ub), device, dtype)
+        return out if post_activation else parent_box, out, lin, frame
     planes, l_g, u_g = _vector_local_planes(pre_lb, pre_ub, row, _softmax_local_planes)
     out_lb, out_ub = _vector_planes_box(planes, l_g, u_g, pre_lb.shape[0])
     out_lb = out_lb.clamp(0.0, 1.0)
@@ -809,7 +853,16 @@ def backward_softmax(L, nu, bounds_dict, preds, M: int = 1, alpha=None):
         raise ValueError(f"SOFTMAX expects 1 predecessor, got {len(preds)}")
     row = softmax_rowsize(L, bounds)
     if row is None:
-        raise NotImplementedError("Dual SOFTMAX requires contiguous last-axis rows")
+        raise NotImplementedError("Dual SOFTMAX requires contiguous rows")
+    if (M < 1 or len(nu) % M or len(bounds.lb) not in (1, len(nu) // M)
+            or nu.flatten(1).shape[1] != bounds.lb.flatten(1).shape[1]):
+        raise ValueError("SOFTMAX objective and preactivation lanes must align")
+    if _large_softmax(nu, row) or row == 1:
+        # Each row is a probability simplex. Its dot product with the
+        # objective is a convex combination bounded below by the smallest
+        # coefficient, independently for every row and every objective.
+        v = nu.reshape(len(nu), -1, row)
+        return [torch.zeros_like(nu.flatten(1))], v.amin(-1).sum(-1)
     nu_in, contrib = _dual_vector_backward(
         nu, bounds.lb, bounds.ub, row, _softmax_local_planes, M)
     return [nu_in], contrib

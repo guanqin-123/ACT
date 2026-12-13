@@ -23,11 +23,15 @@ AdamGroup = tuple[list[torch.nn.Parameter], float]
 class BestDualIterate:
     """Row-wise best evidence and the matching evaluated parameter values."""
 
-    def __init__(self, bounds: torch.Tensor, tolerance: float) -> None:
+    def __init__(
+        self, bounds: torch.Tensor, tolerance: float, *, collect_primal: bool = False,
+    ) -> None:
         self.bounds = bounds
         self.tolerance = tolerance
         self.forward: torch.Tensor | None = None
         self.sce: torch.Tensor | None = None
+        self.collect_primal = collect_primal
+        self.sce_sum: torch.Tensor | None = None
         self._by_row: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._by_lane: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._shared: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -71,6 +75,13 @@ class BestDualIterate:
             else:
                 torch.maximum(self.forward, result.forward_margins, out=self.forward)
         if result.sce is not None:
+            # The first evaluation always runs eagerly. In-place additions
+            # to that buffer are replayed by the graph, once per iteration.
+            if self.collect_primal:
+                if self.sce_sum is None:
+                    self.sce_sum = result.sce.detach().clone()
+                else:
+                    self.sce_sum.add_(result.sce)
             if self.sce is None:
                 self.sce = result.sce.detach().clone()
             else:

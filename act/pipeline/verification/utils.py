@@ -17,6 +17,7 @@ import logging
 import math
 from typing import Any
 import torch
+from act.back_end.layer_util import VarIds, VariableIds
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,28 @@ def _assert_dag(preds: dict[int, list[int]], succs: dict[int, list[int]], n_laye
         raise ValueError(f"Layer graph contains a cycle! Nodes: {cycle_nodes}")
 
 
+def _join_ids(operands: list[VariableIds]) -> VariableIds:
+    """Concatenate operand IDs without flattening large ranges to Python ints."""
+    if any(isinstance(ids, VarIds) for ids in operands):
+        return VarIds(tuple(run for ids in operands for run in VarIds.runs_of(ids)))
+    return [v for ids in operands for v in ids]
+
+
+def _ids_covered(inputs: VariableIds, sources: list[VariableIds]) -> bool:
+    """Exactly test set inclusion, merging adjacent or overlapping source ranges."""
+    if not isinstance(inputs, VarIds) and not any(isinstance(s, VarIds) for s in sources):
+        return set(inputs) <= set().union(*sources)
+    intervals = sorted((r.start, r.stop) for src in sources for r in VarIds.runs_of(src))
+    merged = []
+    for lo, hi in intervals:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return all(any(lo <= r.start and hi >= r.stop for lo, hi in merged)
+               for r in VarIds.runs_of(inputs))
+
+
 def _assert_dataflow(layers: list[Any], preds: dict[int, list[int]]) -> None:
     """Assert every layer reads its in_vars from its predecessors' out_vars.
 
@@ -75,11 +98,9 @@ def _assert_dataflow(layers: list[Any], preds: dict[int, list[int]]) -> None:
         layer_preds = preds.get(layer.id, [])
         if not layer.in_vars or not layer_preds:
             continue
-        produced = set().union(*(by_id[p].out_vars for p in layer_preds))
-        missing = set(layer.in_vars) - produced
-        assert not missing, (
-            f"Layer {layer.id} ({layer.kind}) reads {len(missing)}/{len(layer.in_vars)} "
-            f"input vars not produced by its predecessors "
+        sources = [by_id[p].out_vars for p in layer_preds]
+        assert _ids_covered(layer.in_vars, sources), (
+            f"Layer {layer.id} ({layer.kind}) reads input vars not produced by its predecessors "
             f"{[(p, by_id[p].kind) for p in layer_preds]}"
         )
 
@@ -276,13 +297,14 @@ def _convert_OnnxConcat(self, mod: nn.Module, node: fx.Node) -> None:
     args = [a for a in node.args if isinstance(a, fx.Node)]
     if not args:
         raise ValueError(f"OnnxConcat: no inputs at {node.name}")
-    all_vars: list[int] = []
+    operands = []
     shapes: list[tuple[int, ...]] = []
     for arg in args:
         if arg.name not in self.node_outputs and not self._ensure_constant_vars(arg.name):
             raise ValueError(f"OnnxConcat at {node.name}: input '{arg.name}' is neither a registered variable nor a resolvable constant")
-        all_vars.extend(self.node_outputs[arg.name])
+        operands.append(self.node_outputs[arg.name])
         shapes.append(self.node_shapes[arg.name])
+    all_vars = _join_ids(operands)
     norm_axis = axis if axis >= 0 else axis + len(shapes[0])
     out_shape = list(shapes[0])
     out_shape[norm_axis] = sum(int(s[norm_axis]) for s in shapes)
@@ -403,8 +425,9 @@ def _convert_OnnxGather(self, mod: nn.Module, node: fx.Node) -> None:
     self._register_node(node.name, layer_id)
 
 def _convert_OnnxMatMul(self, mod: nn.Module, node: fx.Node) -> None:
-    """OnnxMatMul: dispatches three cases by operand kind.
+    """OnnxMatMul: dispatches four cases by operand kind.
 
+    - const-2D × vector      → DENSE (weight as given)
     - var × const-2D weight  → DENSE (Linear-equivalent, W.T as weight)
     - var × const-1D weight  → SCALE + REDUCE_SUM (matrix-vector dot)
     - var × var              → MATMUL layer (bilinear; TF support deferred)
@@ -413,6 +436,17 @@ def _convert_OnnxMatMul(self, mod: nn.Module, node: fx.Node) -> None:
     x_node, w_node = args[0], args[1]
     x_var = x_node.name in self.node_outputs
     w_var = w_node.name in self.node_outputs
+
+    # W @ v is exactly the existing vector @ W.T lowering. Restrict to
+    # an actual initializer and a rank-one vector (no batch broadcasting).
+    left_weight = None
+    if (not x_var and w_var and x_node.op == "get_attr"
+            and len(self.node_shapes[w_node.name]) == 1):
+        matrix = self._resolve_constant_tensor(x_node.name)
+        if matrix is not None and matrix.ndim == 2:
+            left_weight = matrix.t()
+            x_node, w_node = w_node, x_node
+            x_var, w_var = True, False
 
     # const × var: materialise the constant via _ensure_constant_vars
     # then take the var × var branch below. Note matmul is
@@ -448,7 +482,7 @@ def _convert_OnnxMatMul(self, mod: nn.Module, node: fx.Node) -> None:
         self.shape = output_shape
         self._register_node(node.name, layer_id)
         return
-    W = self._resolve_constant_tensor(w_node.name)
+    W = left_weight if left_weight is not None else self._resolve_constant_tensor(w_node.name)
     if W is None:
         raise ValueError(f"OnnxMatMul at {node.name}: cannot resolve constant weight")
     self.prev_out = self.node_outputs[x_node.name].copy()
@@ -697,7 +731,7 @@ def _convert_OnnxSplit13(self, mod: nn.Module, node: fx.Node) -> None:
                             raise IndexError(f"OnnxSplit13 at {node.name}: chunk index {idx_arg}")
                         getitem_children.setdefault(index, []).append(n)
 
-    var_vars = list(self.prev_out)
+    var_vars = self.prev_out.copy()
     var_shape = self.shape
     # All chunk SLICEs read the split's data input; pin their predecessor to
     # that producing layer so graph-edge resolution can't mis-wire siblings to

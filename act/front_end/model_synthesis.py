@@ -336,12 +336,12 @@ def _build_batched_model(
         model=pytorch_model,
         output_spec=OutputSpecLayer(spec=batched_out),
     )
-    # Parameterless ONNX-converted models (e.g. some VNN-COMP graphs that inline
-    # constants) have an empty .parameters() iterator — fall back to CPU.
+    # ONNX MatMul initializers can be buffers with no trainable parameters.
+    # Preserve their device when wrapping the already converted model.
     try:
         model_device = next(pytorch_model.parameters()).device
     except StopIteration:
-        model_device = torch.device('cpu')
+        model_device = next(pytorch_model.buffers(), batched_lt.tensor).device
     vm = vm.to(model_device)
     
     return vm

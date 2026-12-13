@@ -396,6 +396,33 @@ class BaBConfig:
     llm_probe_log: bool = False
 
     method: str | None = None
+    # Optional search and bound refinement strategies.
+    kfsb_top2: bool = False
+    kfsb_compact: bool = False
+    phase_cuts: bool = False
+    multi_bounds: bool = False
+    multi_dual: bool = False
+    recover_witness: bool = False
+    phase_lp: bool = False
+    interval_root: bool = False
+    root_screen_only: bool = False
+    column_cuts: bool = False
+    shifted_cuts: bool = False
+    expand_cuts: bool = False
+    reuse_dual: bool = False
+    replay_prices: bool = False
+    bias_columns: bool = False
+    full_columns: bool = False
+    lane_columns: bool = False
+    climb_lift_rows: bool = False
+    pattern_pivot: bool = False
+    screen_rows: bool = False
+    substitute: bool = False
+    substitution_candidates: int = 128
+    climb_probes: bool = False
+    climb_by_row: bool = False
+    child_policy: Literal["full", "shared", "adaptive"] = "full"
+    profile_search: bool = False
 
     def __post_init__(self) -> None:
         self.validate()
@@ -409,6 +436,19 @@ class BaBConfig:
 
         The dataclass is mutable, so verify_bab_batched calls this again before it runs.
         """
+        if self.child_policy not in ("full", "shared", "adaptive"):
+            raise ConfigError("unknown child policy")
+        if type(self.substitution_candidates) is not int or self.substitution_candidates < 1:
+            raise ConfigError("substitution_candidates must be a positive integer")
+        if (self.substitute or self.screen_rows or self.phase_cuts or self.multi_bounds or self.multi_dual
+                or self.climb_probes or self.climb_by_row or self.child_policy != "full"):
+            if (self.solver_tier != "dual_alpha_eta" or self.root_bounds_reuse == "none"
+                    or self.climb_enabled or self.climb_tensor_frontier):
+                raise ConfigError("experimental search requires dual_alpha_eta, root reuse and no global CLIMB")
+        if (self.kfsb_top2 or self.kfsb_compact or self.climb_probes) and self.branching_method != "kfsb":
+            raise ConfigError("probe options require kfsb branching")
+        if self.climb_by_row and not self.spec_row_lanes:
+            raise ConfigError("row-local CLIMB requires spec_row_lanes")
         if (isinstance(self.kfsb_candidates, bool)
                 or not isinstance(self.kfsb_candidates, int) or self.kfsb_candidates < 1):
             raise ConfigError("kfsb_candidates must be a positive integer")
