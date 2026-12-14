@@ -12,32 +12,11 @@ import math
 import time
 
 import torch
-import torch.nn.functional as F
 
-from .vit_face_check import adjoint, plain
+from .transformer import VIT_GUARD
+from .vit_face_check import minimizing_face
 from .vit_faces import _split
-from .vit_interval import Ball, cat, where
-from .vit_interval import _add, _aff, _attention, _rad, _relu, _shape
-
-
-def _patch(replay, lo, hi):
-    """Omit generators only for exactly fixed input components."""
-    def unfold(x):
-        return F.unfold(x, 8, stride=8).transpose(1, 2)
-    box = Ball.endpoints(unfold(lo), unfold(hi))
-    rr = Ball(box.rad)
-    w = replay.w
-    weight = w['0.projection.weight'].flatten(1).T
-    c = Ball(box.mid) @ weight + w['0.projection.bias']
-    c = cat((w['0.cls_token'].reshape(1, 1, 48), c), 1) + w['0.positions']
-    token, variable = torch.nonzero(box.rad[0], as_tuple=True)
-    values = rr[0, token, variable, None] * weight[variable]
-    i = torch.arange(len(token), device=token.device)
-    mid = box.mid.new_zeros(len(token), 17, 48)
-    rad = torch.zeros_like(mid)
-    mid[i, 1+token] = values.mid
-    rad[i, 1+token] = values.rad
-    return cat((c, Ball(mid, rad))), rr
+from .vit_interval import Ball, cat, where, _rad, _relu
 
 
 def _gates(z, fixed, t):
@@ -60,25 +39,7 @@ def _gates(z, fixed, t):
 
 
 def _forward(replay, lo, hi, phase):
-    w = replay.w
-    x, radius = _patch(replay, lo, hi)
-    tape = []
-    for i in range(3):
-        a, b = f'1.{i}.0.fn.', f'1.{i}.1.fn.'
-        m = replay.mat[6*i:6*i+6]
-        h = replay.norm(x, a+'0.norm.')
-        q, k, v = [_shape(_aff(h, m[j], w[a+'1.'+name+'.bias']))
-                   for j, name in enumerate(('query', 'key', 'value'))]
-        y, t = _attention(q, k, v, False)
-        del q, k, v, h
-        x = _add(x, _aff(y.transpose(1, 2).reshape(len(y), -1, 48), m[3], w[a+'1.out.bias']))
-        del y
-        z = _aff(replay.norm(x, b+'0.norm.'), m[4], w[b+'1.0.bias'])
-        z = _gates(z, phase[i], t)
-        tape.append(t)
-        x = _add(x, _aff(z, m[5], w[b+'1.3.bias']))
-        del z
-    return _aff(replay.norm(x.sum(1)/17, '2.1.'), w['2.2.weight'].T, w['2.2.bias']), tape, radius
+    return replay.forward(lo, hi, phase=phase)
 
 
 def _case(replay, net, lo, hi, label, rival, weights, phase, deadline, depth):
@@ -94,25 +55,16 @@ def _case(replay, net, lo, hi, label, rival, weights, phase, deadline, depth):
             raise ArithmeticError('nonfinite affine-gate margin')
         best = max(best, bound)
         stats['faces'].append([int((lo < hi).sum()), bound])
-        if best > 1e-5:
+        if best > VIT_GUARD:
             return best, stats
         if step == 9 or time.monotonic()+1. >= deadline:
             break
-        c, r = adjoint(replay, tape, weights)
-        b, e = plain(replay, tape, weights)
-        low = torch.maximum((c-r).lo, (b-e).lo)
-        high = torch.minimum((c+r).hi, (b+e).hi)
-        if not bool((torch.isfinite(low) & torch.isfinite(high) & (low <= high)).all()):
-            raise ArithmeticError('invalid affine-gate derivative')
-        def fold(x):
-            return F.fold(x.transpose(1, 2), (32, 32), 8, stride=8)
-        left = torch.where(fold(high) < 0, hi, lo)
-        right = torch.where(fold(low) > 0, lo, hi)
+        left, right = minimizing_face(replay, tape, weights, lo, hi)
         if torch.equal(left, lo) and torch.equal(right, hi):
             break
         lo, hi = left, right
     evidence = dict(levels=[])
-    guess = [dict({k: v.mid.clone() for k, v in t.items()}, use=1.) for t in tape]
+    guess = replay.proposal(tape)
     _split(net, guess, weights.mid, diff[0].mid, radius.mid, best, stats, deadline-.6, evidence)
     if evidence['levels']:
         if depth < 4 and time.monotonic()+1.5 < deadline:
@@ -129,16 +81,22 @@ def _case(replay, net, lo, hi, label, rival, weights, phase, deadline, depth):
     return best, stats
 
 
-def _cover(levels):
-    """Derive all leaves and prefixes from split choices; ignore claimed phases."""
-    paths = {1: torch.full((3, 17, 96), -1, dtype=torch.int8, device='cpu')}
+def _cover(levels, gate_shape=None):
+    """Derive all leaves and prefixes from split choices, ignoring claimed phases."""
+    # Standalone coverage diagnostics can infer axes from the first record.
+    # Proof replay always binds them to the checked network before use.
+    if gate_shape is None:
+        gate_shape = tuple(levels[0]["alpha"].shape[1:]) if levels else ()
+    if len(gate_shape) != 3 or min(gate_shape) < 1:
+        raise ValueError("invalid gate dimensions")
+    paths = {1: torch.full(gate_shape, -1, dtype=torch.int8, device='cpu')}
     active = {1}
     leaves = []
     for level in levels:
         n = len(active)
         if (not n or level['ids'].shape != (n,) or level['split'].shape != (n,)
                 or level['ids'].dtype != torch.long or level['split'].dtype != torch.long
-                or level['alpha'].shape != (n,3,17,96) or level['alpha'].dtype != torch.float64):
+                or level['alpha'].shape != (n, *gate_shape) or level['alpha'].dtype != torch.float64):
             raise ValueError('invalid affine extension dimensions')
         ids = level['ids'].tolist()
         if len(ids) != len(active) or set(ids) != active:
@@ -164,7 +122,7 @@ def _cover(levels):
 @torch.no_grad()
 def checked_leaves(replay, levels, tape, weights, center, radius, fixed=None):
     """Rebuild exhaustive phases and recompute all leaf bounds on this face."""
-    paths, leaves = _cover(levels)
+    paths, leaves = _cover(levels, replay.params.gate_shape)
     alpha = torch.stack([a for _, a in leaves])
     if not bool(torch.isfinite(alpha).all()):
         raise ValueError('nonfinite slopes')
@@ -181,9 +139,9 @@ def checked_leaves(replay, levels, tape, weights, center, radius, fixed=None):
 @torch.no_grad()
 def fallback(replay, net, lo, hi, label, rival, levels, tape, center, radius, deadline):
     """Replay one complete tree, then tighten open subtrees by affine extension."""
-    if replay.k != 8 or replay.depth != 3:
-        raise ValueError('expected a patch-8 network')
-    fixed = torch.full((3, 17, 96), -1, device=lo.device, dtype=torch.int8)
+    if replay.params.tight:
+        raise ValueError("affine extension requires the face search")
+    fixed = torch.full(replay.params.gate_shape, -1, device=lo.device, dtype=torch.int8)
     return _extend(replay, net, lo, hi, label, rival, levels, tape, center, radius,
                    deadline, fixed, 0)
 
@@ -194,10 +152,10 @@ def _extend(replay, net, lo, hi, label, rival, levels, tape, center, radius,
     # its reduced face. This face can omit original inputs, since it still
     # contains a minimizer of the entire current extension. Every sibling
     # contributes to its parent's minimum even if the deadline interrupts.
-    weights = (replay.w['2.2.weight'][label]-replay.w['2.2.weight'][rival])[None]
+    weights = (replay.params.classifier[label]-replay.params.classifier[rival])[None]
     paths, nodes, bounds = checked_leaves(replay, levels, tape, weights, center, radius, fixed)
     values = bounds.tolist()
-    unresolved = [j for j, val in enumerate(values) if val <= 1e-5]
+    unresolved = [j for j, val in enumerate(values) if val <= VIT_GUARD]
     stats = dict(tree_lower=min(values), leaves=len(values), unresolved=len(unresolved), groups=[])
     if not unresolved or len(levels) == 1:
         return min(values), stats
@@ -222,7 +180,7 @@ def _extend(replay, net, lo, hi, label, rival, levels, tape, center, radius,
         stats['groups'].append(dict(prefix=prefix, count=len(members), **detail))
         for j in members:
             values[j] = max(values[j], lower)
-        if lower <= 1e-5:
+        if lower <= VIT_GUARD:
             break
-    stats['unresolved_after'] = sum(x <= 1e-5 for x in values)
+    stats['unresolved_after'] = sum(x <= VIT_GUARD for x in values)
     return min(values), stats

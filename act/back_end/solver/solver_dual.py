@@ -692,6 +692,7 @@ class DualSolver(Solver):
         recover_witness: bool = False,
         fixed_slopes: AlphaState | None = None,
         screen_rows: bool = False,
+        replay_screen: bool = False,
     ) -> DualBatchResult:
         """Solve and decode one prepared K-lane output-spec batch.
 
@@ -778,8 +779,13 @@ class DualSolver(Solver):
                 and optimize and fixed_slopes is None and keep_rows is None and not split_signs
                 and incremental_alphas is None and relations is None
                 and not refresh_forward and forward_frame is None
-                and all(layer.kind in {"INPUT", "INPUT_SPEC", "CONV2D", "DENSE", "RELU",
-                                       "ADD", "FLATTEN", "ASSERT"} for layer in net.layers)):
+                # A decomposed BatchNorm can use the cheap pass only when
+                # the caller independently replays every original objective.
+                and all(layer.kind in {LayerKind.INPUT, LayerKind.INPUT_SPEC, LayerKind.CONV2D,
+                                       LayerKind.DENSE, LayerKind.RELU, LayerKind.ADD,
+                                       LayerKind.FLATTEN, LayerKind.ASSERT}
+                        or (replay_screen and layer.kind in (LayerKind.SCALE, LayerKind.BIAS))
+                        for layer in net.layers)):
             # Evaluate the full root cheaply. Only optimize rows near or below
             # their safety threshold. Preserve the original objective numbering.
             screened = compute_certified_bound(net, bounds_dict, c_rows, M=m_specs, return_sce=True)
@@ -1295,7 +1301,7 @@ class DualSolver(Solver):
                     handler_bounds = self._local_phase_bounds(
                         bounds_dict, lid, split_signs[lid]
                     )
-                if k in self._SPATIAL_KINDS or k == LayerKind.DENSE.value:
+                if k in self._SPATIAL_KINDS or k in (LayerKind.DENSE.value, LayerKind.SCALE.value):
                     if len(preds) != 1 or preds[0] not in bounds_dict:
                         raise ValueError(f"{k} requires predecessor bounds for roundoff correction")
                     # |ReLU(z)| <= |z|, so the preactivation magnitude suffices.
@@ -1325,7 +1331,7 @@ class DualSolver(Solver):
                         nu_here, bounds_dict[lid], split_signs[lid],
                         phase_slope_signs[lid], M,
                     )
-                if k == LayerKind.DENSE.value:
+                if k in (LayerKind.DENSE.value, LayerKind.BIAS.value, LayerKind.SCALE.value):
                     pred_nus, contrib = handler(layer, nu_here, handler_bounds, preds, M, guarded=True)
                 elif alpha is None:
                     pred_nus, contrib = handler(layer, nu_here, handler_bounds, preds, M)

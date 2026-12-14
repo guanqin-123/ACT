@@ -1,36 +1,35 @@
-"""Checked lowering of a fixed ONNX graph to grouped normalized score bounds."""
+"""Checked lowering of parallel ONNX towers to grouped normalized score bounds."""
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
+from time import monotonic
 from pathlib import Path
 
 import torch
 
-from act.back_end.interval_arithmetic import Ball, _next
+from act.back_end.interval_arithmetic import Ball
 from act.back_end.solver.normalized import grouped_scores, split_grouped_scores
 from vnncomp.witness_check import NUMBER, original_property
+from vnncomp.graph_contract import Coefficients, identify
 from vnncomp.run_evidence import attempt
+from vnncomp.box_formula import input_box, outward
 
 log = logging.getLogger(__name__)
 
-# Binds all graph edges, initializers, attributes, constants and the opset.
-# This model has no external weights. Read and decode the same bytes.
+# All learned coefficients are consumed below. The grouping, normalization,
+# score weights, gather indices and activations stay bound to the layout.
 _CONV_PARALLEL = "888226c8eb25e6d90d4845830cc528dd3ffd08ae11af945666912479d53532fb"
 _PARALLEL = "ddc8a92aab57ffcef09ff47ea112294bf2cfde7564f94855dd24f10e5af8f6ca"
+_LAYOUTS = {
+    "f05e7664809cf6f4fc6e109c437a6cfe2b936c0f10c87e681aa9831fe273651d": _CONV_PARALLEL,
+    "4d238d3d0606ffd7ba4143d45977c021e3cee73c8c8ca9b1ae7a0e8e057a4906": _PARALLEL,
+}
 
 
 def _box(prop, device):
-    bounds = []
-    for endpoint, sign in ((prop.lb, -1), (prop.ub, 1)):
-        x = torch.tensor([float(v) for v in endpoint], device=device, dtype=torch.float64)
-        # Cover both the decimal endpoints and their single precision images.
-        outward = torch.minimum if sign < 0 else torch.maximum
-        bounds.append(outward(_next(x, sign), x.float().double()).reshape(2, 48))
-    lo, hi = bounds
-    if not (lo.isfinite() & hi.isfinite() & (lo <= hi)).all():
-        raise ValueError("invalid input enclosure")
+    lo, hi = (torch.tensor(v, device=device, dtype=torch.float64).reshape(2, 48)
+              for v in input_box(prop))
     return Ball.endpoints(lo, hi)
 
 
@@ -44,7 +43,7 @@ def _convolution(kernel, bias, width):
     return w.flatten(0, 1), bias.repeat_interleave(count)
 
 
-def _difference(data, box, required):
+def _difference(data, box, required, deadline=math.inf):
     import onnx
 
     model = onnx.load_model_from_string(data)
@@ -69,6 +68,8 @@ def _difference(data, box, required):
     scores = grouped_scores(box, groups, layers, weights)
     result = scores[0] - scores[1]
     for dimensions in (4, 5, 6):
+        if monotonic() >= deadline:
+            raise TimeoutError("normalized partition deadline")
         if float(result.lo) > required:
             break
         scores = split_grouped_scores(box, groups, layers, weights, dimensions=dimensions)
@@ -78,15 +79,15 @@ def _difference(data, box, required):
     return result
 
 
-def prove_normalized(onnx_path, spec_path, device) -> bool:
+def prove_normalized(onnx_path, spec_path, device, deadline=math.inf) -> bool:
     """A miss supplies no constraints to subsequent verification."""
     try:
         path = Path(onnx_path)
-        if not path.is_file() or path.stat().st_size > 4 * 2**20:
+        if not monotonic() < deadline or not path.is_file() or path.stat().st_size > 4 * 2**20:
             return False
         data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() not in {_PARALLEL, _CONV_PARALLEL}:
-            return False
+        identify(data, method="prove_normalized", references=(_PARALLEL, _CONV_PARALLEL),
+                 layouts=_LAYOUTS, policy=Coefficients.LEARNED)
         prop = original_property(Path(spec_path).read_text(), ("X", "float32", (12, 8)),
                                  ("Y", "float32", (1, 1)))
         if len(prop.assertions) != 1 or prop.assertions[0][:2] != ("<=", "Y_0"):
@@ -94,16 +95,17 @@ def prove_normalized(onnx_path, spec_path, device) -> bool:
         _, _, limit = prop.assertions[0]
         if not isinstance(limit, str) or not NUMBER.fullmatch(limit):
             return False
-        threshold = math.nextafter(float(limit), math.inf)
+        threshold = outward(limit, True, adjacent=False)
         box = _box(prop, device)
         required = threshold + .01
-        attempt("prove_normalized", "recognition", "recognized", "fixed normalized score difference")
-        result = _difference(data, box, required)
+        attempt("prove_normalized", "recognition", "recognized", "checked normalized score difference")
+        result = _difference(data, box, required, deadline)
         lower, upper = float(result.lo), float(result.hi)
         log.info("[normalized-root] interval=[%.12g,%.12g] threshold=%.12g", lower, upper, threshold)
         # Also keep a guard on the normalization and final subtraction,
         # whose source graph uses float32 scores on a 10..320 scale.
-        return all(map(math.isfinite, (lower, upper, threshold))) and required < lower <= upper
+        return (all(map(math.isfinite, (lower, upper, threshold)))
+                and required < lower <= upper and monotonic() < deadline)
     except (ArithmeticError, OSError, TypeError, ValueError, RuntimeError, KeyError) as exc:
         attempt("prove_normalized", "adapter", "failed", type(exc).__name__)
         log.info("[normalized-root] no certificate (%s)", exc)

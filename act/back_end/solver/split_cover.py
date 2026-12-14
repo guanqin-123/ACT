@@ -13,7 +13,7 @@ from time import monotonic
 
 import torch
 
-from act.back_end.interval_arithmetic import Ball, cat
+from act.back_end.interval_arithmetic import Ball, binary32_dot_error as _gemm_error, cat
 
 log = logging.getLogger(__name__)
 
@@ -23,17 +23,20 @@ def _check_time(deadline):
         raise TimeoutError("incomplete ReLU phase cover")
 
 
-def _gemm_error(magnitude, width):
-    """Also enclose ordinary IEEE binary32 dot products, including the bias.
+class _NotPaired(ValueError):
+    """The original affine/ReLU prefix must be retained."""
 
-    Each product enters at most width additions. For width <= 4096,
-    (width+3)*2^-23 dominates gamma_(width+2). The additive slack guards
-    gradual underflow and flushing of tiny intermediate products.
-    """
-    if (width > 4096 or not bool(torch.isfinite(magnitude.hi).all())
-            or bool((magnitude.hi > 1.e30).any())):
-        raise ValueError("unsupported dot product")
-    return magnitude * ((width + 3) * 2.**-23) + 1.e-28
+
+def _pair_indices(weight, bias, mix):
+    """Select the positive rows only after checking the entire signed map."""
+    positive, negative = mix == 1., mix == -1.
+    if not bool(((positive.sum(1) == 1) & (negative.sum(1) == 1)
+                 & ((mix == 0.) | positive | negative).all(1)).all()):
+        raise _NotPaired("expected one signed ReLU pair per output")
+    a, b = positive.long().argmax(1), negative.long().argmax(1)
+    if not torch.equal(weight[a], -weight[b]) or not torch.equal(bias[a], -bias[b]):
+        raise _NotPaired("non-opposite ReLU pair")
+    return a
 
 
 def _normalize(box, layers, paired=True):
@@ -43,13 +46,7 @@ def _normalize(box, layers, paired=True):
         w = Ball(weight)
         error = _gemm_error(w.abs() @ box.abs() + bias.abs(), weight.shape[1])
         return w * box.rad, w @ box.mid + Ball(bias, error.hi)
-    positive, negative = mix == 1., mix == -1.
-    if not bool(((positive.sum(1) == 1) & (negative.sum(1) == 1)
-                 & ((mix == 0.) | positive | negative).all(1)).all()):
-        raise ValueError("expected one signed ReLU pair per output")
-    a, b = positive.long().argmax(1), negative.long().argmax(1)
-    if not torch.equal(weight[a], -weight[b]) or not torch.equal(bias[a], -bias[b]):
-        raise ValueError("non-opposite ReLU pair")
+    a = _pair_indices(weight, bias, mix)
     w = Ball(weight[a])
     pre = w @ box.mid + bias[a]
     coeff = w * box.rad
@@ -86,6 +83,13 @@ def _multipliers(layers, targets, phases, relaxations, steps, deadline):
     for different rows since their dual problems are independent.
     """
     rows = targets[0].shape[0]
+    if steps <= 1:
+        # The first evaluation precedes every Adam update. With no later
+        # iterate the proposals are exactly the initial binary32 chords and
+        # zero phase prices. Broadcast them, then use the ordinary FP64 replay.
+        _check_time(deadline)
+        initial = tuple(s.float().double().expand(-1, rows, -1) for s, _, _ in relaxations)
+        return initial, torch.zeros_like(phases[:, None], dtype=torch.float64).expand(-1, rows, -1)
     slopes = torch.cat([s for s, _, _ in relaxations], -1).float()
     widths = [s.shape[-1] for s, _, _ in relaxations]
     relu = [(s.float(), g.float(), mask) for s, g, mask in relaxations]
@@ -183,7 +187,26 @@ def _intersect(lo, hi, lower, upper):
     return lo, hi
 
 
-def _root(box, original, target, steps, deadline, paired, *, second_bound=None, prefix_bound=None):
+def _prepare(box, original, paired):
+    """Normalize the signed or ordinary prefix once for this input domain."""
+    auto = paired is None
+    if auto:
+        # A width ratio is only a cheap filter for a possible cancellation.
+        paired = len(original) >= 3 and len(original[0][1]) == 2 * len(original[1][1])
+    try:
+        first = _normalize(box, original, paired)
+    except _NotPaired:
+        if not auto:
+            raise
+        paired = False
+        first = _normalize(box, original, paired)
+    w, b = first
+    radius = w.abs().sum(1)
+    lo, hi = (b-radius).lo, (b+radius).hi
+    return first, original[2 if paired else 1:], lo, hi
+
+
+def _root(prepared, target, steps, deadline, *, second_bound=None, prefix_bound=None):
     """Intersect optional independent proofs for hidden affine maps.
 
     second_bound receives the normalized first and second maps including
@@ -191,13 +214,8 @@ def _root(box, original, target, steps, deadline, paired, *, second_bound=None, 
     at the third map and receives all preceding maps and their enclosures.
     Their outputs must enclose every preactivation over the entire box.
     """
-    first = _normalize(box, original, paired)
-    w, b = first
-    radius = w.abs().sum(1)
-    lo, hi = (b-radius).lo, (b+radius).hi
+    layer, remaining, lo, hi = prepared
     layers, boxes = [], []
-    layer = first
-    remaining = original[2 if paired else 1:]
     for i, (weight, bias) in enumerate(remaining):
         # A dead ReLU is exactly zero. Removing its column preserves both
         # the affine map and the original reduction length used in the guard.
@@ -210,7 +228,7 @@ def _root(box, original, target, steps, deadline, paired, *, second_bound=None, 
         error = _gemm_error(w.abs() @ hi[live] + bias.abs(), weight.shape[1])
         b = Ball(bias, error.hi)
         if i == len(remaining)-1:
-            keep = torch.arange(len(bias), device=box.device) != target
+            keep = torch.arange(len(bias), device=bias.device) != target
             margin = w[target] - w[keep], b[target] - b[keep]
             return layers, boxes, margin
         layer = w, b
@@ -238,10 +256,26 @@ def _children(layers, boxes, margin, signs, steps, deadline):
 
 @torch.no_grad()
 def prove_margin(box, original, target, deadline, *, steps=20, batch=8, max_depth=11,
-                 paired=True, second_bound=None, prefix_bound=None):
-    """Cover both closed phases for every selected ambiguous first-layer neuron."""
+                 paired=True, second_bound=None, prefix_bound=None, fixed_screen=False):
+    """Cover both closed phases for every selected ambiguous first-layer neuron.
+
+    Set paired=None to detect a signed prefix, True to require one or False
+    to preserve every layer for the supplied intermediate bound callbacks.
+    A fixed screen may close the complete property before joint tightening.
+    """
     _check_time(deadline)
-    layers, boxes, margin = _root(box, original, target, steps, deadline, paired,
+    prepared = _prepare(box, original, paired)
+    if fixed_screen and steps > 1:
+        # The retained neurons can differ after tightening. Only share the
+        # original normalized map and its unconditional first-layer interval.
+        layers, boxes, margin = _root(prepared, target, 1, deadline)
+        root = _certify(layers, margin, boxes, torch.zeros_like(boxes[0][0]), 1, deadline)
+        log.info("[split-cover] fixed=%g", float(root.min()))
+        if bool((root > 0.).all()):
+            return monotonic() < deadline
+        del layers, boxes, margin
+        _check_time(deadline)
+    layers, boxes, margin = _root(prepared, target, steps, deadline,
                                   second_bound=second_bound, prefix_bound=prefix_bound)
     lo, hi = boxes[0]
     signs = torch.zeros_like(lo)

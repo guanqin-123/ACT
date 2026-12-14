@@ -26,6 +26,19 @@ def _next(x, sign):
     return step
 
 
+def binary32_dot_error(magnitude, width):
+    """Also enclose ordinary IEEE binary32 dot products, including the bias.
+
+    Each product enters at most width additions. For width <= 4096,
+    (width+3)*2^-23 dominates gamma_(width+2). The additive slack guards
+    gradual underflow and flushing of tiny intermediate products.
+    """
+    if (width > 4096 or not bool(torch.isfinite(magnitude.hi).all())
+            or bool((magnitude.hi > 1.e30).any())):
+        raise ValueError("unsupported dot product")
+    return magnitude * ((width + 3) * 2.**-23) + 1.e-28
+
+
 class Ball:
     """A tensor of simultaneous closed intervals mid ± rad."""
     __slots__ = ('mid','rad')

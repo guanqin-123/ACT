@@ -150,7 +150,10 @@ def _prove_layer(net: Net, lid: int, root: tuple[int, np.ndarray, np.ndarray], d
     steps = dense_prefix(net, lid, root, dtype, deadline)
     if steps[-1].weight.shape[0] != width:
         raise ValueError("root width mismatch")
-    indices = candidates.numpy()
+    # Only integer identifiers cross back to the solver. Every comparison
+    # against a proof endpoint (including the strict band) stays on the host.
+    host = candidates.detach().cpu()
+    indices = host.numpy()
     direct = difference_lower_bounds(steps, indices, deadline, backward=False)
     keep = _admit(direct, dtype)
     direct_count = int(keep.sum())
@@ -162,7 +165,7 @@ def _prove_layer(net: Net, lid: int, root: tuple[int, np.ndarray, np.ndarray], d
     totals["interval_pairs"] += direct_count
     totals["backward_pairs"] += int(keep.sum()) - direct_count
     totals["insufficient_gap"] += int((~keep).sum())
-    return candidates[keep]
+    return host[keep].to(device=candidates.device)
 
 
 def find_root_relations(
@@ -189,6 +192,8 @@ def find_root_relations(
         if not started < deadline:
             raise TimeoutError("expired before sampling")
         root = trusted_input(net, box)
+        if not time.monotonic() < deadline:
+            raise TimeoutError("expired before sampling")
         samples = (sample_preactivations(net, box, eligible, root_inputs(box, ORDER_SAMPLES, 0))
                    if eligible else {})
     except (ArithmeticError, TimeoutError, ValueError, KeyError, TypeError, RuntimeError, StopIteration, IndexError) as exc:
@@ -203,9 +208,12 @@ def find_root_relations(
         bounds = root_bounds[lid]
         try:
             lb, ub = bounds.lb.flatten(1)[0], bounds.ub.flatten(1)[0]
-            if (lb.device != box.lb.device or lb.dtype != box.lb.dtype
+            if (lb.device != box.lb.device or ub.device != lb.device
+                    or lb.dtype != box.lb.dtype or ub.dtype != lb.dtype
                     or lb.shape != ub.shape or bounds.lb.shape != bounds.ub.shape
-                    or lid not in samples or samples[lid].shape[1] != lb.numel()):
+                    or lid not in samples or samples[lid].device != lb.device
+                    or samples[lid].dtype != lb.dtype or samples[lid].ndim != 2
+                    or samples[lid].shape[1] != lb.numel()):
                 raise ValueError("incompatible bounds or missing activation")
             if not bool((torch.isfinite(lb) & torch.isfinite(ub) & (lb <= ub)).all()):
                 raise ArithmeticError("invalid search bounds")
@@ -213,7 +221,7 @@ def find_root_relations(
             totals["unstable"] += len(unstable)
             if len(unstable) < 2:
                 continue
-            local, ordered, conflicts = _ranked_candidates(samples[lid].to(lb)[:, unstable], cap)
+            local, ordered, conflicts = _ranked_candidates(samples[lid][:, unstable], cap)
             totals["sample_ordered"] += ordered
             totals["sample_conflicts"] += conflicts
             totals["candidates"] += len(local)

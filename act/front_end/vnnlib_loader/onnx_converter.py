@@ -647,35 +647,42 @@ def convert_onnx_instance(
     try:
         # Import here to avoid requiring onnx for non-VNNLIB workflows
         import onnx
-        _register_qdq_converters()
-        from onnx2torch import convert
+        from .onnx_conv import try_conv_graph
         
         # Load ONNX model
         logger.info(f"Loading ONNX model from {onnx_path}")
         onnx_model = onnx.load(str(onnx_path))
         
-        onnx_model = _simplify_and_infer(_prepare_onnx_for_conversion(onnx_model), simplify)
-        cases = IntegerInputCases.find(onnx_model) if split_integer_inputs else None
-        if cases is not None:
-            onnx_model = _simplify_and_infer(_ensure_unique_node_names(cases.remainder), simplify)
+        pytorch_model = try_conv_graph(onnx_model)
+        cases = None
+        if pytorch_model is None:
+            _register_qdq_converters()
+            from onnx2torch import convert
 
-        # Convert to PyTorch. Simplification occasionally leaves intermediate
-        # values with ValueType.UNKNOWN (nn4sys); only retry-without-simplify
-        # for that specific upstream error so unrelated conversion bugs
-        # (unsupported ops, shape errors) still surface normally.
-        logger.info("Converting ONNX to PyTorch")
-        try:
-            pytorch_model = convert(onnx_model)
-        except Exception as convert_err:
-            if simplify and cases is None and "ValueType.UNKNOWN" in str(convert_err):
-                logger.warning(
-                    f"onnx2torch failed on simplified graph ({convert_err}); "
-                    f"retrying with simplify=False"
-                )
-                raw_model = _infer_shapes(_prepare_onnx_for_conversion(onnx.load(str(onnx_path))))
-                pytorch_model = convert(raw_model)
-            else:
-                raise
+            onnx_model = _simplify_and_infer(_prepare_onnx_for_conversion(onnx_model), simplify)
+            cases = IntegerInputCases.find(onnx_model) if split_integer_inputs else None
+            if cases is not None:
+                onnx_model = _simplify_and_infer(_ensure_unique_node_names(cases.remainder), simplify)
+
+            # Convert to PyTorch. Simplification occasionally leaves intermediate
+            # values with ValueType.UNKNOWN (nn4sys); only retry-without-simplify
+            # for that specific upstream error so unrelated conversion bugs
+            # (unsupported ops, shape errors) still surface normally.
+            logger.info("Converting ONNX to PyTorch")
+            try:
+                pytorch_model = convert(onnx_model)
+            except Exception as convert_err:
+                if simplify and cases is None and "ValueType.UNKNOWN" in str(convert_err):
+                    logger.warning(
+                        f"onnx2torch failed on simplified graph ({convert_err}); "
+                        f"retrying with simplify=False"
+                    )
+                    raw_model = _infer_shapes(_prepare_onnx_for_conversion(onnx.load(str(onnx_path))))
+                    pytorch_model = convert(raw_model)
+                else:
+                    raise
+        else:
+            logger.info("Converted original convolution graph directly to FX")
         pytorch_model.eval()
         if cases is not None:
             # The remainder keeps the original graph's one-sample shapes (cctsdb: a

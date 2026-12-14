@@ -6,9 +6,11 @@ from the affine tape, and certifies all basis changes and eliminations.
 """
 from __future__ import annotations
 
+import math
 import time
 import torch
 
+from .transformer import VIT_GUARD
 from . import vit_lift as lift
 from .vit_interval import Ball, cat
 from .vit_quad_check import _finite
@@ -16,6 +18,7 @@ from .vit_lift_search import iterate, maps, optimize
 
 
 def prepare(model):
+    axes = lift.LiftLayout.from_model(model)
     t,u = model['states']
     b = model['b']
     mixed = u['mixed']
@@ -28,13 +31,14 @@ def prepare(model):
     model['idx'] = idx
     model['bidx'] = (b*torch.ones_like(u['s']))[idx]
     d = u['aw'].permute(2,0,1)[channel,:,None,:]
-    d = d*torch.eye(5,device=d.device,dtype=d.mid.dtype)[token,None,:,None]
+    d = d*torch.eye(axes.attention.tokens,device=d.device,dtype=d.mid.dtype)[token,None,:,None]
     model['directions'] = d
     model['h'] = cat([lift.absolute(u,d[i:i+8]) for i in range(0,len(d),8)])
-    model['qa'] = lift.signed(t,lift._heads(model['obj'][193:433].reshape(5,48)))
+    model['qa'] = lift.signed(t,axes.attention.split(model['obj'][axes.errors:axes.gates].reshape(
+        axes.attention.tokens, axes.attention.width)))
     model['qb'] = lift.signed(u,model['d'])
     rows = torch.arange(len(model['obj']),device=d.device)
-    model['take'] = torch.cat((rows[:192],rows[433:]))
+    model['take'] = torch.cat((rows[:axes.constant],rows[axes.gates:]))
 
 
 def _schur(block,schur):
@@ -59,6 +63,7 @@ def _schur(block,schur):
 
 def _eliminate(model,fixed,params):
     """Eliminate second attention and first ReLU residuals in reverse."""
+    axes = lift.LiftLayout.from_model(model)
     t,u = model['states']
     tau,eta,lam = [Ball(_finite(x)) for x in params]
     if not all(bool((v.lo>0).all()) for v in (tau,eta,lam)):
@@ -87,30 +92,31 @@ def _eliminate(model,fixed,params):
     mixed = t['mixed']
     sign = 2*t['s'][mixed]-1.
     z0 = t['z'][mixed]*sign
-    grad = t['gz'][:433,mixed]*sign
-    b0 = obj[433:]+lam*z0
-    one = torch.zeros_like(obj.mid[:433])
-    one[192] = 1.
-    cross = q[:433,433:]-(grad*lam+one[:,None]*b0.clamp_max(0.))*.5
+    grad = t['gz'][:axes.gates,mixed]*sign
+    b0 = obj[axes.gates:]+lam*z0
+    one = torch.zeros_like(obj.mid[:axes.gates])
+    one[axes.constant] = 1.
+    cross = q[:axes.gates,axes.gates:]-(grad*lam+one[:,None]*b0.clamp_max(0.))*.5
     eye = torch.eye(len(lam),device=q.device,dtype=q.mid.dtype)
-    gain = _schur(cross,lam*eye-q[433:,433:])
-    q = q[:433,:433]+gain
+    if len(lam):
+        gain = _schur(cross, lam*eye-q[axes.gates:,axes.gates:])
+        q = q[:axes.gates,:axes.gates]+gain
     # Move the constant-coordinate terms into the objective before
     # applying the spectral majorant to avoid a spurious intercept.
-    obj = obj[:433]-2*q[192]
-    center = center+obj[192]+q[192,192]
+    obj = obj[:axes.gates]-2*q[axes.constant]
+    center = center+obj[axes.constant]+q[axes.constant,axes.constant]
     keep = 1.-one
-    return center,obj[:192],obj[193:433],q*keep*keep[:,None]
+    return center,obj[:axes.constant],obj[axes.errors:axes.gates],q*keep*keep[:,None]
 
 
-def _major(matrix):
+def _major(matrix, axes):
     """Replace coefficient uncertainty by a diagonal quadratic payment."""
     q = lift._sym(matrix)
     weights = torch.ones_like(q.mid[0])
-    if len(weights)>193:
-        weights[193:] = .1
-    if len(weights)>192:
-        weights[192] = 4.
+    if len(weights)>axes.errors:
+        weights[axes.errors:] = .1
+    if len(weights)>axes.constant:
+        weights[axes.constant] = 4.
     # 2|x_i x_j| <= x_i² w_j/w_i + x_j² w_i/w_j.
     charge = (Ball(q.rad) @ weights)/weights
     return Ball(q.mid)+torch.diag(charge.hi)
@@ -118,9 +124,10 @@ def _major(matrix):
 
 def _factor(matrix,model):
     """Prove matrix <= F F' + a paid entrywise residual."""
-    matrix = _major(matrix)
+    axes = lift.LiftLayout.from_model(model)
+    matrix = _major(matrix, axes)
     scale = torch.ones_like(matrix.mid[0])
-    scale[193:] = .2
+    scale[axes.errors:] = .2
     s = matrix.mid*scale*scale[:,None]
     vals,basis = torch.linalg.eigh(((s+s.T)*.5).cpu())
     vals,basis = vals.to(s.device),basis.to(s.device)
@@ -139,7 +146,7 @@ def _factor(matrix,model):
     linear = t['p'] @ t['dv']+(t['p']*t['dt']) @ t['v']
     err = ((linear.abs()*extent[:,None,None,None]).sum(0)
            +(t['p'] @ t['v']).abs()+vlim)
-    span = cat((extent,lift._tokens(err).flatten()))
+    span = cat((extent,axes.attention.join(err).flatten()))
     cost = span @ residual.abs() @ span
     return plus,cost
 
@@ -152,15 +159,16 @@ def _input_cost(proj,q,linear):
     alpha*beta D. The tangent to the remaining negative quadratic at
     any point gives a box-affine upper bound.
     """
+    patches, size, width = proj.shape
     embed,pixels = maps(proj.mid)
     x,d = iterate(q.mid,linear.mid,embed,pixels,100)
     d = Ball(_finite(d))
     if not bool((d.lo>0).all()):
         raise ArithmeticError("invalid box weights")
-    gram = proj.transpose(1,2) @ (proj/d.reshape(4,768,1))
-    eye = torch.eye(48,dtype=d.mid.dtype,device=d.device)
+    gram = proj.transpose(1,2) @ (proj/d.reshape(patches,size,1))
+    eye = torch.eye(width,dtype=d.mid.dtype,device=d.device)
     inv = Ball(torch.linalg.solve_triangular(torch.linalg.cholesky(gram.mid),
-               eye.expand(4,-1,-1),upper=False))
+               eye.expand(patches,-1,-1),upper=False))
     beta = (inv @ gram @ inv.transpose(1,2)).abs().sum(-1).hi.max()
     block = Ball(torch.block_diag(*inv.mid.unbind(0)))
     # T'QT <= alpha (BT)'(BT) via Gershgorin. A norm defect below one
@@ -180,8 +188,8 @@ def _input_cost(proj,q,linear):
     safety = Ball(maxeig)/(1.-Ball(defect))*beta
     major = d*Ball(safety.hi)
     y = Ball(x[:,0])
-    z = (proj.transpose(1,2) @ y.reshape(4,768,1)).flatten()
-    hy = major*y-(proj @ (q @ z).reshape(4,48,1)).flatten()
+    z = (proj.transpose(1,2) @ y.reshape(patches,size,1)).flatten()
+    hy = major*y-(proj @ (q @ z).reshape(patches,width,1)).flatten()
     return major.sum()+(y*hy).sum()+(linear-2*hy).abs().sum()
 
 
@@ -189,36 +197,41 @@ def checked(model,fixed,params,ratios=(.16,.10,.25)):
     """Check one envelope. For each fixed negative unit the caller
     must take the minimum across *both* choices of its phase.
     """
+    if not ratios or any(not math.isfinite(r) or r <= 0 for r in ratios):
+        raise ValueError("Young inequality requires positive finite ratios")
     negative = model['bidx'].shape
     if fixed.shape!=negative or not bool(((fixed==-1)|(fixed==0)|(fixed==1)).all()):
         raise ValueError("invalid ReLU alternatives")
-    count = len(model['obj'])-433
+    axes = lift.LiftLayout.from_model(model)
+    layout = axes.attention
+    count = len(model['obj'])-axes.gates
     if (len(params)!=3 or params[0].shape!=negative or params[1].shape!=negative
             or params[2].shape!=(count,)):
         raise ValueError("invalid lifted proposal shape")
     center,linear,d,matrix = _eliminate(model,fixed,params)
     plus,price = _factor(matrix,model)
     t = model['states'][0]
-    directions = lift._heads(plus[193:].T.reshape(-1,5,48))
-    first = lift.signed(t,lift._heads(d.reshape(5,48)))
+    directions = layout.split(plus[axes.errors:].T.reshape(-1, layout.tokens, layout.width))
+    first = lift.signed(t, layout.split(d.reshape(layout.tokens, layout.width)))
     norm = lift.summed(t,directions)
     patch = model['proj']
-    start = (patch.transpose(1,2) @ model['x'].reshape(4,768,1)).flatten()
+    patches, size, width = patch.shape
+    start = (patch.transpose(1,2) @ model['x'].reshape(patches,size,1)).flatten()
     best = -float('inf')
     for ratio in ratios:
         factor = Ball(linear.mid.new_full((),ratio))
-        q = (first+(1.+factor)*(plus[:193] @ plus[:193].T)
+        q = (first+(1.+factor)*(plus[:axes.errors] @ plus[:axes.errors].T)
              +(1.+1./factor)*norm)
         # Coordinates here are [P*(u-x), 1]. Substitution leaves a
         # quadratic on the entire original unit box of pixels.
-        q = _major(q)
-        z = linear-2*q[:192,192]
-        q0 = q[:192,:192]
-        base = center-price-q[192,192]-z @ start-start @ q0 @ start
-        lin = (patch @ (z+2*q0 @ start).reshape(4,48,1)).flatten()
+        q = _major(q, axes)
+        z = linear-2*q[:axes.constant,axes.constant]
+        q0 = q[:axes.constant,:axes.constant]
+        base = center-price-q[axes.constant,axes.constant]-z @ start-start @ q0 @ start
+        lin = (patch @ (z+2*q0 @ start).reshape(patches,width,1)).flatten()
         score = _finite((base-_input_cost(patch,q0,lin)).lo)
         best = max(best,float(score))
-        if best>1e-5:
+        if best>VIT_GUARD:
             break
     return best
 
@@ -234,7 +247,7 @@ def _tree(model,fixed,deadline,stats,initial=None):
     stats['nodes'] += 1
     if time.monotonic()>=deadline:
         return None
-    if score>1e-5:
+    if score>VIT_GUARD:
         stats['leaves'].append(score)
         return score
     free = fixed<0

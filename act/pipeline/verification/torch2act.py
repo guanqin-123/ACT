@@ -48,25 +48,14 @@ from __future__ import annotations
 from bisect import bisect_left
 import logging
 import operator
+import sys
 from typing import Any, ClassVar, cast
 import torch
 import torch.nn as nn
 import torch.fx as fx
 
 from act.front_end.verifiable_model import VerifiableModel
-try:
-    from onnx2torch.utils.common import OnnxToTorchModule
-except Exception:  # pragma: no cover
-    OnnxToTorchModule = ()
 from torch.nn.modules.batchnorm import _BatchNorm
-
-logger = logging.getLogger(__name__)
-try:
-    from torchvision.ops import StochasticDepth
-    _HAS_STOCHASTIC_DEPTH = True
-except (ImportError, RuntimeError):
-    StochasticDepth = None  # type: ignore[assignment,misc]
-    _HAS_STOCHASTIC_DEPTH = False
 
 from act.back_end.core import Net, Layer
 from act.back_end.layer_schema import ACT_TO_TORCH, LayerKind
@@ -84,6 +73,17 @@ from act.util.model_inference import model_inference
 from act.front_end.model_synthesis import model_synthesis
 from act.util.options import PerformanceOptions
 from act.util.format_utils import rule
+
+
+logger = logging.getLogger(__name__)
+
+
+def _optional_instance(module, package: str, name: str) -> bool:
+    """An instance already has its defining package loaded. Avoid importing
+    unrelated operator libraries while converting a plain PyTorch graph.
+    """
+    cls = getattr(sys.modules.get(package), name, None)
+    return isinstance(cls, type) and isinstance(module, cls)
 
 
 _TORCH_TO_ACT_EXACT = {module_cls: kind for kind, module_cls in ACT_TO_TORCH.items()}
@@ -370,6 +370,14 @@ class _LayerGraphBuilder:
         )
         return out_vars, layer_id
 
+    @staticmethod
+    def _conv2d_padding(mod: nn.Conv2d) -> tuple[int, int]:
+        """ACT's Conv2d bounds assume every out-of-image sample is zero."""
+        if mod.padding_mode != "zeros":
+            raise NotImplementedError(f"Unsupported Conv2d padding_mode={mod.padding_mode!r}")
+        h, w = _normalize_tuple(mod.padding, (0, 0))
+        return int(h), int(w)
+
     def _add_manual_conv2d(
         self,
         mod: nn.Conv2d,
@@ -383,7 +391,7 @@ class _LayerGraphBuilder:
         _, in_c, in_h, in_w = (int(d) for d in in_shape)
         kernel_size = tuple(int(d) for d in _normalize_tuple(mod.kernel_size))
         stride = tuple(int(d) for d in _normalize_tuple(mod.stride))
-        padding = tuple(int(d) for d in _normalize_tuple(mod.padding, (0, 0)))
+        padding = self._conv2d_padding(mod)
         dilation = tuple(int(d) for d in _normalize_tuple(mod.dilation))
         out_h = (in_h + 2 * padding[0] - dilation[0] * (kernel_size[0] - 1) - 1) // stride[0] + 1
         out_w = (in_w + 2 * padding[1] - dilation[1] * (kernel_size[1] - 1) - 1) // stride[1] + 1
@@ -1103,7 +1111,8 @@ class _LayerGraphBuilder:
         if self._fold_compile_time_node(node):
             return
 
-        if 'onnx2torch' in type(module).__module__ or (OnnxToTorchModule and isinstance(module, OnnxToTorchModule)):
+        if ('onnx2torch' in type(module).__module__
+                or _optional_instance(module, "onnx2torch.utils.common", "OnnxToTorchModule")):
             cls_name = type(module).__name__
             handler = getattr(self, f'_convert_{cls_name}', None)
             if handler is None:
@@ -1299,9 +1308,7 @@ class _LayerGraphBuilder:
     def _convert_module(self, mod: nn.Module) -> None:
         """Convert a PyTorch module to ACT layer(s)."""
         # No-op modules (identity during inference)
-        if isinstance(mod, nn.Dropout) or (
-            _HAS_STOCHASTIC_DEPTH and isinstance(mod, StochasticDepth)
-        ):
+        if isinstance(mod, nn.Dropout) or _optional_instance(mod, "torchvision.ops", "StochasticDepth"):
             return
 
         if isinstance(mod, _BatchNorm):
@@ -1621,7 +1628,7 @@ class _LayerGraphBuilder:
         out_c = int(mod.out_channels)
         kernel_size = tuple(int(d) for d in _normalize_tuple(mod.kernel_size))
         stride = tuple(int(d) for d in _normalize_tuple(mod.stride))
-        padding = tuple(int(d) for d in _normalize_tuple(mod.padding, (0, 0)))
+        padding = self._conv2d_padding(mod)
         dilation = tuple(int(d) for d in _normalize_tuple(mod.dilation))
         out_h = (in_h + 2 * padding[0] - dilation[0] * (kernel_size[0] - 1) - 1) // stride[0] + 1
         out_w = (in_w + 2 * padding[1] - dilation[1] * (kernel_size[1] - 1) - 1) // stride[1] + 1
@@ -1993,7 +2000,9 @@ class _LayerGraphBuilder:
             assert isinstance(a, fx.Node) and isinstance(b, fx.Node)
             x_shape, y_shape = self.node_shapes[a.name], self.node_shapes[b.name]
             try:
-                output_shape = tuple(torch.broadcast_shapes(x_shape, y_shape))
+                # Residual operands usually have identical concrete shapes.
+                # Symbolic broadcasting is only needed for differing shapes.
+                output_shape = x_shape if x_shape == y_shape else tuple(torch.broadcast_shapes(x_shape, y_shape))
             except RuntimeError as exc:
                 raise ValueError(f"{kind.value} cannot broadcast {x_shape}, {y_shape}") from exc
             if self.input_shape[0] == 1 and output_shape[0] != 1 and (
@@ -2388,13 +2397,11 @@ class TorchToACT:
         self.layers.extend(new_layers)
         self.prev_out = out_vars
         
-        # Build and validate network
+        # Check producer coverage before construction. Net.__post_init__
+        # validates every layer and variable ID, including the wrapper.
         preds, succs = self._build_layer_graph()
         _assert_dataflow(self.layers, preds)
         net = Net(layers=self.layers, preds=preds, succs=succs)
-        
-        from act.back_end.layer_util import validate_graph
-        validate_graph(self.layers)
         net.assert_last_is_validation()
         
         return net
@@ -2557,7 +2564,7 @@ def main():
     if PerformanceOptions.debug_tf:
         debug_file = PerformanceOptions.debug_output_file
         with open(debug_file, 'w') as f:
-            f.write(f"ACT Torch2ACT Conversion Debug Log\n")
+            f.write("ACT Torch2ACT Conversion Debug Log\n")
             f.write(f"{rule()}\n\n")
         print(f"Debug logging to: {debug_file}")
     
@@ -2600,7 +2607,7 @@ def main():
             layer_types = " -> ".join([layer.kind for layer in net.layers])
             print(f"    Conversion: {len(net.layers)} layers ({layer_types})")
             del net
-        except Exception as e:  # noqa: BLE001 — collect every failure, raise below
+        except Exception as e:  # Collect every failure, then raise below.
             failed_conversions[model_id] = e
             print(f"    Conversion FAILED: {e}")
         
@@ -2610,7 +2617,7 @@ def main():
                 torch_module.cuda.empty_cache()
     
     total_count = len(successful_models)
-    print(f"\nFinal Results:")
+    print("\nFinal Results:")
     print(f"  Conversions: {total_count - len(failed_conversions)}/{total_count}")
     
     if PerformanceOptions.debug_tf:

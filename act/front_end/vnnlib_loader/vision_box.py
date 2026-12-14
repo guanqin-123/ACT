@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import numpy as np
 
+from .endpoints import outward_endpoints
+
 _NUM = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 _X = re.compile(r"\(assert \(([<>]=) X\[0,(\d+),(\d+),(\d+)\] " + _NUM + r"\)\)")
 _Y = r"\(>= Y\[0,(\d+)\] Y\[0,(\d+)\]\)"
@@ -98,14 +100,13 @@ def parse_vision(path, *, fixed_radii=None):
         raise ValueError('invalid input box')
     # VGG diagnostics retain fixed round-trip float32 pixels. For ViT
     # preserve a singleton only if both source literals are exact.
-    fhi, flo = hi.astype('f').astype('d'), lo.astype('f').astype('d')
-    singleton = (lo == hi) & (lo == flo)
+    lower = outward_endpoints(lo, upper=False)
+    upper = outward_endpoints(hi, upper=True)
+    singleton = (lo == hi) & (lo == lo.astype(np.float32).astype(np.float64))
     if rounded_singletons:
         singleton.flat[rounded_singletons] = False
-    lb = np.where(singleton, lo, np.minimum(np.nextafter(lo, -np.inf), flo))
-    ub = np.where(singleton, hi, np.maximum(np.nextafter(hi, np.inf), fhi))
-    if not np.isfinite(lb).all() or not np.isfinite(ub).all():
-        raise ValueError('nonfinite endpoint')
+    lb = np.where(singleton, lo, lower)
+    ub = np.where(singleton, hi, upper)
     if radii is not None:
         fixed_radii.append(np.where(singleton, radii.reshape(lo.shape), np.inf))
     return lb, ub, label, rivals

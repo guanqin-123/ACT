@@ -102,10 +102,10 @@ def _project(signs, center, radius, indices, filters, weights, deadline):
 
 
 @torch.no_grad()
-def recover_signs(net, box, target, deadline):
+def recover_signs(net, box, target, deadline, *, accept=None):
     if any(layer.kind == K.MAXPOOL2D for layer in net.layers):
         from act.back_end.bab.pooled_sign import recover_pooled
-        return recover_pooled(net, box, target, deadline)
+        return recover_pooled(net, box, target, deadline, accept=accept)
     model = _pattern(net)
     if model is None or monotonic() >= deadline:
         return None
@@ -146,6 +146,7 @@ def recover_signs(net, box, target, deadline):
             break
         x = (mid + delta.view_as(mid)).permute(0, 2, 3, 1).contiguous().to(box.lb)
         x = x.clamp(box.lb, box.ub)
-        if monotonic() < deadline and bool(validate_counterexamples(net, x, box=box, tolerance=0.).all()):
+        if (monotonic() < deadline and bool(validate_counterexamples(net, x, box=box, tolerance=0.).all())
+                and (accept is None or accept(x))):
             return x
     return None

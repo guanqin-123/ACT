@@ -6,40 +6,40 @@ two patches, and a nonoverlapping pool doubles each spatial extent. Clip
 the coefficients at the true image boundary after each expansion. All
 unselected coordinates keep their independent interval enclosure.
 """
-import logging
 from math import prod
 from time import monotonic
 
 import torch
 import torch.nn.functional as F
 
-from act.back_end.bab.phase_cover import cover_phases
+from act.back_end.bab.local_support import (
+    cell_coordinates,
+    conv_output_shape,
+    patch_batch,
+    patch_plan,
+    patch_support,
+)
+from act.back_end.bab.local_support import check_deadline as _budget
+
+# Keep the diagnostic imports used by existing local experiments.
+from act.back_end.bab.phase_cover import PhaseHints as _PhaseHints  # noqa: F401
+from act.back_end.bab.phase_cover import (
+    PhaseSearch,
+    check_root_vertices,
+    cover_objective,
+)
+from act.back_end.bab.phase_cover import piece_vertices as _piece_vertices  # noqa: F401
 from act.back_end.bab.root_replay import PhaseBatch, ReplayedRoot, double_model
-from act.back_end.replay_arithmetic import _allowance, _conv_rows, _lower_trial, _outward, residual_upper
 from act.back_end.core import Bounds, get_topo_order
 from act.back_end.layer_schema import LayerKind as K
 from act.back_end.solver.solver_dual import certification_tolerance
+from act.back_end.utils import pair_2d
 from act.front_end.specs import OutKind
-
-log = logging.getLogger(__name__)
 
 
 def _check(ok, msg):
     if not ok:
         raise ValueError(msg)
-
-
-def _budget(deadline):
-    if monotonic() >= deadline:
-        raise TimeoutError("spatial replay deadline")
-
-
-def _join(a, b):
-    if a.size(-1) < b.size(-1):
-        a, b = b, a
-    gap = a.size(-1) - b.size(-1)
-    _check(gap % 2 == 0 and a.shape[:2] == b.shape[:2], "misaligned residual patches")
-    return a + F.pad(b, (gap // 2,) * 4)
 
 
 @torch.no_grad()
@@ -64,48 +64,8 @@ def _maximize(trial, slopes, deadline, rates, phases=None):
     return best
 
 
-class _PhaseHints:
-    """Store only feasible starting prices for open parents of one objective.
-
-    Certificates, signs and pruning decisions never come from this cache.
-    Each child reconstructs its own complete PhaseBatch and replays support.
-    """
-    def __init__(self, residuals):
-        self.ids = {lid: torch.where(v > 0)[0] for lid, v in residuals.items()}
-        self.parents = {}
-        self.last = None
-
-    @torch.no_grad()
-    def capture(self, slopes, prices):
-        def pack(state):
-            return torch.cat([state[k].index_select(1, ids) for k, ids in self.ids.items()], 1)
-        self.last = torch.stack((pack(slopes), pack(prices)), 1)
-
-    def remember(self, path, lane):
-        self.parents[path] = self.last[lane]
-
-    @torch.no_grad()
-    def restore(self, paths, slopes, prices):
-        if not paths[0]:
-            return
-        # The two children are queued consecutively. An odd final batch is
-        # possible only at the node cap, where a partial cover is discarded.
-        parents = [path[:-1] for path in paths]
-        packed = torch.stack([self.parents[path] for path in parents])
-        for path in set(parents):
-            del self.parents[path]
-        packed.nan_to_num_(nan=0., posinf=1., neginf=0.).clamp_(0., 1.)
-        start = 0
-        for lid, ids in self.ids.items():
-            end = start + len(ids)
-            slopes[lid].index_copy_(1, ids, packed[:, 0, start:end])
-            prices[lid].index_copy_(1, ids, packed[:, 1, start:end])
-            start = end
-
-
 class PatchRoot(ReplayedRoot):
     """Symmetric odd convolutions and 2x2 nonoverlapping average pooling."""
-    pooled = True
 
     def __init__(self, source, bounds, deadline):
         net = double_model(source)
@@ -125,15 +85,16 @@ class PatchRoot(ReplayedRoot):
             _check(len(preds) == (2 if layer.kind == K.ADD else 1), "unexpected arity")
             shape = self.shapes[preds[0]]
             if layer.kind == K.CONV2D:
-                k = p["weight"].shape[-1]
-                _check(k in (1, 3) and tuple(p["weight"].shape[1:]) == (shape[0], k, k)
-                       and tuple(p["stride"]) == (1, 1) and tuple(p["padding"]) == (k // 2,) * 2
-                       and tuple(p["dilation"]) == (1, 1) and p.get("groups", 1) == 1
-                       and tuple(p["input_shape"]) == (1, *shape), "unsupported convolution")
-                shape = (p["weight"].size(0), *shape[1:])
+                output_shape = conv_output_shape(layer, shape)
+                # The backwards mask below grows symmetrically by one cell.
+                _check(output_shape is not None and p["weight"].size(-1) in (1, 3)
+                       and pair_2d(p["stride"]) == (1, 1) and output_shape[1:] == shape[1:],
+                       "unsupported convolution")
+                shape = output_shape
             elif layer.kind == K.AVGPOOL2D:
                 _check(tuple(p["input_shape"]) == (1, *shape), "unexpected pool input")
                 shape = (shape[0], shape[1] // 2, shape[2] // 2)
+                _check(tuple(p["output_shape"]) == (1, *shape), "unexpected pool output")
             elif layer.kind == K.ADD:
                 _check(self.shapes[preds[1]] == shape and p.get("bias") is None,
                        "unexpected residual geometry")
@@ -165,6 +126,8 @@ class PatchRoot(ReplayedRoot):
             for pred in net.preds[lid]:
                 self.needed[pred] = self.needed[pred] | mask if pred in self.needed else mask
         self.refined = 0
+        self._plans = {}
+        self._max_scales = {}
         super().__init__(source, net, {order[0]: bounds, seed: bounds}, deadline)
         _check(bool(torch.stack([(b.lb.isfinite() & b.ub.isfinite() & (b.lb <= b.ub)).all()
                                  for b in self.boxes.values()]).all()), "nonfinite patch enclosure")
@@ -176,7 +139,7 @@ class PatchRoot(ReplayedRoot):
         lower, upper = (x.view(self.shapes[parent]).clone() for x in (box.lb, box.ub))
         ids = ((lower < 0) & (upper > 0) & self.needed[parent]).nonzero()
         self.refined += len(ids)
-        scales = {lid: v.amax() for lid, v in self._scales.items()}
+        scales = self._layer_scales()
         batch = self._patch_batch(parent) if lower.is_cuda else min(256, self.chunk)
         for part in ids.split(batch):
             if not len(part):
@@ -188,91 +151,24 @@ class PatchRoot(ReplayedRoot):
             upper[c, y, x] = torch.minimum(upper[c, y, x], safe.ub)
         return Bounds(lower.reshape_as(box.lb), upper.reshape_as(box.ub))
 
-    def _patch(self, parent, channel, row, col, scales, *, alpha=None):
-        n = len(row)
-        channels, height, width = self.shapes[parent]
-        seed = self.order[1]
-        x = self.boxes[seed]
-        base = x.lb.new_zeros(n, channels, 1, 1)
-        base.scatter_(1, channel[:, None, None, None], 1.)
-        if alpha is not None:
-            # Paired objectives return lower bounds on z and -z. Their
-            # positive-coefficient relaxations are optimized independently.
-            base[n//2:].neg_()
-        pending = {parent: base}
-        lo, hi, error = (base.new_zeros(n) for _ in range(3))
-        for lid in reversed(self.order[1:self.order.index(parent)+1]):
-            a = pending.pop(lid, None)
-            if a is None:
-                continue
-            layer = self.net.by_id[lid]
-            _, h, w = self.shapes[lid]
-            t, stride = a.size(-1), h // height
-            # A nonoverlapping pool expands a cell to a block of stride
-            # pixels. An odd padded strided filter centers it at one pixel.
-            span = stride if self.pooled else 1
-            _check(stride * height == h and stride * width == w and t >= span
-                   and (t - span) % 2 == 0, "misaligned spatial expansion")
-            offset = torch.arange(t, device=a.device) - (t - span) // 2
-            r = row[:, None, None] * stride + offset[None, :, None]
-            c = col[:, None, None] * stride + offset[None, None, :]
-            valid = (r >= 0) & (r < h) & (c >= 0) & (c < w)
-            a = a * valid[:, None]
-            if lid == seed or layer.kind == K.RELU:
-                index = (r * w + c).clamp(0, h * w - 1)
-                def gather(v):
-                    return v.reshape(-1, h * w).T[index].permute(0, 3, 1, 2)
-            if lid == seed:
-                _check(not pending, "unconsumed spatial routes")
-                l, u = gather(x.lb), gather(x.ub)
-                pos, neg = a.clamp_min(0), a.clamp_max(0)
-                lo += (pos*l + neg*u).sum((1, 2, 3))
-                scale = (a.abs() * torch.maximum(l.abs(), u.abs())).sum((1, 2, 3))
-                error += _allowance(scale, a[0].numel() + len(self.order))
-                if alpha is not None:
-                    return _lower_trial(lo, error)
-                hi += (pos*u + neg*l).sum((1, 2, 3))
-                return _outward(lo, hi, error)
-            # Use the largest coordinate allowance of this layer. This
-            # dominates the full unsigned dot product, including at edges.
-            error += a.abs().sum((1, 2, 3)) * scales[lid] + self._floors[lid]
-            if layer.kind == K.CONV2D:
-                p = layer.params
-                if p.get("bias") is not None:
-                    bias = a.sum((2, 3)) @ p["bias"].flatten()
-                    lo += bias
-                    if alpha is None:
-                        hi += bias
-                if lid == parent:
-                    # The seed has just one nonzero output coordinate. Read
-                    # its filter instead of multiplying all channels by zero.
-                    out = p["weight"].index_select(0, channel)
-                    if alpha is not None:
-                        out[n//2:].neg_()
-                else:
-                    out = self._conv_adjoint(layer, a)
-            elif layer.kind == K.AVGPOOL2D:
-                out = a.repeat_interleave(2, 2).repeat_interleave(2, 3) * .25
-            elif layer.kind == K.RELU:
-                rho = gather(self._residuals[lid])
-                lo += (a.clamp_max(0) * rho).sum((1, 2, 3))
-                slope = gather(self._slopes[lid])
-                if alpha is None:
-                    hi += (a.relu() * rho).sum((1, 2, 3))
-                else:
-                    if lid not in alpha:
-                        alpha[lid] = slope.detach().clone().requires_grad_(True)
-                    # Stable units have zero residual. A positive residual
-                    # occurs only at an unstable unit in this root enclosure.
-                    slope = torch.where((a >= 0) & (rho > 0), alpha[lid], slope)
-                out = a * slope
-            else:
-                out = a
-            for pred in self.net.preds[lid]:
-                pending[pred] = _join(pending[pred], out) if pred in pending else out
-        raise ValueError("spatial replay missed input")
+    def _plan_for(self, parent):
+        if parent not in self._plans:
+            self._plans[parent] = patch_plan(self, parent, self.shapes)
+        return self._plans[parent]
 
-    def _optimize(self, parent, rows, deadline, rates, *, paths=None, hints=None):
+    def _patch(self, parent, channel, row, col, scales, *, alpha=None):
+        return patch_support(self, self._plan_for(parent), channel, row, col, scales=scales, alpha=alpha)
+
+    def _layer_scales(self):
+        # Scale tensors are constructed once, in topological order. Cell
+        # tightening changes ReLU slopes but never the rounding allowances.
+        for lid, scale in self._scales.items():
+            if lid not in self._max_scales:
+                self._max_scales[lid] = scale.amax()
+        return self._max_scales
+
+    def _optimize(self, parent, rows, deadline, rates, *, paths=None, hints=None, on_input=None,
+                  defer_choices=False):
         slopes = {lid: self._slopes[lid].expand(len(rows), -1).clone()
                   for lid in self.order[:self.order.index(parent)] if lid in self._slopes}
         if not slopes:
@@ -287,18 +183,24 @@ class PatchRoot(ReplayedRoot):
                 price.requires_grad_(True)
 
         def trial(rank):
-            return self._support(parent, rows, slopes, phases=phases, rank=rank)
+            # A narrow root or sibling pair can retain every iterate.
+            # Wider batches propose only the final pass.
+            observe = on_input if rank or len(rows) <= 2 else None
+            return self._support(parent, rows, slopes, phases=phases, rank=rank, on_input=observe)
 
         best = _maximize(trial, slopes, deadline, rates, phases)
         if hints is not None:
             hints.capture(slopes, phases.prices)
-        return best if phases is None else (best, phases.choices())
+        if phases is None:
+            return best
+        return best, phases.deferred_choices() if defer_choices else phases.choices()
 
     def _cell_bounds(self, parent, slots, deadline, rates):
         """Price both signs only on the selected cells' receptive fields."""
-        shape = self.shapes[parent]
-        coords = torch.unravel_index(slots.repeat(2), shape)
-        scales = {lid: v.amax() for lid, v in self._scales.items()}
+        # Flat CHW cells in the same order for both signs. Integer operations
+        # avoid loading the symbolic shape machinery in a fresh verifier.
+        coords = cell_coordinates(slots.repeat(2), self.shapes[parent])
+        scales = self._layer_scales()
         slopes = {}
 
         def trial(_rank):
@@ -306,7 +208,8 @@ class PatchRoot(ReplayedRoot):
 
         return _maximize(trial, slopes, deadline, rates)
 
-    def _phase_cover(self, output, row, threshold, band, deadline, *, max_nodes=512, inherit=False):
+    def _phase_cover(self, output, row, threshold, band, deadline, *, max_nodes=512,
+                     inherit=False, search: PhaseSearch | None = None):
         """Prove one entire objective by exhaustive binary phase splitting.
 
         Each child keeps its complete decision path. An unresolved row
@@ -315,19 +218,9 @@ class PatchRoot(ReplayedRoot):
         _budget(deadline)
         if not self._slopes or row.shape[0] != 1:
             return None, 0
-        rates = tuple(.22 * .83**step for step in range(24))
-        hints = _PhaseHints(self._residuals) if inherit else None
-        child_rates = (.12, .09, .065, .045, .03, .02, .012, .006)
-
-        def evaluate(paths):
-            rows = row.expand(len(paths), -1)
-            if hints is None:
-                return self._optimize(output, rows, deadline, rates, paths=paths)
-            trial_rates = child_rates if paths[0] else rates
-            return self._optimize(output, rows, deadline, trial_rates, paths=paths, hints=hints)
-
-        return cover_phases(evaluate, threshold, band, deadline, max_nodes=max_nodes,
-                            on_split=hints.remember if hints is not None else None)
+        return cover_objective(self._optimize, output, row, threshold, band, deadline,
+                               max_nodes=max_nodes, residuals=self._residuals if inherit else None,
+                               search=search)
 
     def _tighten(self, output, row, deadline, *, limit=64, layers=1):
         # Cover the most expensive residuals across all open objectives.
@@ -391,17 +284,16 @@ class PatchRoot(ReplayedRoot):
                 hi[0, part] = torch.minimum(hi[0, part], -upper)
             _check(bool((lo.isfinite() & hi.isfinite() & (lo <= hi)).all()), "invalid tightened interval")
             self.boxes[lid] = Bounds(lo, hi)
-            crossing = (lo < 0) & (hi > 0)
-            s = torch.where(crossing, hi / (hi - lo), (lo >= 0).double())
-            self._slopes[lid] = s
-            self._residuals[lid] = torch.where(crossing, residual_upper(lo, hi, s), 0.).flatten()
+            self._set_chord(lid, lo, hi)
             tightened += len(ids)
         return tightened
 
-    def screen(self, deadline):
+    def screen(self, deadline, *, search: PhaseSearch | None = None):
         """One strictly excluded inequality excludes the unsafe conjunction."""
         output = self.order[-2]
-        initial = self._support(output, self.rows).lb
+        recover = search is not None and search.check is not None
+        proposals = {"on_input": search.propose} if recover else {}
+        initial = self._support(output, self.rows, **proposals).lb
         band = certification_tolerance(self.thresholds[0].to(self.source.by_id[self.order[-1]].params["C"]))
         row = int((initial - self.thresholds[0]).argmax())
         objective = self.rows[row:row+1]
@@ -409,7 +301,7 @@ class PatchRoot(ReplayedRoot):
         lower = initial[row]
         if lower <= self.thresholds[0, row] + band[row]:
             count = self._tighten(output, objective, deadline)
-            trial = self._optimize(output, objective, deadline, (.2, .15, .1, .05))
+            trial = self._optimize(output, objective, deadline, (.2, .15, .1, .05), **proposals)
             lower = torch.maximum(lower, trial[0])
         margin = lower - self.thresholds[0, row]
         info = dict(row=row, margin=float(margin), patch_rows=self.refined, tightened=count,
@@ -417,6 +309,11 @@ class PatchRoot(ReplayedRoot):
         if margin.isfinite() and margin > band[row]:
             _budget(deadline)
             return True, info
+
+        if recover:
+            search.flush(deadline, force=True)
+            if search.witness is not None:
+                return False, info
 
         # A nonnegative combination of simultaneous upper bounds is also an
         # upper bound. Restrict to unit coefficients and identical thresholds
@@ -431,7 +328,7 @@ class PatchRoot(ReplayedRoot):
             objectives = torch.cat((self.rows, pairs))
             for stage in range(2):
                 values = torch.cat([self._optimize(output, part, deadline,
-                                    (.2, .15, .1, .05, .035, .02, .01))
+                                    (.2, .15, .1, .05, .035, .02, .01), **proposals)
                                     for part in objectives.split(16)])
                 index = int(values.argmax())
                 margin = values[index] - self.thresholds[0, 0]
@@ -444,6 +341,10 @@ class PatchRoot(ReplayedRoot):
                 _budget(deadline)
                 if margin.isfinite() and margin > band.max():
                     return True, info
+                if recover:
+                    search.flush(deadline, force=True)
+                    if search.witness is not None:
+                        return False, info
                 if stage == 0:
                     extra = self._tighten(output, objectives[index:index+1], deadline, limit=560, layers=7)
                     info["tightened"] += extra
@@ -464,7 +365,7 @@ class PatchRoot(ReplayedRoot):
                 objective = best.index_select(0, winner.reshape(1))
                 certified, count = self._phase_cover(
                     output, objective, self.thresholds[0, 0], band.max(), deadline,
-                    max_nodes=8192, inherit=True,
+                    max_nodes=8192, inherit=True, search=search,
                 )
                 info["phase_boxes"] = count
                 if certified is not None:
@@ -475,14 +376,13 @@ class PatchRoot(ReplayedRoot):
 
 
 @torch.no_grad()
-def screen_spatial(net, bounds, deadline):
+def screen_spatial(net, bounds, deadline, *, search=None):
     """No relaxed endpoints or dual state enter this independent check."""
-    return PatchRoot(net, bounds, deadline).screen(deadline)
+    return PatchRoot(net, bounds, deadline).screen(deadline, search=search)
 
 
 class StridedRoot(PatchRoot):
-    """Sequential, symmetrically padded convolutions before a dense head."""
-    pooled = False
+    """Sequential convolutions with explicit zero padding before a dense head."""
 
     def __init__(self, source, bounds, deadline):
         net = double_model(source)
@@ -494,8 +394,9 @@ class StridedRoot(PatchRoot):
                == len(net.by_id[order[1]].out_vars), "expected a channel-first image")
         self.shapes = {order[1]: shape}
         self.needed = {}
-        self._live_filters = {}
         self.refined = 0
+        self._plans = {}
+        self._max_scales = {}
         dense = False
         for lid in order[2:-1]:
             layer = net.by_id[lid]
@@ -509,13 +410,11 @@ class StridedRoot(PatchRoot):
                 dense = True
                 continue
             if layer.kind == K.CONV2D:
-                k, stride = p["weight"].size(-1), p["stride"][0]
-                _check(k in (1, 3) and tuple(p["weight"].shape[1:]) == (shape[0], k, k)
-                       and stride in (1, 2) and tuple(p["stride"]) == (stride, stride)
-                       and tuple(p["dilation"]) == (1, 1) and p.get("groups", 1) == 1
-                       and tuple(p["padding"]) == (k//2, k//2) and not any(d % stride for d in shape[1:])
-                       and tuple(p["input_shape"]) == (1, *shape), "unsupported strided convolution")
-                shape = (p["weight"].size(0), shape[1] // stride, shape[2] // stride)
+                shape = conv_output_shape(layer, shape)
+                # The patch offset accounts for both padding and stride.
+                # The receptive field need not divide the image evenly.
+                _check(shape is not None and p["weight"].size(-1) in (1, 3)
+                       and pair_2d(p["stride"])[0] in (1, 2), "unsupported strided convolution")
             else:
                 _check(layer.kind == K.RELU, "unexpected spatial layer")
             _check(len(layer.out_vars) == prod(shape), "invalid feature map width")
@@ -525,47 +424,7 @@ class StridedRoot(PatchRoot):
         ReplayedRoot.__init__(self, source, net, {order[0]: bounds, order[1]: bounds}, deadline)
 
     def _patch_batch(self, parent):
-        """Budget each temporary route from its actual receptive field."""
-        span = 1
-        peak = self.shapes[parent][0]
-        for lid in reversed(self.order[2:self.order.index(parent)+1]):
-            layer = self.net.by_id[lid]
-            if layer.kind == K.CONV2D:
-                p = layer.params
-                span = (span - 1) * p["stride"][0] + p["weight"].size(-1)
-                peak = max(peak, p["weight"].size(1) * span * span)
-        # Keep each expanded route below 64 MiB except for a single
-        # oversized row. The transient fold columns have their own cap.
-        return max(1, min(1024, (8 << 20) // peak))
-
-    def _conv_adjoint(self, layer, a, padding=(0, 0), size=None):
-        """Skip only identically zero ReLU images in this unconditional root.
-
-        A ReLU box stores preactivation endpoints. If every upper endpoint
-        in a channel is nonpositive, every contribution from that channel
-        vanishes. Restore the original layout before the next backward step.
-        The full, uncompressed scale still pays the rounding allowance.
-        """
-        p = layer.params
-        weight = p["weight"]
-        channels = weight.size(1)
-        if layer.id not in self._live_filters:
-            pred, = self.net.preds[layer.id]
-            entry = None
-            if self.net.by_id[pred].kind == K.RELU:
-                upper = self.boxes[pred].ub.reshape(channels, -1)
-                live = torch.where(~(upper <= 0.).all(1))[0]
-                # Smaller reductions rarely cover the cost of the scatter.
-                if 0 < len(live) <= channels * .75:
-                    entry = (live, weight.index_select(1, live))
-            self._live_filters[layer.id] = entry
-        entry = self._live_filters[layer.id]
-        if entry is None:
-            return super()._conv_adjoint(layer, a, padding, size)
-        live, reduced = entry
-        dense = _conv_rows(a, reduced, tuple(p["stride"]), padding, size)
-        route = a.new_zeros(len(a), channels, *dense.shape[-2:])
-        return route.index_copy_(1, live, dense)
+        return patch_batch(self._plan_for(parent))
 
     def _refine(self, parent, box, deadline):
         if parent in self.shapes:
@@ -574,7 +433,7 @@ class StridedRoot(PatchRoot):
 
 
 @torch.no_grad()
-def strided_lower_bounds(net, bounds, query, deadline):
+def strided_lower_bounds(net, bounds, query, deadline, *, phase_search: PhaseSearch | None = None):
     """Re-enclose each unstable convolutional coordinate and all TOP1 rows."""
     from act.back_end.bab.affine_basis import _valid_root
 
@@ -585,15 +444,26 @@ def strided_lower_bounds(net, bounds, query, deadline):
     ids = torch.where(lower <= certification_tolerance(lower.to(query.c_rows)).double())[0]
     output = root.order[-2]
     batch = 16
+    # Reuse the original root trials before paying for cell refinement.
+    # Keep proposals to one objective batch and check only if rows stay open.
+    recover = (phase_search is not None and phase_search.check is not None
+               and 0 < len(ids) <= batch)
+    proposals = []
     for part in ids.split(batch):
         if len(part):
             rows = query.c_rows.index_select(0, part).double()
-            trial = root._optimize(output, rows, deadline, (.2, .18, .12, .1, .08, .05, .04, .02))
+            trial = root._optimize(output, rows, deadline, (.2, .18, .12, .1, .08, .05, .04, .02),
+                                   on_input=proposals.append if recover else None)
             lower[part] = torch.maximum(lower[part], trial)
     # Restrict the extra work to unresolved rows. Each original TOP1
     # objective needs a positive margin on its own complete cover.
     bands = certification_tolerance(lower.to(query.c_rows)).double()
     opened = torch.where(lower <= bands)[0]
+    if proposals and len(opened) and monotonic() < deadline:
+        vertices = torch.cat(proposals)
+        check_root_vertices(net, bounds, vertices, query.c_rows.index_select(0, ids), phase_search, deadline)
+        if phase_search.witness is not None:
+            return lower
     # Joint ranking makes the expensive cell refinement a single pass for
     # all rivals that fit in one objective batch.
     if 0 < len(opened) <= batch and deadline - monotonic() > 22.:
@@ -607,9 +477,10 @@ def strided_lower_bounds(net, bounds, query, deadline):
                 break
             certified, _ = root._phase_cover(
                 output, query.c_rows[index:index+1].double(), 0., bands[index],
-                deadline, max_nodes=2048, inherit=True,
+                deadline, max_nodes=phase_search.max_nodes if phase_search is not None else 2048,
+                inherit=True, search=phase_search,
             )
-            if certified is None:
+            if certified is None or (phase_search is not None and phase_search.witness is not None):
                 break
             lower[index] = certified
     _budget(deadline)

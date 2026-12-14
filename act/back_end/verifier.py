@@ -294,8 +294,28 @@ def has_batchnorm_decomposition(net: Net) -> bool:
                or "batchnorm_state" in layer.params for layer in net.layers)
 
 
+def _check_witnesses(net: Net, candidates: torch.Tensor, model_fn=None) -> torch.Tensor:
+    """A proof may have BatchNorm state without a reconstructible original module."""
+    if model_fn is None:
+        for layer in net.layers:
+            p = layer.params
+            if layer.kind != LayerKind.SCALE or not (
+                p.get("is_batchnorm_decomposition") or "batchnorm_state" in p
+            ):
+                continue
+            state = p.get("batchnorm_state")
+            if (not p.get("is_batchnorm_decomposition") or not p.get("batchnorm_module")
+                    or not isinstance(state, dict)
+                    or not {"weight", "bias", "running_mean", "running_var"} <= state.keys()):
+                # Neither the rounded pair nor default module parameters
+                # can confirm a violation of the original network.
+                return candidates.new_zeros(len(candidates), dtype=torch.bool)
+    return validate_counterexamples(net, candidates, model_fn=model_fn)
+
+
 @torch.no_grad()
-def replay_batchnorm(net: Net, bounds: Bounds, deadline: float, *, refine_conv: bool = False):
+def replay_batchnorm(net: Net, bounds: Bounds, deadline: float, *, refine_conv: bool = False,
+                     phase_search=None):
     """Recheck the complete assertion on a single original input box.
 
     No solver bounds or row masks are reused. ReplayedRoot encloses the
@@ -328,14 +348,14 @@ def replay_batchnorm(net: Net, bounds: Bounds, deadline: float, *, refine_conv: 
         wide = refine_conv and any(len(layer.out_vars) > 65536 for layer in conv)
         if wide:
             from act.back_end.bab.patch_replay import strided_lower_bounds
-            lower = strided_lower_bounds(net, bounds, rows, deadline)
+            lower = strided_lower_bounds(net, bounds, rows, deadline, phase_search=phase_search)
             method = "strided_replay"
         else:
             _, _, lower = prepare_root(net, boxes, rows, deadline, max_refine_width=2048)
         unresolved = unproven_spec_rows(lower, kind, lower.to(C).abs())
         if not wide and refine_conv and conv and unresolved.any() and monotonic() < deadline:
             from act.back_end.bab.patch_replay import strided_lower_bounds
-            refined = strided_lower_bounds(net, bounds, rows, deadline)
+            refined = strided_lower_bounds(net, bounds, rows, deadline, phase_search=phase_search)
             if refined.shape != lower.shape:
                 raise ValueError("inconsistent number of refined objectives")
             lower = torch.maximum(lower, refined)
@@ -512,7 +532,7 @@ def verify_lp_batched(
     if bool(sat_mask.any().item()):
         # Keep the original lane layout through model and ASSERT evaluation;
         # selecting SAT inputs alone loses per-sample targets and input specs.
-        violations = validate_counterexamples(net, x_candidates) & sat_mask
+        violations = _check_witnesses(net, x_candidates) & sat_mask
 
     results: List[VerifyResult] = []
     x_cpu = x_candidates.detach().cpu()
@@ -732,7 +752,7 @@ def verify_once(
             candidates = result.witness[
                 torch.arange(B, device=result.witness.device), rows
             ].reshape_as(seed_bounds.lb)
-            falsified = validate_counterexamples(net, candidates, model_fn=model_fn) & unresolved
+            falsified = _check_witnesses(net, candidates, model_fn) & unresolved
             candidate_metadata = [
                 {"source": "dual_witness", "spec_row": row} for row in rows.tolist()
             ]
@@ -823,7 +843,7 @@ def verify_once(
             for lane, result in enumerate(results):
                 if result.counterexample is not None:
                     candidates[lane] = result.counterexample.to(candidates)
-            confirmed = validate_counterexamples(net, candidates, model_fn=model_fn) & claimed
+            confirmed = _check_witnesses(net, candidates, model_fn) & claimed
             for lane, result in enumerate(results):
                 if not claimed[lane]:
                     continue

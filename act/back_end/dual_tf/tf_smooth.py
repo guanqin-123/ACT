@@ -20,7 +20,10 @@ from contextvars import ContextVar
 import torch
 from typing import Tuple, Callable, Dict, Any, List, Final
 from act.back_end.core import Bounds
-from act.back_end.interval_tf.tf_mlp import _sin_interval, _cos_interval
+from act.back_end.interval_tf.tf_mlp import (
+    _sin_interval, _cos_interval, _erf_interval, _erf_outward, _widen_erf,
+    _erf_value as erf,
+)
 from .tf_forward import (
     LinearBound, Frame, _reset_forward_box, _box_result, _concretize,
     _fwd_elementwise_planes, _intersect_boxes,
@@ -42,11 +45,30 @@ def tanh(x: torch.Tensor) -> torch.Tensor:
 def dtanh(x: torch.Tensor) -> torch.Tensor:
     return 1 - torch.tanh(x) ** 2
 
-def erf(x: torch.Tensor) -> torch.Tensor:
-    return torch.erf(x)
+
+_ERF_PEAK_DERIVATIVE = 2.0 / math.sqrt(math.pi)
+
 
 def derf(x: torch.Tensor) -> torch.Tensor:
-    return (2.0 / math.sqrt(math.pi)) * torch.exp(-x * x)
+    return _ERF_PEAK_DERIVATIVE * torch.exp(-x * x)
+
+
+def _erf_support(l, u, slope, *, up):
+    """Enclose erf(x) - slope*x for the actual rounded float32 slope.
+
+    Its only possible interior maximum is at the positive root of erf'=slope,
+    and its only possible interior minimum is at the negative root. Including
+    a clamped point is harmless when the residual is monotone.
+    """
+    a = slope.double()
+    # Treat the stationary point as fixed during differentiation. Its
+    # residual derivative w.r.t. position is zero at an interior extremum.
+    ratio = _ERF_PEAK_DERIVATIVE / a.detach().clamp_min(torch.finfo(a.dtype).tiny)
+    critical = (1 if up else -1) * ratio.log().clamp_min(0.).sqrt()
+    x = torch.stack((l, u, critical.clamp(min=l, max=u)))
+    y, product = torch.erf(x), a * x
+    values = _erf_outward(y - product, y.abs() + product.abs(), up=up)
+    return values.amax(dim=0) if up else values.amin(dim=0)
 
 
 def _dual_constant_box_backward(nu: torch.Tensor, lower: torch.Tensor, upper: torch.Tensor, M: int = 1) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -87,6 +109,9 @@ def compute_smooth_relaxation(
     """
     from .tf_mlp import _repair_degenerate_interval
     u = _repair_degenerate_interval(l, u, "smooth_relaxation")
+    widen = func is erf and _widen_erf(l) and _widen_erf(u)
+    if widen:
+        l, u = torch.broadcast_tensors(l.double(), u.double())
     f_l, f_u = func(l), func(u)
     width = u - l
     # Every positive width needs its actual secant. A singleton instead has
@@ -131,6 +156,10 @@ def compute_smooth_relaxation(
         k_upper = torch.where(crossing, k_hi, k_upper)
         b_upper = torch.where(crossing, f_l - k_hi * l, b_upper)
 
+    if widen:
+        k_lower, k_upper = k_lower.float(), k_upper.float()
+        b_lower = _erf_support(l, u, k_lower, up=False)
+        b_upper = _erf_support(l, u, k_upper, up=True)
     return k_lower, b_lower, k_upper, b_upper
 
 
@@ -235,9 +264,15 @@ def _smooth_handlers(
         device: torch.device, dtype: torch.dtype,
     ) -> Tuple[Bounds, Bounds, LinearBound, Frame]:
         parent_box = parent_boxes[0]
+        l, u = parent_box.lb, parent_box.ub
+        if function is erf:
+            interval = _erf_interval(l, u)
+            int_lb, int_ub = interval.lb, interval.ub
+        else:
+            int_lb, int_ub = function(l), function(u)
         return _forward_smooth_planes(
             parent_boxes, parent_lins, parent_frames, post_activation,
-            function(parent_box.lb), function(parent_box.ub), planes,
+            int_lb, int_ub, planes,
         )
 
     def backward(

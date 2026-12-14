@@ -16,11 +16,27 @@ import torch.nn.functional as F
 from act.back_end.interval_arithmetic import Ball, _next, _out, relu_envelope
 
 
+VGG_LAYER_COUNT = 16
 MAX_INPUT_SYMBOLS = 128
 _MAX_SYMBOLS = 288
 _SYMBOL_CHUNK = 8
 _SYMBOL_BYTES = 3 << 30
 _OUTLIER_RATIO = 96
+
+
+class SparseCapacityError(ValueError):
+    """The full input box exceeds the sparse replay's symbol budget."""
+
+
+def checked_box(net, lo, hi):
+    """Both VGG proofs require the complete image and binary64 parameters."""
+    if (lo.dtype != torch.float64 or hi.dtype != torch.float64
+            or lo.shape != net.input_shape or hi.shape != lo.shape
+            or len(net.layers) != VGG_LAYER_COUNT
+            or any(t.dtype != torch.float64 for layer in net.layers for t in (layer.weight, layer.bias))
+            or not bool((lo.isfinite() & hi.isfinite() & (lo <= hi)).all())):
+        raise ValueError("expected a checked double VGG model and finite ordered endpoints")
+    return Ball.endpoints(lo, hi)
 
 
 def _leading(x, bits):
@@ -227,11 +243,7 @@ def _tail(x, layers, label, rivals, deadline, symbols=None, *, input_support=Non
 
 @torch.no_grad()
 def replay(net, lo, hi, label, rivals, deadline, *, fixed_radii=None):
-    if lo.dtype != torch.float64 or hi.dtype != torch.float64:
-        raise TypeError("replay requires binary64 endpoints")
-    if len(net.layers) != 16 or any(layer.weight.dtype != torch.float64 for layer in net.layers):
-        raise ValueError("missing checked binary64 graph")
-    box = Ball.endpoints(lo, hi)
+    box = checked_box(net, lo, hi)
     if fixed_radii is not None:
         # The reader prices both exact decimal literals of round-trip
         # singletons relative to the stored binary midpoint.
@@ -242,7 +254,7 @@ def replay(net, lo, hi, label, rivals, deadline, *, fixed_radii=None):
     # Tiny intervals stay in the remainder. The choice only affects precision.
     ids = torch.nonzero(box.rad.flatten() > 1.e-12).flatten()
     if len(ids) > MAX_INPUT_SYMBOLS:
-        raise ValueError("sparse replay capacity exceeded")
+        raise SparseCapacityError("sparse replay capacity exceeded")
     g = lo.new_zeros((max(1, len(ids)), *lo.shape[1:]))
     g.flatten(1)[torch.arange(len(ids), device=lo.device), ids] = box.rad.flatten()[ids]
     e = box.rad.clone()

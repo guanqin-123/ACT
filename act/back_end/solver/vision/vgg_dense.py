@@ -11,10 +11,9 @@ import logging
 import time
 
 import torch
-import torch.nn.functional as F
 
 from act.back_end.interval_arithmetic import Ball, _next, _out
-from .vgg_replay import _center, _tail
+from .vgg_replay import _center, _tail, checked_box
 
 log = logging.getLogger(__name__)
 
@@ -153,11 +152,7 @@ def _support(p, matrix, deadline):
 @torch.no_grad()
 def replay_dense(net, lo, hi, label, rivals, deadline):
     """Return a lower bound for each rival on the original full box."""
-    if (lo.dtype != torch.float64 or hi.dtype != torch.float64 or
-            len(net.layers) != 16 or any(t.weight.dtype != torch.float64 for t in net.layers)
-            or not bool((lo <= hi).all())):
-        raise ValueError('expected a checked double VGG model and ordered endpoints')
-    box = Ball.endpoints(lo,hi)
+    box = checked_box(net, lo, hi)
     x = box.mid
     p = torch.diag_embed(_box_diagonal(box.rad[0].permute(1,2,0)))
     for index,layer in enumerate(net.layers[:-3]):

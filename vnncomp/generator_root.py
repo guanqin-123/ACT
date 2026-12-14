@@ -1,5 +1,4 @@
 """Bind the full generator/discriminator certificate to its exact ONNX graph."""
-from hashlib import sha256
 import logging
 import math
 from pathlib import Path
@@ -11,10 +10,14 @@ import torch
 from act.back_end.interval_arithmetic import Ball
 from act.back_end.solver.generator_cover import enclosure, grid
 from vnncomp.box_formula import endpoint, vector_box
+from vnncomp.graph_contract import identify
 from vnncomp.run_evidence import attempt
 
 log = logging.getLogger(__name__)
 _GRAPH = '663904293bcf10d746e118de7730e5553b7ace9c1149bd86e77483c37ba5daa3'
+_LAYOUTS = {
+    "828116def8620b38e8a6251a33043504dfd68f70e1474bd2323e1f103284a174": _GRAPH,
+}
 
 
 def _dot(matrix, vector):
@@ -33,8 +36,7 @@ def _dot(matrix, vector):
 def read_network(raw, device):
     # The digest fixes every shape operation, normalization, branch, pool,
     # direction of matrix multiplies, opset and scalar output of this graph.
-    if sha256(raw).hexdigest() != _GRAPH:
-        raise ValueError('unknown generator graph')
+    identify(raw, method="prove_generator", references=(_GRAPH,), layouts=_LAYOUTS)
     import onnx
     g = onnx.load_model_from_string(raw).graph
     params = {}

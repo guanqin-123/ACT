@@ -1,6 +1,5 @@
 """Checked active and reactive line-flow limits for a recognized ONNX graph."""
 from fractions import Fraction
-from hashlib import sha256
 import math
 import logging
 from pathlib import Path
@@ -13,25 +12,48 @@ import torch
 from act.back_end.interval_arithmetic import Ball
 from act.back_end.solver.power_flow import active_balance, angle_vertices, head_bounds, thermal_upper
 from vnncomp.box_formula import endpoint, vector_box
+from vnncomp.graph_contract import Coefficients, identify
 from vnncomp.run_evidence import attempt
 
 log = logging.getLogger("act.vnncomp.runner")
 
 
-# Each hash fixes the four Gemms, intervening ReLUs, prefix slice,
+# Bind all operations and physical constants. Only the four initial Gemms
+# have learned weights and biases. Each layout fixes the prefix slice,
 # sigmoid or spline, elementwise scale and bias, and both concatenations.
 # Tuple fields are input width, output width and use of a spline.
-HEADS = {
-    "15b786b8bdd4500396cbc7c63f6511ea71e05db4ee8c817ff5903dc7541fd888": (198, 1696, True),
-    "a8502fc1df8befe3e030a3a137a317421611d8fc4e4730fd3a1f990428420056": (198, 1696, True),
-    "3d0349900e62a5a4f9150ecca398ab1b87a718ece18cccc52b6f808b58161834": (198, 1696, False),
-    "afb5bb882f367317a8a657728859340f3474f9e8c0ca8536c90b28ce4f8ddfb3": (22, 186, True),
-    "d6542b0a23f662490160780403a715f05b80a0e25aa7199cf6e6f2fbed558d11": (22, 186, True),
-    "70f97f64531637254bc7f0063e25a5ce7a9b67b5a01a707cb0c1392eda30c0ea": (22, 186, False),
-    "871370f45a53d8699efbcd030c396224d240b23177cc7b250a4b9ffa8cc34f2e": (402, 3804, True),
-    "9d903a5ef3d60226ed97e963520a390b9327511f998f07ba3014b445ed367207": (402, 3804, True),
-    "1b8656bac13d58e9d8d739731ce5104a5318cb9166b47da1b06247fa813532b9": (402, 3804, False),
-}
+_PROGRAMS = (
+    ("15b786b8bdd4500396cbc7c63f6511ea71e05db4ee8c817ff5903dc7541fd888",
+     "981c18e03b8f744a3d3a08e92270169a73d5672412efc4f1f09473a68b8d7652", (198, 1696, True)),
+    ("a8502fc1df8befe3e030a3a137a317421611d8fc4e4730fd3a1f990428420056",
+     "21483386503254e8b21a248c4815d24335c91e51ebdf92638e89de2b3f7dbf2e", (198, 1696, True)),
+    ("3d0349900e62a5a4f9150ecca398ab1b87a718ece18cccc52b6f808b58161834",
+     "edffa34df864e56380b6396f10b4334b6ac127dd778d3e9eae7db29d4e988000", (198, 1696, False)),
+    ("afb5bb882f367317a8a657728859340f3474f9e8c0ca8536c90b28ce4f8ddfb3",
+     "991d9bf983d3d4d4b70f5511a817c18b6fc269c2ded22096dc4b48dc4bcda352", (22, 186, True)),
+    ("d6542b0a23f662490160780403a715f05b80a0e25aa7199cf6e6f2fbed558d11",
+     "9f61d287a80fe14aefba4ab6c411fc8771ae668c811296b687406221f3f11984", (22, 186, True)),
+    ("70f97f64531637254bc7f0063e25a5ce7a9b67b5a01a707cb0c1392eda30c0ea",
+     "18cbdfd70a9773f034e3594be85ae8622365ac11af8d6298a8f10825ad7a2c69", (22, 186, False)),
+    ("871370f45a53d8699efbcd030c396224d240b23177cc7b250a4b9ffa8cc34f2e",
+     "22e3d57e410422dac75bf2b5dec9b824afff70e5c9581ca1188a36248f34cd59", (402, 3804, True)),
+    ("9d903a5ef3d60226ed97e963520a390b9327511f998f07ba3014b445ed367207",
+     "7894ed1947b1886f29746b1ec34770ebe761d840a74471ccf966dad53beebdfa", (402, 3804, True)),
+    ("1b8656bac13d58e9d8d739731ce5104a5318cb9166b47da1b06247fa813532b9",
+     "7905f115270829414bea353c1544e50c367398b20ac9a5c54bbaa2ace9acad52", (402, 3804, False)),
+)
+HEADS = {reference: head for reference, _, head in _PROGRAMS}
+_LAYOUTS = {layout: reference for reference, layout, _ in _PROGRAMS}
+
+
+def _read_head(path, method, deadline):
+    path = Path(path)
+    if not time.monotonic() < deadline or path.stat().st_size > 16 * 2**20:
+        raise ValueError("outside power adapter budget")
+    raw = path.read_bytes()
+    reference = identify(raw, method=method, references=HEADS, layouts=_LAYOUTS,
+                         policy=Coefficients.PREFIX)
+    return raw, HEADS[reference]
 
 
 def _threshold(text, above):
@@ -132,8 +154,7 @@ def _balance_rows(graph, arrays, inputs, width, line_count, rows, device):
 def prove_power(onnx_path, vnnlib_path, deadline, *, device="cpu"):
     """Fail closed on unknown graphs, unsupported properties or inconclusive bounds."""
     try:
-        raw = Path(onnx_path).read_bytes()
-        n, m, spline = HEADS[sha256(raw).hexdigest()]
+        raw, (n, m, spline) = _read_head(onnx_path, "prove_power", deadline)
         graph, arrays, param, width, lines = _graph(raw, spline)
         try:
             inputs, index, threshold = _thermal_formula(vnnlib_path, n, m, width, lines)
@@ -167,8 +188,7 @@ def power_candidate(onnx_path, vnnlib_path, device, deadline):
     try:
         if time.monotonic() >= deadline:
             return None
-        raw = Path(onnx_path).read_bytes()
-        n, m, spline = HEADS[sha256(raw).hexdigest()]
+        raw, (n, m, spline) = _read_head(onnx_path, "power_candidate", deadline)
         if n != 402:
             return None
         _, _, param, width, lines = _graph(raw, spline)
@@ -181,8 +201,8 @@ def power_candidate(onnx_path, vnnlib_path, device, deadline):
         attempt("power_candidate", "recognition", "recognized", "fixed thermal limit")
         forward = original_forward(onnx_path, decls)
         low, high = (v.to(device=device, dtype=torch.float64) for v in (lo, hi))
-        for x in angle_vertices(param, index, not spline, low, high, deadline):
-            x = x.to(device="cpu", dtype=torch.float32)
+        for vertex in angle_vertices(param, index, not spline, low, high, deadline):
+            x = vertex.to(device="cpu", dtype=torch.float32)
             y = forward(x)
             if (_satisfies(prop.assertions, x.flatten().tolist(), y.flatten().tolist())
                     and time.monotonic() < deadline):

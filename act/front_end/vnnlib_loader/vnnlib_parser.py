@@ -101,14 +101,13 @@ def parse_vnnlib_to_tensors(
         # Constraints inside (or ...) branches must not be intersected here —
         # that would produce empty boxes for disjunctive-input properties
         # (e.g. ACAS Xu prop_5..10).
-        conjuncts = _assert_conjuncts(_parse_all_forms(content))
-        simple_bodies = [b for b in conjuncts if _is_simple_x_bound(b)]
+        coordinates, other_bodies = _partition_assertions(content)
         input_bounds = (_enclose_pairs(dense.bounds) if dense is not None else
-                        _extract_input_bounds(simple_bodies, num_inputs))
+                        _extract_input_bounds(coordinates, num_inputs))
         # Relations between inputs (e.g. across the networks of a multi-network
         # file) also bound inputs that have no simple bound of their own.
         input_bounds = _tighten_bounds(
-            input_bounds, _top_level_input_rows(conjuncts, num_inputs, num_outputs)
+            input_bounds, _top_level_input_rows(other_bodies, num_inputs, num_outputs)
         )
         
         # Create input tensor from bounds center
@@ -250,6 +249,7 @@ _X_RE = re.compile(r"X_(\d+)")
 _Y_RE = re.compile(r"Y_(\d+)")
 _Ineq = Tuple[List[float], List[float], float, bool]
 _Query = List[_Ineq]
+_Coordinate = Tuple[str, bool, str]
 # A monomial is the sorted tuple of its variables, e.g. ("X_1", "X_1"); () is the constant term.
 _Monomial = Tuple[str, ...]
 _Poly = Dict[_Monomial, float]
@@ -310,21 +310,18 @@ def _queries_from_rewritten(
     """Shared core: turn a flat-name-rewritten 2.0 body into (InputSpec, OutputSpec)
     queries. Used by both single-network and isomorphic dual-network 2.0 parsing."""
     try:
-        forms = _parse_all_forms(rewritten)
+        coordinates, complex_assert_bodies = _partition_assertions(rewritten)
     except VNNLibParseError:
         raise
     except Exception as e:
         raise VNNLibParseError(f"S-expression parse failed: {e}") from e
 
-    assert_bodies = _assert_conjuncts(forms)
-    simple_assert_bodies = [f for f in assert_bodies if _is_simple_x_bound(f)]
-    complex_assert_bodies = [f for f in assert_bodies if not _is_simple_x_bound(f)]
     if paired_bounds is not None:
-        if simple_assert_bodies or len(paired_bounds) != num_inputs:
+        if coordinates or len(paired_bounds) != num_inputs:
             raise VNNLibParseError("inconsistent dense input bounds")
         bounds_dict = _enclose_pairs(paired_bounds)
     else:
-        bounds_dict = _extract_input_bounds(simple_assert_bodies, num_inputs)
+        bounds_dict = _extract_input_bounds(coordinates, num_inputs)
     base_in_spec = _build_input_spec(num_inputs, tensor_shape, bounds_dict, [])
 
     if not complex_assert_bodies:
@@ -343,6 +340,7 @@ def _queries_from_rewritten(
     )
     in_specs: List[InputSpec] = []
     per_query_y_ineqs: List[_Query] = []
+    base_empty = None
     for q in complex_queries:
         x_ineqs: _Query = []
         y_ineqs: _Query = []
@@ -360,25 +358,36 @@ def _queries_from_rewritten(
             continue
         in_spec = _build_input_spec(num_inputs, tensor_shape, bounds_dict, x_ineqs) if x_ineqs else base_in_spec
         lb, ub = in_spec.lb, in_spec.ub
-        if lb is not None and ub is not None and bool((lb > ub).any()):
+        # Output-only disjuncts all share this exact box. A separate device
+        # synchronization for each rival would repeat the same reduction.
+        if in_spec is base_in_spec and base_empty is not None:
+            empty = base_empty
+        else:
+            empty = lb is not None and ub is not None and bool((lb > ub).any())
+            if in_spec is base_in_spec:
+                base_empty = empty
+        if empty:
             logger.debug("Query with an empty input box dropped: no input satisfies its input rows")
             continue
         in_specs.append(in_spec)
         per_query_y_ineqs.append(y_ineqs)
 
+    # A rounded coefficient matrix cannot prove equality to the original
+    # classification predicate. Check the normalized source expressions and
+    # require the same unmodified input domain for every disjunct.
+    if (not lifted and in_specs and len(in_specs) == len(complex_queries)
+            and all(box is base_in_spec for box in in_specs)):
+        target = _top1_target(complex_assert_bodies, num_outputs)
+        if target is not None:
+            labeled = true_label is not None and int(true_label) == target
+            if len(in_specs) > 1 or labeled:
+                label = true_label if labeled else target
+                out = OutputSpec(kind=OutKind.TOP1_ROBUST, y_true=_coerce_label_to_tensor(label))
+                logger.info(f"Parsed {name}: 1 query(ies) [vnnlib 2.0]")
+                return [(base_in_spec, out)]
+
     out_specs = _build_output_specs(per_query_y_ineqs, num_outputs + len(lifted), true_label)
     results: List[Tuple[InputSpec, OutputSpec]] = list(zip(in_specs, out_specs))
-
-    # Classification promotion reads rows over the network outputs alone.
-    if true_label is not None and not lifted:
-        promoted = _try_promote_to_top1(results, num_outputs, true_label)
-        if promoted is not None:
-            results = [promoted]
-
-    if len(results) > 1 and not lifted:
-        promoted = _try_promote_to_top1_unlabeled(results, num_outputs)
-        if promoted is not None:
-            results = [promoted]
 
     logger.info(f"Parsed {name}: {len(results)} query(ies) [vnnlib 2.0]")
     return results
@@ -467,7 +476,7 @@ def lifted_output_terms(vnnlib_path: Path) -> LiftedTerms:
         num_inputs, num_outputs = layout.num_inputs, layout.num_outputs
     else:
         flat, num_inputs, num_outputs = _single_network_rewrite(content)
-    bodies = [b for b in _assert_conjuncts(_parse_all_forms(flat)) if not _is_simple_x_bound(b)]
+    _, bodies = _partition_assertions(flat)
     terms = tuple(
         tuple((token[0], int(token[2:])) for token in term)
         for term in _lifted_terms(bodies, num_inputs, num_outputs)
@@ -555,6 +564,7 @@ def _multinet_rewrite(content: str) -> Tuple[str, MultiNetworkLayout]:
     return rewritten, layout
 
 
+@lru_cache(maxsize=1)
 def _single_network_rewrite(content: str) -> Tuple[str, int, int]:
     """Flatten a one-network file to ``X_n``/``Y_n``; returns (rewritten, num_inputs, num_outputs).
 
@@ -719,27 +729,37 @@ def _coordinate_bound(op: str, lhs: Any, rhs: Any) -> tuple[str, bool, str] | No
     return variable, upper, literal
 
 
+@lru_cache(maxsize=1)
+def _partition_assertions(rewritten: str) -> Tuple[List[_Coordinate], List[Any]]:
+    """Share syntax between center extraction, term lifting and query assembly.
+
+    The complete rewritten text is the key. Keep decimal literals exact and
+    the AST private and read-only. Each call still builds its own enclosures,
+    input metadata and tensors at the requested precision and device.
+    """
+    coordinates: List[_Coordinate] = []
+    other: List[Any] = []
+    for body in _assert_conjuncts(_parse_all_forms(rewritten)):
+        bound = _coordinate_bound(*body) if isinstance(body, list) and len(body) == 3 else None
+        if bound is not None and bound[0].startswith("X"):
+            coordinates.append(bound)
+        else:
+            other.append(body)
+    return coordinates, other
+
+
 def _extract_input_bounds(
-    simple_bodies: List[Any],
+    coordinates: List[_Coordinate],
     num_inputs: int,
 ) -> Dict[int, Tuple[float, float]]:
-    """Extract per-variable [lb, ub] from top-level simple X-bound asserts.
-
-    ``simple_bodies`` is the list of assertion bodies that already passed
-    ``_is_simple_x_bound``. Constraints inside ``(or ...)`` branches must be
-    excluded by the caller — intersecting them here would produce empty boxes
-    for disjunctive-input properties (ACAS Xu prop_5..10).
-    """
+    """Intersect top-level coordinate constraints, leaving disjunctions intact."""
     bounds = {i: [float('-inf'), float('inf')] for i in range(num_inputs)}
-    for body in simple_bodies:
-        bound = _coordinate_bound(*body)
-        if bound is None or not bound[0].startswith("X"):
-            raise VNNLibParseError(f"Expected an input coordinate bound, got {body}")
-        variable, upper, literal = bound
+    dtype = torch.get_default_dtype()
+    for variable, upper, literal in coordinates:
         idx = int(variable[2:])
         if idx >= num_inputs:
             raise VNNLibParseError(f"{variable} outside declared input count {num_inputs}")
-        val = _outward_endpoint(Decimal(literal), upper, torch.get_default_dtype())
+        val = _outward_endpoint(Decimal(literal), upper, dtype)
         if upper:
             bounds[idx][1] = min(bounds[idx][1], val)
         else:
@@ -927,17 +947,18 @@ def _parse_inequality(
 
     A comparison linear in the inputs alone keeps its input coefficients ``xc``.
     Any other is a row over the outputs: ``yc`` has a column per output and one
-    per lifted term (``lifted`` maps a term to its column), and ``xc`` is zero.
+    per lifted term (``lifted`` maps a term to its column). An empty ``xc`` denotes
+    zero input coefficients, avoiding an input-sized array per output row.
     None when the comparison does not expand or needs a term that is not lifted.
     """
     lifted = lifted or {}
-    xc = [0.0] * num_inputs
     yc = [0.0] * (num_outputs + len(lifted))
     # Scalar assertions inside OR and the dense output comparison must also
     # enclose their unsafe set. Keep the literal until we know its direction.
     bound = _coordinate_bound(op, lhs, rhs)
     if bound is not None:
         variable, upper, literal = bound
+        xc = [0.0] * num_inputs if variable.startswith("X") else []
         row, size = (xc, num_inputs) if variable.startswith("X") else (yc, num_outputs)
         idx = int(variable[2:])
         if idx >= size:
@@ -949,6 +970,7 @@ def _parse_inequality(
     if poly is None or op not in _COMPARISONS:
         return None
     input_row = _is_input_poly(poly)
+    xc = [0.0] * num_inputs if input_row else []
     for mono, coef in poly.items():
         if not mono:
             continue
@@ -969,20 +991,6 @@ def _parse_inequality(
 # -------------------------------------------------------------------------
 # Step 3: AND/OR composition and query assembly
 # -------------------------------------------------------------------------
-
-
-def _is_simple_x_bound(body: Any) -> bool:
-    """Fast check: is body a simple single-variable X bound (op X_i val) / (op val X_i)?
-
-    These asserts are fully handled by the regex-based :func:`_extract_input_bounds`
-    and do NOT need S-expression processing; skipping them avoids quadratic blow-up
-    from the Cartesian product when many X-bound asserts coexist with a large
-    disjunctive output (common in CIFAR-100-style classification files).
-    """
-    if not (isinstance(body, list) and len(body) == 3):
-        return False
-    bound = _coordinate_bound(*body)
-    return bound is not None and bound[0].startswith("X")
 
 
 def _process_body(
@@ -1121,7 +1129,7 @@ def _top_level_input_rows(
     """
     rows: List[Tuple[List[float], float]] = []
     for body in conjuncts:
-        if _is_simple_x_bound(body) or not _input_only(body, num_inputs, num_outputs):
+        if not _input_only(body, num_inputs, num_outputs):
             continue
         queries = _process_body(body, num_inputs, num_outputs)
         if len(queries) == 1:
@@ -1219,107 +1227,48 @@ def _build_output_specs(
     ]
 
 
-def _try_promote_to_top1(
-    queries: List[Tuple[InputSpec, OutputSpec]],
-    num_outputs: int,
-    true_label,
-) -> Optional[Tuple[InputSpec, OutputSpec]]:
-    """Collapse N UNSAFE_LINEAR queries into a single TOP1_ROBUST when possible.
+def _top1_target(bodies: List[Any], num_outputs: int) -> int | None:
+    """Recognize a complete disjunction of closed comparisons on raw logits.
 
-    Structural requirements:
-      - All queries share identical input BOX bounds.
-      - Every query has exactly ONE output inequality of the form
-        ``Y_true - Y_other <= 0`` (coefficients +1 on the true class, -1 on
-        the other class, RHS = 0), i.e. unsafe iff Y_other >= Y_true.
-      - The set of ``other`` indices covers every class except ``true_label``.
-
-    Orientation (CRITICAL): VNNLIB uses BOTH ``(>= Y_j Y_true)`` and
-    ``(<= Y_true Y_j)``; ``_parse_inequality`` canonicalises both to the row
-    ``Y_true - Y_j <= 0``, which is accepted. A row with the true class at -1
-    (``Y_j - Y_true <= 0``) encodes "Y_true is minimal" (an argmin property)
-    and is NOT a top-1 robustness property, so it stays UNSAFE_LINEAR.
+    Compare source tokens before conversion to binary64 or the device dtype.
+    A tiny offset or nonunit multiplier can disappear in either conversion.
+    Unrecognized arithmetic stays in the general inequality representation.
     """
-    if not queries:
-        return None
-    t_idx = (int(true_label.item()) if isinstance(true_label, torch.Tensor)
-             else int(true_label))
-    first_in = queries[0][0]
-    if first_in.lb is None or first_in.ub is None:
-        return None
-    for in_spec, _ in queries[1:]:
-        if in_spec.lb is None or in_spec.ub is None:
-            return None
-        if not torch.equal(first_in.lb, in_spec.lb) or not torch.equal(first_in.ub, in_spec.ub):
-            return None
-    expected = {j for j in range(num_outputs) if j != t_idx}
-    covered = set()
-    for _, out_spec in queries:
-        if out_spec.kind != OutKind.UNSAFE_LINEAR:
-            return None
-        if out_spec.strict is not None and bool(out_spec.strict.any()):
-            return None
-        c_mat = out_spec.c
-        d_vec = out_spec.d
-        if c_mat is None or d_vec is None:
-            return None
-        if c_mat.dim() == 1:
-            c_mat = c_mat.unsqueeze(0)
-        if c_mat.shape[0] != 1 or d_vec.reshape(-1).shape[0] != 1:
-            return None
-        row = c_mat[0].tolist()
-        d_val = float(d_vec.reshape(-1)[0].item())
-        if abs(d_val) > 1e-6:
-            return None
-        nz = [(i, v) for i, v in enumerate(row) if abs(v) > 1e-9]
-        if len(nz) != 2:
-            return None
-        pos = [i for i, v in nz if v > 0]
-        neg = [i for i, v in nz if v < 0]
-        if len(pos) != 1 or len(neg) != 1:
-            return None
-        val_pos = [v for _, v in nz if v > 0][0]
-        val_neg = [v for _, v in nz if v < 0][0]
-        if abs(val_pos - 1.0) > 1e-6 or abs(val_neg + 1.0) > 1e-6:
-            return None
-        if pos[0] != t_idx:
-            return None
-        covered.add(neg[0])
-    if covered != expected:
-        return None
-    y_true = _coerce_label_to_tensor(true_label)
-    return queries[0][0], OutputSpec(kind=OutKind.TOP1_ROBUST, y_true=y_true)
+    def zero(token):
+        return (isinstance(token, str) and DECIMAL_LITERAL.fullmatch(token)
+                and Decimal(token).is_zero())
 
-
-def _try_promote_to_top1_unlabeled(
-    queries: List[Tuple[InputSpec, OutputSpec]],
-    num_outputs: int,
-) -> Optional[Tuple[InputSpec, OutputSpec]]:
-    """Label-agnostic TOP1 recognition for 2.0 files that omit the label comment.
-
-    Soundness invariant: the shared class ``t`` must be one of the two nonzero
-    indices of the first canonicalised row ``e_t - e_j``, so only those two are
-    trialled; the full structural + full-coverage check is delegated to
-    :func:`_try_promote_to_top1`, which rejects any non-top-1 OR (mixed labels,
-    extra conjuncts, nonzero RHS) — so no unsound collapse is possible.
-    """
-    if len(queries) < 2:
+    if len(bodies) != 1:
         return None
-    first_out = queries[0][1]
-    if first_out.kind != OutKind.UNSAFE_LINEAR or first_out.c is None:
-        return None
-    c0 = first_out.c
-    if c0.dim() == 1:
-        c0 = c0.unsqueeze(0)
-    if c0.shape[0] != 1:
-        return None
-    candidates = [i for i, v in enumerate(c0[0].tolist()) if abs(v) > 1e-9]
-    if len(candidates) != 2:
-        return None
-    for cand in candidates:
-        promoted = _try_promote_to_top1(queries, num_outputs, cand)
-        if promoted is not None:
-            return promoted
-    return None
+    pending = list(bodies)
+    target = None
+    rivals = set()
+    while pending:
+        body = pending.pop()
+        if not isinstance(body, list) or len(body) < 2:
+            return None
+        op = body[0]
+        if op == "or" or (op == "and" and len(body) == 2):
+            pending.extend(body[1:])
+            continue
+        if op not in ("<=", ">=") or len(body) != 3:
+            return None
+        # Canonicalize to Y_target <= Y_rival, including both difference
+        # orientations such as Y_rival - Y_target >= 0.
+        left, right = (body[1], body[2]) if op == "<=" else (body[2], body[1])
+        if isinstance(left, list) and len(left) == 3 and left[0] == "-" and zero(right):
+            left, right = left[1], left[2]
+        elif isinstance(right, list) and len(right) == 3 and right[0] == "-" and zero(left):
+            left, right = right[2], right[1]
+        if not (isinstance(left, str) and isinstance(right, str)
+                and _Y_RE.fullmatch(left) and _Y_RE.fullmatch(right)):
+            return None
+        i, j = int(left[2:]), int(right[2:])
+        if i == j or max(i, j) >= num_outputs or (target is not None and i != target):
+            return None
+        target = i
+        rivals.add(j)
+    return target if len(rivals) == num_outputs - 1 else None
 
 
 def extract_vnnlib_2_io_decls(vnnlib_path):

@@ -7,11 +7,9 @@
 # ===---------------------------------------------------------------------====#
 #
 # Purpose:
-#   BaB loop on a single-spec instance. Subproblems are explored in K-batched
-#   waves via solve_batch with CE validation per SAT lane; optional certificate
-#   reuse is delegated to ``act.back_end.bab.climb.ClimbSession``. Dual-tier
-#   bound policy lives here, concrete CE checks in ``violation``, branching
-#   decisions in ``branching/``, and child construction in ``node.py``.
+#   Single-property BaB. RootPresolver admits the initial cover. _Search checks
+#   WaveBounder's results and dispatches BranchWave to choose splits.
+#   WaveTransaction owns commit and recovery. ClimbSession reuses certificates.
 #
 # ===---------------------------------------------------------------------====#
 
@@ -22,7 +20,7 @@ import math
 import time
 from contextlib import nullcontext
 from functools import wraps
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Protocol, Union, cast
 
 import torch
@@ -30,7 +28,6 @@ import torch
 from act.config.config import (
     BaBConfig,
     DualConfig,
-    NEURON_BRANCHING_METHODS,
     TOP_K_BOUNDINGS,
     TOP_K_INCOMPATIBLE_BOUNDINGS,
     VALID_BOUNDINGS,
@@ -42,7 +39,6 @@ from act.back_end.bab.node import (
     slice_bounds_dict,
     SubproblemBatch,
     slice_branching_state,
-    spec_row_lanes,
     split_input,
     split_neurons,
     tensor_storage_bytes,
@@ -50,9 +46,9 @@ from act.back_end.bab.node import (
 from act.back_end.bab.climb import ClimbMetrics, ClimbSession
 from act.back_end.dual_tf.kernels import fast_kernels
 from act.back_end.bab.climb_profile import CudaWaveSyncs, FrontierCopies
-from act.back_end.bab.frontier import FrontierShape, PackedPhases, TensorFrontier
+from act.back_end.bab.frontier import FrontierShape, TensorFrontier
 from act.back_end.bab.frontier_columns import ColumnPlan
-from act.back_end.bab.frontier_pool import SlabCheckpoint, SlabTopKBounding
+from act.back_end.bab.frontier_pool import SlabTopKBounding
 from act.back_end.bab.frontier_wave import WaveBlocks
 from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui.bab_gui import BaBProgressEmitter
@@ -61,20 +57,16 @@ from act.back_end.bab.frontier_memory import (
     auto_initial_batch, auto_recalibrate_batch,
 )
 from act.back_end.bab.branching.branching import (
-    SplitDecision,
-    _assert_witness_residual_decision_unstable,
+    BranchingStrategy, SplitDecision,
+    _assert_witness_residual_decision_unstable as _assert_witness_residual_decision_unstable,
     _build_branching_strategy,
-    witness_relu_preactivations,
 )
 from act.back_end.bab.branching.multi_split import (
     _multi_split_from_decision,
-    enumerate_unstable_candidates,
     gain_tested_decision,
-    groups_to_tensors,
     lanes_with_relu_candidates,
-    presplit_root,
 )
-from act.back_end.bab.branching.filtered import ProbeParents, ProbePolicy, filtered_choices
+from act.back_end.bab.branching.filtered import ProbePolicy
 from act.back_end.bab.branching.bounding import (
     BoundingStrategy,
     RandomBounding,
@@ -97,55 +89,37 @@ from act.back_end.solver.solver_dual import (
     _variable_index,
     RelationTerm,
     DualSolver,
-    _alpha_tree_select_spec_rows,
+    _alpha_tree_select_spec_rows as _alpha_tree_select_spec_rows,
     _alpha_tree_leaves,
-    broadcast_bounds_dict,
-    expand_bounds_dict,
     unproven_spec_rows,
 )
 from act.back_end.verifier import (
     gather_input_spec_layers,
     get_assert_layer,
-    has_batchnorm_decomposition,
-    replay_batchnorm,
     find_entry_layer_id,
     seed_from_input_specs,
-    setup_and_solve_batch,
 )
 from act.front_end.specs import OutKind, OutputSpec
 from act.util.stats import VerifyStatus, VerifyResult
 
+# Preserve previous helper import paths for experiment scripts and tests.
+from act.back_end.bab.root_presolve import (
+    PreparedRoot, RootPresolver, SearchBudget, _queue_endpoint as _queue_endpoint,
+    _replayed_bounds as _replayed_bounds, _select_spec_rows as _select_spec_rows,
+)
+from act.back_end.bab.wave_branching import (
+    BranchPlan, BranchWave, _assert_multi_split_invariants,
+    _neuron_branching_supported, _witness_residual_branching_active,
+    _gain_probe_count as _gain_probe_count, _keep_branch_lanes as _keep_branch_lanes,
+)
+from act.back_end.bab.wave_bounds import (
+    BoundWave as _BoundWave, WaveBounder, limit_alpha_layout, output_spec,
+    reuse_root_bounds, save_warm_state,
+)
+from act.back_end.bab.wave_transaction import SearchFrontier, SplitChildren, WaveTransaction
 log = logging.getLogger(__name__)
 
 _monotonic = time.monotonic
-
-
-def _queue_endpoint(x, target, direction):
-    """Convert a proof endpoint to queue precision without shrinking its box."""
-    if x.dtype == target.dtype:
-        return x.to(target)
-    y = x.to(target)
-    inward = y.double() > x if direction < 0 else y.double() < x
-    return torch.where(inward, torch.nextafter(y, torch.full_like(y, direction)), y)
-
-
-def _replayed_bounds(template, replay):
-    """Return preactivations, with the final assertion on actual logits."""
-    result = {}
-    for lid, shape in template.items():
-        if lid == replay.order[-1]:
-            parent, = replay.net.preds[lid]
-            box = replay.boxes[parent]
-            if replay.net.by_id[parent].kind == LayerKind.RELU:
-                box = Bounds(box.lb.relu(), box.ub.relu())
-        else:
-            box = replay.boxes[lid]
-        result[lid] = Bounds(_queue_endpoint(box.lb.reshape_as(shape.lb), shape.lb, -float("inf")),
-                             _queue_endpoint(box.ub.reshape_as(shape.ub), shape.ub, float("inf")))
-    if not torch.stack([(torch.isfinite(b.lb) & torch.isfinite(b.ub) & (b.lb <= b.ub)).all()
-                        for b in result.values()]).all():
-        raise ValueError("unrepresentable replayed endpoint")
-    return result
 
 
 def _build_bounding(
@@ -207,86 +181,6 @@ def _net_bound_elements(net: Net) -> int:
     return sum(len(l.out_vars) for l in net.layers if l.out_vars)
 
 
-def _gain_probe_count(parents: int, capacity: int) -> int:
-    """A measured comparison needs both children of at least two choices."""
-    candidates = min(3, capacity // (2 * max(1, parents)))
-    return candidates if candidates >= 2 else 0
-
-
-def _select_spec_rows(
-    state: Optional[Dict[int, torch.Tensor]],
-    keep_rows: torch.Tensor,
-) -> Optional[Dict[int, torch.Tensor]]:
-    """Slice the spec axis of per-layer incremental dual state."""
-    if state is None:
-        return None
-    return {
-        lid: tensor.index_select(1, keep_rows.to(tensor.device))
-        if tensor.dim() >= 3
-        else tensor
-        for lid, tensor in state.items()
-    }
-
-
-def _neuron_branching_supported(config: BaBConfig) -> bool:
-    return (
-        config.branching_method in NEURON_BRANCHING_METHODS
-        and config.solver_tier in ("dual_alpha", "dual_alpha_eta")
-    )
-
-
-def _witness_residual_branching_active(config: BaBConfig) -> bool:
-    return config.branching_method == "witness_residual"
-
-
-def _keep_branch_lanes(
-    branch_batch: SubproblemBatch,
-    bounds_dict: Optional[Dict[int, Bounds]],
-    nu_per_layer: Optional[Dict[int, torch.Tensor]],
-    witness_preact: Optional[Dict[int, torch.Tensor]],
-    keep: torch.Tensor,
-) -> tuple[
-    SubproblemBatch,
-    Optional[Dict[int, Bounds]],
-    Optional[Dict[int, torch.Tensor]],
-    Optional[Dict[int, torch.Tensor]],
-]:
-    """Apply one lane selector to branch state, including spec-packed sensitivities."""
-    kept_idx = torch.where(keep.to(branch_batch.lb.device))[0]
-    bounds_out, nu_out = slice_branching_state(
-        bounds_dict, nu_per_layer, kept_idx, branch_batch.batch_size
-    )
-    witness_out = (
-        None
-        if witness_preact is None
-        else {
-            lid: tensor.index_select(0, kept_idx.to(tensor.device))
-            for lid, tensor in witness_preact.items()
-        }
-    )
-    return branch_batch.select(kept_idx), bounds_out, nu_out, witness_out
-
-
-def _assert_multi_split_invariants(
-    stats: Dict[str, int], active_k: Optional[int] = None
-) -> None:
-    requested = stats["multi_split_k_requested"]
-    used = stats["multi_split_k_used"]
-    waves = stats["multi_split_wave_count"]
-    clamped = stats["multi_split_clamped_wave_count"]
-    starved = stats["multi_split_lane_starved_count"]
-    counters_ok = waves >= 0 and clamped >= 0 and 0 <= starved <= waves
-    metadata_ok = (waves == 0 and used == 1) or (
-        waves > 0 and 2 <= used <= requested
-    )
-    active_ok = active_k is None or 1 <= active_k <= requested
-    assert requested >= 1 and counters_ok and metadata_ok and active_ok, (
-        "MULTI-SPLIT invariant violated: split depth or wave counters are inconsistent "
-        f"(k_requested={requested}, k_used={used}, active_k={active_k}, "
-        f"waves={waves}, clamped_waves={clamped}, starved_waves={starved})"
-    )
-
-
 def _terminal_input_axes(batch: SubproblemBatch) -> tuple[torch.Tensor, torch.Tensor]:
     """Choose only cuts whose midpoint is finite and strictly inside the box."""
     midpoint = (batch.lb + batch.ub) / 2
@@ -341,64 +235,18 @@ def _solve_dual_batch(
 
     # Reused root boxes have no lane-matched symbolic frame.
     forward_frame = None
-    base_reference_bounds = None
     input_split_child = (
         batch.depths.numel() > 0
         and bool((batch.depths.max() > 0).item())
         and not batch.split_signs
     )
-    use_root_dict = root_bounds_dict is not None and not input_split_child
-    if use_root_dict:
-        assert root_bounds_dict is not None
-        shared_root = config.root_bounds_reuse == "plain" and all(
-            bounds.lb.dim() >= 2 and bounds.lb.shape[0] == 1 for bounds in root_bounds_dict.values()
+    if input_split_child:
+        root_bounds_dict = None
+    if root_bounds_dict is not None:
+        bounds_dict, base_reference_bounds = reuse_root_bounds(
+            net, batch, batched_bounds, root_bounds_dict, k_actual, config, dual_config,
+            solver, round_policy,
         )
-        bounds_dict = (
-            broadcast_bounds_dict(root_bounds_dict, k_actual) if shared_root
-            else expand_bounds_dict(root_bounds_dict, k_actual)
-        )
-        lane_box = Bounds(batched_bounds.lb, batched_bounds.ub)
-        for layer in net.layers:
-            kind = (
-                layer.kind.upper()
-                if isinstance(layer.kind, str)
-                else layer.kind
-            )
-            if (
-                kind in (LayerKind.INPUT.value, LayerKind.INPUT_SPEC.value)
-                and layer.id in bounds_dict
-            ):
-                bounds_dict[layer.id] = lane_box
-        if config.root_bounds_reuse in ("split_refresh", "split_refresh_linear") and batch.split_signs:
-            base_reference_bounds = bounds_dict
-            refreshed = refresh_bounds(
-                net, bounds_dict, batch.split_signs,
-                linear=config.root_bounds_reuse == "split_refresh_linear",
-                support_refinement=config.climb_lin_support_refinement,
-                rows_cap=config.per_subproblem_refine_rows_cap,
-                forward_lin_max_perturbed=dual_config.forward_lin_max_perturbed,
-            )
-            bounds_dict = refreshed.bounds
-            refine_mode = config.per_subproblem_refine
-            refine_rows_cap = config.per_subproblem_refine_rows_cap
-            refine_iters = config.per_subproblem_refine_iters
-            if round_policy is not None:
-                if round_policy.refine_mode is not None:
-                    refine_mode = round_policy.refine_mode
-                if round_policy.refine_rows_cap is not None:
-                    refine_rows_cap = round_policy.refine_rows_cap
-                if round_policy.refine_iters is not None:
-                    refine_iters = round_policy.refine_iters
-            if refine_mode != "none":
-                bounds_dict = solver.refine_intermediate_bounds_batched(
-                    net,
-                    bounds_dict,
-                    split_signs=batch.split_signs,
-                    mode=refine_mode,
-                    rows_cap=refine_rows_cap,
-                    optimize_iters=refine_iters,
-                    max_tensor_mib=config.intermediate_refine_max_tensor_mib,
-                )
     else:
         bounds_dict, forward_frame, _ = compute_forward_bounds(
             net,
@@ -406,37 +254,11 @@ def _solve_dual_batch(
             batched_bounds.ub,
             forward_lin_max_perturbed=dual_config.forward_lin_max_perturbed,
         )
-    if base_reference_bounds is None:
         base_reference_bounds = bounds_dict
 
     if phase_cache is not None:
         bounds_dict = phase_cache.tighten(bounds_dict, batch.split_signs)
-    out_kind = assert_layer.params["kind"]
-    if not isinstance(out_kind, str):
-        raise TypeError(
-            f"ASSERT kind must be str, got {type(out_kind).__name__}"
-        )
-    out_kind = OutKind(out_kind)
-    fields = OutputSpec(kind=out_kind)._gather_rows(
-        rows=None,
-        batch_size=1,
-        device=batched_bounds.lb.device,
-        dtype=batched_bounds.lb.dtype,
-        shared_ndim={},
-        source=assert_layer.params,
-        source_batch_size=1,
-        drop_singleton_batch=True,
-    )
-    out_spec = OutputSpec(
-        kind=out_kind,
-        y_true=fields.get("y_true"),
-        margin=fields.get("margin"),
-        c=fields.get("c"),
-        d=fields.get("d"),
-        strict=fields.get("strict"),
-        lb=fields.get("lb"),
-        ub=fields.get("ub"),
-    )
+    out_spec = output_spec(assert_layer, batched_bounds)
     eta_enabled = config.solver_tier == "dual_alpha_eta"
     is_child_batch = (
         bool((batch.depths > 0).all().item()) if batch.depths.numel() else False
@@ -472,12 +294,10 @@ def _solve_dual_batch(
         n_iters=n_iters,
     )
     memory_enabled = batched_bounds.lb.device.type == "cuda" and config.frontier_mem_safety > 0
-    if memory_enabled and capped_dual_config.per_class_alpha:
-        m_specs = int(keep_rows.shape[-1]) if keep_rows is not None else int(assert_layer.params["M"])
-        relu_width = sum(len(layer.out_vars) for layer in net.layers if layer.kind == LayerKind.RELU)
-        estimated_alpha = k_actual * m_specs * relu_width * batched_bounds.lb.element_size()
-        if not allow_per_class_alpha(estimated_alpha):
-            capped_dual_config = replace(capped_dual_config, per_class_alpha=False)
+    if memory_enabled:
+        capped_dual_config = limit_alpha_layout(
+            net, assert_layer, batched_bounds, k_actual, keep_rows, capped_dual_config,
+        )
     result = solver.solve_spec_batch(
         net,
         bounds_dict,
@@ -487,6 +307,7 @@ def _solve_dual_batch(
         recover_witness=config.recover_witness,
         fixed_slopes=fixed_slopes,
         screen_rows=config.screen_rows and not is_child_batch,
+        replay_screen=config.substitute and config.interval_root,
         input_shape=tuple(batched_bounds.lb.shape[1:]),
         keep_rows=keep_rows,
         split_signs=batch.split_signs if eta_enabled else None,
@@ -504,9 +325,12 @@ def _solve_dual_batch(
         optimize_alpha=not (
             config.eta_only_children and is_child_batch
         ),
-        refresh_forward=not use_root_dict,
-        return_nu=_neuron_branching_supported(config),
-        reuse_bounds_for_branching=use_root_dict,
+        refresh_forward=root_bounds_dict is None,
+        # A terminal root screen never branches or ranks child domains.
+        return_nu=_neuron_branching_supported(config) and not (
+            config.root_screen_only and not config.presplit_levels
+        ),
+        reuse_bounds_for_branching=root_bounds_dict is not None,
         forward_frame=forward_frame,
         relations=relations,
         incremental_lambda=(
@@ -520,32 +344,11 @@ def _solve_dual_batch(
         climb_metrics.nu_pass_rows += solver.last_nu_pass_rows
     result = replace(result, base_reference_bounds=base_reference_bounds)
     if optimize:
-        batch.incremental_alpha = result.alpha_state
-        assert batch.warm_state_present is not None
-        batch.warm_state_present.fill_(result.alpha_state is not None)
-        if eta_enabled:
-            batch.incremental_eta = result.eta_state
-        if relations is not None:
-            batch.incremental_lambda = result.lambda_state
-        if memory_planner is not None:
-            layout = "per_row" if capped_dual_config.per_class_alpha else "shared"
-            memory_planner.alpha_waves[layout] += 1
-        if memory_enabled and not allow_warm_state(
-            tensor_storage_bytes((
-                *_alpha_tree_leaves(batch.incremental_alpha),
-                *_alpha_tree_leaves(batch.incremental_eta),
-                *(() if batch.incremental_lambda is None else (batch.incremental_lambda,)),
-            )), k_actual,
-        ):
-            batch.incremental_alpha = batch.incremental_eta = batch.incremental_lambda = None
-            batch.warm_state_present.fill_(False)
-            # The presolve has one read-only consumer per query, independent
-            # of the optimizer state carried through the frontier. Dropping
-            # lane state must not replace its optimized slopes by chords.
-            result = replace(result, alpha_state=result.alpha_state if retain_root_alpha else None,
-                             eta_state=None, lambda_state=None)
-            if memory_planner is not None:
-                memory_planner.warm_drop_count += 1
+        result = save_warm_state(
+            batch, result, eta_enabled=eta_enabled, relations=relations,
+            memory_planner=memory_planner, memory_enabled=memory_enabled, k_actual=k_actual,
+            per_class_alpha=capped_dual_config.per_class_alpha, retain_root_alpha=retain_root_alpha,
+        )
     return result
 
 
@@ -615,6 +418,7 @@ def verify_bab_batched(
     trace: Optional[List[Dict[str, Any]]] = None,
     bound_observer: Optional[BoundObserver] = None,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    candidate_check: Callable[[torch.Tensor], bool] | None = None,
 ) -> VerifyResult:
     """[BATCHED-API] K-batched Branch-and-Bound verification (single instance).
 
@@ -652,6 +456,8 @@ def verify_bab_batched(
         bound_observer: optional :class:`BoundObserver` given the root bounds and,
             with every trace row, the bounds of its wave (needs ``trace``; reads
             those bounds to the host).
+        candidate_check: additional filter for sign and phase proposals before
+            ending root search. Rejection never prunes a domain.
         on_progress: optional observer called after each committed wave and on
             termination with JSON-friendly search state.
     """
@@ -672,15 +478,7 @@ def verify_bab_batched(
         else budget_s
     )
 
-    def _elapsed() -> float:
-        return _monotonic() - run_started
-
-    def _remaining() -> float:
-        return max(0.0, budget_s - _elapsed())
-
-    def _root_time_cap() -> float:
-        return max(0.0, min(presolve_budget_s - _elapsed(), _remaining()))
-
+    budget = SearchBudget(_monotonic, run_started, budget_s, presolve_budget_s)
     assert_layer = get_assert_layer(net)
     if dual_config is None:
         dual_config = DualConfig()
@@ -694,692 +492,346 @@ def verify_bab_batched(
         effective_batch = int(max_batch_size)
     if effective_batch < 1:
         raise ValueError(f"max_batch_size must be >= 1, got {effective_batch}")
-    max_k_seen = 0
 
-    # "fsb" keeps its original per-candidate dual probes; the batched filtered probe is "kfsb"
-    # (kfsb_candidates=3, kfsb_reduceop="min" probes the way a batched "fsb" would).
-    probe_policy = None
-    fsb_dual_solver = None
-    match config.branching_method:
-        case "fsb":
-            fsb_dual_solver = DualSolver()
-        case "kfsb":
-            probe_policy = ProbePolicy(config.kfsb_candidates, config.kfsb_reduceop,
-                                       top2=config.kfsb_top2, compact=config.kfsb_compact,
-                                       learn=config.climb_probes)
-    # "gain" measures child bounds directly; its fallback (when no measured
-    # decision is available) is BaBSR — it reuses the dual ν scores and
-    # degrades to width-based only when ν/bounds are absent, which is strictly
-    # better than a random fallback.
-    brancher_method = (
-        "babsr" if probe_policy is not None or config.branching_method == "gain"
-        else config.branching_method
+    search = _Search(
+        net, solver_factory, config, dual_config, assert_layer, budget,
+        auto_batch, trace, bound_observer, progress_emitter, climb, candidate_check=candidate_check,
     )
-    brancher = _build_branching_strategy(
-        brancher_method, dual_solver=fsb_dual_solver, neuron_only=climb is not None
-    )
+    result = search.initialize(effective_batch)
+    if result is not None:
+        return result
+    return search.run()
 
-    multi_split_stats: Dict[str, int] = {
-        "multi_split_k_requested": int(config.multi_split_levels),
-        "multi_split_k_used": 1,
-        "multi_split_wave_count": 0,
-        "multi_split_clamped_wave_count": 0,
-        "multi_split_lane_starved_count": 0,
-    }
-    terminal_stats: Dict[str, Any] = {
-        "terminal_lp_calls": 0,
-        "terminal_lp_lanes": 0,
-        "terminal_lp_certified": 0,
-        "terminal_input_fallback_lanes": 0,
-        "terminal_retired_lanes": 0,
-        "terminal_failure_reasons": {},
-    } if config.terminal_lp_enabled else {}
-    planner: Optional[FrontierMemoryPlanner] = None
-    slab_pool: SlabTopKBounding | None = None
 
-    policy = ChildPolicy(config.child_policy)
-    substitution_nodes = 0
-    cut_stats = {}
-    row_climb = None
-    if config.climb_by_row:
-        from act.back_end.bab.row_climb import RowClimb
-        row_climb = RowClimb(config, net, assert_layer.params["kind"], dual_config)
-    probes = dict(probe_proofs=0, probe_pruned=0, probe_forced=0)
-    profile = dict(bound_s=0., branch_s=0., core_s=0., bounded=0, pruned=0, history=[])
+@dataclass
+class _Search:
+    """Own one query. Per-wave tensor temporaries live on the solve stack."""
 
-    def _branching_metadata() -> Dict[str, Any]:
-        _assert_multi_split_invariants(multi_split_stats)
-        meta: Dict[str, Any] = dict(multi_split_stats)
-        meta.update(terminal_stats)
-        if config.profile_search:
-            meta["search_profile"] = profile
-        if config.substitute:
-            meta["substitution_nodes"] = substitution_nodes
-            meta.update(cut_stats)
-        if config.child_policy != "full":
-            meta["child_lanes"] = policy.lanes
-        if config.climb_probes:
-            meta.update(probes)
-        if row_climb is not None:
-            meta.update(row_climb.metadata())
-        if config.multi_dual:
-            meta["multi_dual_rows"] = relations.count if relations else 0
-        if phase_cuts is not None:
-            meta.update(phase_cuts.metadata())
-        if planner is not None:
-            meta.update(planner.metadata())
-        if slab_pool is not None:
-            meta.update(slab_pool.slab_metadata())
-        meta.update(
-            any_dropped_max_depth=any_dropped_max_depth,
-            dropped_max_depth_nodes=dropped_max_depth_nodes,
-            unsplittable_inputs=unsplittable_inputs,
-            dropped_frontier_cap_nodes=dropped_frontier_cap_nodes,
-            any_retired_no_relu_candidate=any_retired_no_relu_candidate,
-            any_retired_terminal=any_retired_terminal,
+    net: Net
+    solver_factory: Callable[[], Solver]
+    config: BaBConfig
+    dual_config: DualConfig
+    assert_layer: Layer
+    budget: SearchBudget
+    auto_batch: bool
+    trace: list[dict[str, Any]] | None
+    bound_observer: BoundObserver | None
+    progress_emitter: BaBProgressEmitter | None
+    climb: ClimbSession | None
+    candidate_check: Callable[[torch.Tensor], bool] | None = None
+
+    def _configure_branching(self) -> None:
+        config, climb = self.config, self.climb
+        # "fsb" keeps its original per-candidate dual probes; the batched filtered probe is "kfsb"
+        # (kfsb_candidates=3, kfsb_reduceop="min" probes the way a batched "fsb" would).
+        probe_policy = None
+        fsb_dual_solver = None
+        match config.branching_method:
+            case "fsb":
+                fsb_dual_solver = DualSolver()
+            case "kfsb":
+                probe_policy = ProbePolicy(config.kfsb_candidates, config.kfsb_reduceop,
+                                           top2=config.kfsb_top2, compact=config.kfsb_compact,
+                                           learn=config.climb_probes)
+        # "gain" measures child bounds directly; its fallback (when no measured
+        # decision is available) is BaBSR — it reuses the dual ν scores and
+        # degrades to width-based only when ν/bounds are absent, which is strictly
+        # better than a random fallback.
+        brancher_method = (
+            "babsr" if probe_policy is not None or config.branching_method == "gain"
+            else config.branching_method
         )
-        meta["bounding_top_k_effective"] = int(getattr(pool, "k", 0))
-        meta["max_wave_lanes"] = max_k_seen
-        if _witness_residual_branching_active(config):
-            meta["witness_residual_fallback_count"] = int(getattr(brancher, "fallback_count", 0))
-            meta["witness_residual_diff_from_babsr_count"] = int(
-                getattr(brancher, "different_from_babsr_count", 0)
+        self.brancher: BranchingStrategy = _build_branching_strategy(
+            brancher_method, dual_solver=fsb_dual_solver, neuron_only=climb is not None
+        )
+
+        self.multi_split_stats: Dict[str, int] = {
+            "multi_split_k_requested": int(config.multi_split_levels),
+            "multi_split_k_used": 1,
+            "multi_split_wave_count": 0,
+            "multi_split_clamped_wave_count": 0,
+            "multi_split_lane_starved_count": 0,
+        }
+        self.probe_policy = probe_policy
+        self.probes = dict(probe_proofs=0, probe_pruned=0, probe_forced=0)
+        self.wave_index = 0
+        self.llm_probe = None
+
+    def _create_pool(self) -> tuple[BoundingStrategy, bool]:
+        """Validate the chosen queue before it can receive provenance-bearing rows."""
+        config, climb, progress_emitter = self.config, self.climb, self.progress_emitter
+        pool = _build_bounding(
+            config.bounding,
+            depth_weight=config.bounding_depth_weight,
+            bound_weight=config.bounding_bound_weight,
+            cooling_rate=config.sa_cooling_rate,
+            mcts_exploration=config.mcts_exploration,
+            mcts_lambda=config.mcts_lambda,
+            mcts_virtual_loss=config.mcts_virtual_loss,
+            top_k=config.top_k,
+        )
+        if config.llm_probe_enabled:
+            from act.pipeline.verification import llm_probe as _llm
+            self.llm_probe = _llm.build_llm_probe(config)
+
+        # Progress events need stable IDs even when the configured search does not.
+        provenance = (
+            progress_emitter is not None
+            or config.provenance_enabled
+            or (climb is not None and config.climb_merge_enabled)
+            or isinstance(pool, MCTSBounding)
+        )
+        if provenance and not isinstance(pool, (RandomBounding, TopKBounding, MCTSBounding)):
+            raise ValueError(
+                "provenance_enabled requires a bounding that preserves node_id/parent_id, "
+                f"not '{config.bounding}'"
             )
-        if climb is not None:
-            meta.update(climb.metadata())
-            meta.update(_climb_storage_metadata())
-        return meta
+        if isinstance(pool, MCTSBounding) and config.presplit_levels > 0:
+            raise ValueError(
+                "bounding='mcts' is incompatible with presplit_levels>0: the "
+                "pre-split root batch carries no node_id/parent_id provenance"
+            )
+        return pool, provenance
 
-    pool = _build_bounding(
-        config.bounding,
-        depth_weight=config.bounding_depth_weight,
-        bound_weight=config.bounding_bound_weight,
-        cooling_rate=config.sa_cooling_rate,
-        mcts_exploration=config.mcts_exploration,
-        mcts_lambda=config.mcts_lambda,
-        mcts_virtual_loss=config.mcts_virtual_loss,
-        top_k=config.top_k,
-    )
-    llm_probe: Any = None
-    _llm: Any = None
-    _wave_index = 0
-    if config.llm_probe_enabled:
-        from act.pipeline.verification import llm_probe as _llm
-        llm_probe = _llm.build_llm_probe(config)
+    def _create_slab(
+        self, prepared: PreparedRoot, climb_pool: TopKBounding | None,
+        planner: FrontierMemoryPlanner, provenance: bool, effective_batch: int,
+    ) -> SlabTopKBounding | None:
+        """Use packed storage only when every initial lane fits the capacity."""
+        config, dual_config, climb = self.config, self.dual_config, self.climb
+        assert_layer, root_batch = self.assert_layer, prepared.batch
+        spec_keep_rows, relations = prepared.spec_keep_rows, prepared.relations
+        node_root_fwd = prepared.node_root_fwd
+        if config.climb_tensor_frontier:
+            assert node_root_fwd is not None and climb is not None and climb_pool is not None
+            column_plan = ColumnPlan.build(climb.codec, node_root_fwd)
+            specs = int(spec_keep_rows.numel()) if spec_keep_rows is not None else int(assert_layer.params["M"])
+            max_split = max(1, config.multi_split_levels, config.ramp_split_levels)
+            slab_shape = FrontierShape(
+                min(config.max_depth + max_split + config.presplit_levels, column_plan.padded_width),
+                specs, specs if dual_config.per_class_alpha else 1, provenance,
+                relations.count if relations is not None else 0,
+                stamps=config.climb_merge_guard == "revision",
+            )
+            root_rows = len(root_batch)
+            # Free slots are stored as signed 32-bit indices.
+            search_limit = min(2**31, root_rows + config.max_nodes * (2**max_split - 1))
+            capacity = planner.slab_capacity(
+                slab_shape.row_bytes(column_plan),
+                min(search_limit, max(root_rows, 4 * effective_batch)),
+            )
+            if capacity >= root_rows:
+                return SlabTopKBounding(
+                    climb_pool, TensorFrontier(column_plan, root_batch, slab_shape, capacity),
+                    planner, search_limit=search_limit, revision=lambda: climb.library.revision,
+                )
+        return None
 
-    # Progress events need stable IDs even when the configured search does not.
-    provenance = (
-        progress_emitter is not None
-        or config.provenance_enabled
-        or (climb is not None and config.climb_merge_enabled)
-        or isinstance(pool, MCTSBounding)
-    )
-    if provenance and not isinstance(pool, (RandomBounding, TopKBounding, MCTSBounding)):
-        raise ValueError(
-            "provenance_enabled requires a bounding that preserves node_id/parent_id, "
-            f"not '{config.bounding}'"
+    def initialize(self, effective_batch: int) -> VerifyResult | None:
+        """Build and screen the uncommitted root before allocating the frontier."""
+        net, config, dual_config = self.net, self.config, self.dual_config
+        assert_layer, climb, auto_batch = self.assert_layer, self.climb, self.auto_batch
+        progress_emitter, bound_observer = self.progress_emitter, self.bound_observer
+        self._configure_branching()
+        terminal_stats: Dict[str, Any] = {
+            "terminal_lp_calls": 0,
+            "terminal_lp_lanes": 0,
+            "terminal_lp_certified": 0,
+            "terminal_input_fallback_lanes": 0,
+            "terminal_retired_lanes": 0,
+            "terminal_failure_reasons": {},
+        } if config.terminal_lp_enabled else {}
+
+        policy = ChildPolicy(config.child_policy)
+        row_climb = None
+        if config.climb_by_row:
+            from act.back_end.bab.row_climb import RowClimb
+            row_climb = RowClimb(config, net, assert_layer.params["kind"], dual_config)
+        profile = dict(bound_s=0., branch_s=0., core_s=0., bounded=0, pruned=0, history=[])
+
+        pool, provenance = self._create_pool()
+        frontier_cap = int(config.frontier_cap)
+
+        root_bounds = seed_from_input_specs(gather_input_spec_layers(net))
+        climb_pool = cast(TopKBounding, pool) if climb is not None else None
+        copies = FrontierCopies() if climb_pool is not None else None
+        syncs = (
+            CudaWaveSyncs()
+            if climb is not None and config.climb_profile_syncs and root_bounds.lb.device.type == "cuda"
+            else None
         )
-    if isinstance(pool, MCTSBounding) and config.presplit_levels > 0:
-        raise ValueError(
-            "bounding='mcts' is incompatible with presplit_levels>0: the "
-            "pre-split root batch carries no node_id/parent_id provenance"
+        if climb_pool is not None:
+            climb_pool.climb_copies = copies
+
+        self.copies, self.syncs = copies, syncs
+        self.initial_copy_bytes = 0
+        planner = FrontierMemoryPlanner(
+            root_bounds.lb.device, config.frontier_mem_safety, config.frontier_offload,
+            4 * max(1, _net_bound_elements(net)) * 256, config.frontier_lane_window,
         )
-    node_counter = 0
-    fanout = max(2, int(config.input_split_fanout))
-    frontier_cap = int(config.frontier_cap)
+        planner.calibrate_initial_lane(pool)
+        if auto_batch and root_bounds.lb.device.type == "cuda":
+            effective_batch = auto_initial_batch(
+                _net_bound_elements(net), config,
+                planner.snapshot(pool).available if planner.active else None,
+            )
+        batch_policy = (
+            replace(
+                config, auto_batch_cap=config.auto_batch_cap if auto_batch else effective_batch,
+                auto_batch_floor=config.auto_batch_floor if auto_batch else 1,
+            ) if planner.active else config
+        )
+        if root_bounds.lb.shape[0] != 1:
+            raise ValueError("verify_bab_batched requires one root sample; slice the net before BaB")
+        input_shape: tuple[int, ...] = tuple(root_bounds.lb.shape[1:])
 
-    spec_layers = gather_input_spec_layers(net)
-    root_bounds = seed_from_input_specs(spec_layers)
-    climb_pool = cast(TopKBounding, pool) if climb is not None else None
-    copies = FrontierCopies() if climb_pool is not None else None
-    syncs = (
-        CudaWaveSyncs()
-        if climb is not None and config.climb_profile_syncs and root_bounds.lb.device.type == "cuda"
-        else None
-    )
-    if climb_pool is not None:
-        climb_pool.climb_copies = copies
+        per_lane_dim = int(root_bounds.lb[0].numel())
+        input_ids = net.by_id[find_entry_layer_id(net)].out_vars
+        n_input_vars = len(input_ids)
+        if n_input_vars != per_lane_dim:
+            raise ValueError(
+                f"verify_bab_batched: INPUT layer declares {n_input_vars} variables "
+                f"but the per-lane input dim is {per_lane_dim}. The net was likely "
+                f"converted with a batched input shape (B baked into INPUT vars); "
+                f"synthesize per-instance (B=1) models before BaB."
+            )
 
-    def _climb_storage_metadata() -> Dict[str, Any]:
+        prepared = RootPresolver(
+            net=net, assert_layer=assert_layer, root_bounds=root_bounds,
+            config=config, dual_config=dual_config, budget=self.budget,
+            climb=climb, row_climb=row_climb, policy=policy, profile=profile,
+            progress_emitter=progress_emitter,
+            report_root=bound_observer.root if bound_observer is not None else None,
+            storage_metadata=self._climb_storage_metadata, solve_dual=_solve_dual_batch,
+            forward_bounds=compute_forward_bounds, candidate_check=self.candidate_check,
+        ).prepare(provenance=provenance, neuron_splits=_neuron_branching_supported(config))
+        if isinstance(prepared, VerifyResult):
+            return prepared
+        root_batch = prepared.batch
+        slab_pool = self._create_slab(prepared, climb_pool, planner, provenance, effective_batch)
+        if slab_pool is not None:
+            pool = climb_pool = slab_pool
+        wave_blocks = (
+            WaveBlocks(config.climb_wave_blocks, config.climb_wave_overlap, root_bounds.lb.device)
+            if climb is not None and config.climb_wave_blocks > 1 else None
+        )
+        pool.push(planner.prepare_push(pool, root_batch, allow_evict=True))
+        if copies is not None and climb_pool is not None:
+            self.initial_copy_bytes = copies.copied
+            climb_pool.observe_climb_storage()
+        self.frontier = SearchFrontier(
+            pool=pool, planner=planner, slab_pool=slab_pool, wave_blocks=wave_blocks,
+            climb=climb, progress_emitter=progress_emitter, provenance=provenance,
+            frontier_cap=frontier_cap, batch_policy=batch_policy,
+            effective_batch=effective_batch, processed=prepared.substitution_nodes,
+            node_counter=prepared.node_counter, terminal_stats=terminal_stats,
+        )
+        self.frontier.enforce_cap(report_eviction=False)
+        self.root_bounds = root_bounds
+        self.input_ids = input_ids
+        self.climb_pool, self.row_climb = climb_pool, row_climb
+        self.profile, self.root_reported = profile, prepared.root_reported
+        self.bounder = WaveBounder(
+            net=net, assert_layer=assert_layer, config=config, dual_config=dual_config,
+            budget=self.budget, solver_factory=self.solver_factory, solve_dual=_solve_dual_batch,
+            input_shape=input_shape, policy=policy, climb=climb, spec_keep_rows=prepared.spec_keep_rows,
+            node_root_fwd=prepared.node_root_fwd, presolve=prepared.presolve,
+            phase_cuts=prepared.phase_cuts, relations=prepared.relations, profile=profile,
+        )
+        self.substitution_nodes, self.cut_stats = prepared.substitution_nodes, prepared.cut_stats
+        self.terminal_lane_bases: dict[tuple[bytes, bytes], Any] = {}
+        self.branch_plan = BranchPlan(
+            net=net, config=config, dual_config=dual_config, assert_layer=assert_layer,
+            budget=self.budget, brancher=self.brancher, probe_policy=self.probe_policy,
+            solve_dual=_solve_dual_batch, relu_candidates=lanes_with_relu_candidates,
+            multi_split_stats=self.multi_split_stats, probes=self.probes, llm_probe=self.llm_probe,
+            ramp_split_active=any(layer.kind == LayerKind.CONV2D.value for layer in net.layers),
+        )
+        return None
+
+    def _climb_storage_metadata(self) -> dict[str, Any]:
+        copies, syncs = self.copies, self.syncs
         assert copies is not None
         return {
-            "climb_pool_bytes_copied": copies.copied - initial_copy_bytes,
+            "climb_pool_bytes_copied": copies.copied - self.initial_copy_bytes,
             "climb_bytes_per_row_by_field": dict(copies.peak_by_field),
             "climb_host_syncs": syncs.total_current if syncs is not None else 0,
         }
 
-    initial_copy_bytes = 0
-    planner = FrontierMemoryPlanner(
-        root_bounds.lb.device, config.frontier_mem_safety, config.frontier_offload,
-        4 * max(1, _net_bound_elements(net)) * 256, config.frontier_lane_window,
-    )
-    planner.calibrate_initial_lane(pool)
-    if auto_batch and root_bounds.lb.device.type == "cuda":
-        effective_batch = auto_initial_batch(
-            _net_bound_elements(net), config,
-            planner.snapshot(pool).available if planner.active else None,
-        )
-    batch_policy = (
-        replace(
-            config, auto_batch_cap=config.auto_batch_cap if auto_batch else effective_batch,
-            auto_batch_floor=config.auto_batch_floor if auto_batch else 1,
-        ) if planner.active else config
-    )
-    if root_bounds.lb.shape[0] != 1:
-        raise ValueError("verify_bab_batched requires one root sample; slice the net before BaB")
-    input_shape: tuple[int, ...] = tuple(root_bounds.lb.shape[1:])
-
-    per_lane_dim = int(root_bounds.lb[0].numel())
-    input_ids = net.by_id[find_entry_layer_id(net)].out_vars
-    n_input_vars = len(input_ids)
-    if n_input_vars != per_lane_dim:
-        raise ValueError(
-            f"verify_bab_batched: INPUT layer declares {n_input_vars} variables "
-            f"but the per-lane input dim is {per_lane_dim}. The net was likely "
-            f"converted with a batched input shape (B baked into INPUT vars); "
-            f"synthesize per-instance (B=1) models before BaB."
-        )
-
-    batchnorm_screen = has_batchnorm_decomposition(net)
-    if (not batchnorm_screen and config.substitute and assert_layer.params["kind"] == OutKind.UNSAFE_LINEAR
-            and any(layer.kind == LayerKind.AVGPOOL2D for layer in net.layers)):
-        from act.back_end.bab.patch_replay import screen_spatial
-        try:
-            passed, stats = screen_spatial(net, root_bounds, _monotonic() + _remaining())
-        except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TimeoutError,
-                TypeError, ValueError) as exc:
-            return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-                "nodes": 1, "reason": "spatial_replay_unavailable", "detail": str(exc),
-            })
-        if passed and _remaining() > 0.:
-            return VerifyResult(VerifyStatus.CERTIFIED, metadata={
-                "nodes": 1, "resolved_by": "spatial_replay", **stats,
-            })
-        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-            "nodes": 1, "reason": "incomplete_spatial_replay", **stats,
-        })
-
-    replay_required = config.substitute and assert_layer.params["kind"] == OutKind.TOP1_ROBUST
-    if replay_required and any(layer.kind == LayerKind.SIGN for layer in net.layers):
-        # Sign relaxations are not ReLU proofs. A concrete violation is the
-        # only terminal result this path can return.
-        if config.recover_witness and _remaining() > 0.:
-            from act.back_end.bab.sign_witness import recover_signs
-            try:
-                witness = recover_signs(net, root_bounds, int(assert_layer.params["y_true"]),
-                                        _monotonic() + min(85., _remaining()))
-            except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-                    "nodes": 1, "reason": "sign_recovery_unavailable", "detail": str(exc),
-                })
-            if witness is not None and _remaining() > 0.:
-                return VerifyResult(VerifyStatus.FALSIFIED, counterexample=witness.detach().cpu(),
-                                    metadata={"nodes": 1, "resolved_by": "sign_pattern_lp"})
-        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-            "nodes": 1, "reason": "incomplete_sign_replay",
-        })
-    # Residual branches need the full DAG replay. Its forward and backward
-    # passes charge the original BatchNorm errors, including in prove_rows.
-    replay_bn_dag = (batchnorm_screen and replay_required
-                     and any(layer.kind == LayerKind.ADD for layer in net.layers))
-    if batchnorm_screen and not replay_bn_dag:
-        # The ordinary solver uses rounded affine constants regardless of
-        # substitution policy or assertion kind. Require a separate proof.
-        try:
-            passed, method, checked = replay_batchnorm(
-                net, root_bounds, _monotonic() + _remaining(),
-                refine_conv=not config.root_screen_only,
-            )
-            if passed and _remaining() > 0.:
-                return VerifyResult(VerifyStatus.CERTIFIED, metadata={
-                    "nodes": 1, "resolved_by": method,
-                    "spec_rows_total": len(checked),
-                    "spec_rows_kept": 0, **({"root_slack": checked.tolist()} if config.profile_search else {}),
-                })
-        except (AssertionError, AttributeError, IndexError, KeyError, OverflowError, RuntimeError,
-                TypeError, ValueError, TimeoutError) as exc:
-            return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-                "nodes": 1, "reason": "root_replay_unavailable", "detail": str(exc),
-            })
-
-    if config.phase_lp and _remaining() > 0.:
-        from act.back_end.solver.phase_lp import recover_root
-        start_lp = _monotonic()
-        lp_stats = {}
-        witness = recover_root(net, root_bounds, assert_layer, start_lp + min(18., _remaining()), lp_stats)
-        method = "phase_lp"
-        # Candidate LPs never contract the proof domain. When the fixed pattern
-        # stalls close to a tie, let selected ReLUs change phase in a new LP.
-        if (witness is None and config.pattern_pivot and _remaining() > .25
-                and min(lp_stats.get("margins", ()) or [float("inf")]) <= .02):
-            from act.back_end.solver.pattern_pivot import recover_pattern
-            pivot_stats = {}
-            witness = recover_pattern(net, root_bounds, assert_layer,
-                                      _monotonic() + min(17., _remaining()), pivot_stats,
-                                      limit=352, branches=18)
-            lp_stats["pattern"] = pivot_stats
-            method = "pattern_pivot"
-        lp_stats["elapsed_s"] = _monotonic() - start_lp
-        profile["phase_lp"] = lp_stats
-        if witness is not None and _remaining() > 0.:
-            if progress_emitter is not None:
-                progress_emitter.finish_terminal(wave=0, status=VerifyStatus.FALSIFIED.name,
-                    reason=method, frontier_size=0, node_id=None, parent_id=-1, depth=0)
-            return VerifyResult(VerifyStatus.FALSIFIED, counterexample=witness.detach().cpu(),
-                                metadata={"nodes": 1, "iterations": 0, "resolved_by": method,
-                                          **({"search_profile": profile} if config.profile_search else {})})
-
-    if batchnorm_screen and not replay_bn_dag:
-        # Descendant solves use fixed affine coefficients and cannot close
-        # the remaining rows of the original BatchNorm independently.
-        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-            "nodes": 1, "reason": "incomplete_batchnorm_replay",
-            # Both solver tiers use this same pre-solver certificate. A
-            # reduced screen or a witness attempt can still benefit from retry.
-            "tier_independent_replay": not (config.root_screen_only or config.phase_lp),
-            **({"root_slack": checked.tolist()} if config.profile_search else {}),
-        })
-    root_batch = SubproblemBatch.from_bounds(root_bounds)
-    if root_batch.batch_size == 1 and _neuron_branching_supported(config):
-        # Neuron splits never change the input box: every row views this one.
-        root_batch.lb = _shared_box(root_batch.lb[0], 1)
-        root_batch.ub = _shared_box(root_batch.ub[0], 1)
-    if climb is not None:
-        root_batch.decision_literals = torch.empty((1, 0), dtype=torch.long, device=root_batch.lb.device)
-    if provenance:
-        n = root_batch.batch_size
-        root_batch.node_id = torch.arange(
-            node_counter,
-            node_counter + n,
-            device=root_batch.lb.device,
-            dtype=torch.long,
-        )
-        root_batch.parent_id = torch.full(
-            (n,), -1, device=root_batch.lb.device, dtype=torch.long
-        )
-        node_counter += n
-
-    # Root spec-pruning presolve (ALL-rows kinds, dual tiers): rows certified
-    # on the root box stay certified on every sub-box, so descendants only
-    # carry the unproven rows.
-    spec_keep_rows: Optional[torch.Tensor] = None
-    presolve_tier = config.solver_tier
-    root_fwd: Optional[Dict[int, Bounds]] = None
-    refine_mode = config.intermediate_refine
-    reuse_mode = config.root_bounds_reuse
-    if presolve_tier in ("dual", "dual_alpha", "dual_alpha_eta") and (
-        reuse_mode != "none" or refine_mode != "none"
-    ):
-        from act.back_end.dual_tf.tf_forward import interval_seed
-        with interval_seed() if config.interval_root else nullcontext():
-            root_fwd, _, _ = compute_forward_bounds(
-                net, root_bounds.lb, root_bounds.ub,
-                forward_lin_max_perturbed=dual_config.forward_lin_max_perturbed,
-            )
-        if refine_mode != "none":
-            root_fwd = DualSolver().refine_intermediate_bounds(
-                net,
-                root_fwd,
-                mode=refine_mode,
-                blowup_ratio=config.intermediate_refine_ratio,
-                optimize_iters=config.intermediate_refine_iters,
-                max_tensor_mib=config.intermediate_refine_max_tensor_mib,
-                dual_config=dual_config,
-                time_cap=_root_time_cap(),
-            )
-    # Per-node bound reuse is governed solely by root_bounds_reuse: root_fwd may
-    # exist just for the root presolve/refine above, and passing it to descendant
-    # solves would freeze every child's intermediate bounds at root tightness
-    # (fatal for input-split BaB, where the whole gain comes from recomputing
-    # intermediates on the smaller box).
-    node_root_fwd: Optional[Dict[int, Bounds]] = (
-        root_fwd if reuse_mode != "none" else None
-    )
-    relations: Optional[RelationTerm] = None
-    if climb is not None and config.climb_relations != "off" and not replay_required:
-        # Settled once on the final root bounds, before any row is bounded.
-        assert node_root_fwd is not None
-        relations = climb.seed_relations(node_root_fwd, dual_config, deadline=run_started + presolve_budget_s)
-    presolve: Optional[DualBatchResult] = None
-    if (
-        presolve_tier in ("dual", "dual_alpha", "dual_alpha_eta")
-        and assert_layer.params.get("kind") != OutKind.UNSAFE_LINEAR
-        and _root_time_cap() > 0.0
-    ):
-        try:
-            presolve = _solve_dual_batch(
-                net=net,
-                assert_layer=assert_layer,
-                batched_bounds=Bounds(root_bounds.lb, root_bounds.ub),
-                k_actual=root_batch.batch_size,
-                batch=root_batch,
-                config=config,
-                dual_config=dual_config,
-                optimize=presolve_tier in ("dual_alpha", "dual_alpha_eta"),
-                root_bounds_dict=root_fwd,
-                time_cap=_root_time_cap(),
-                climb_metrics=climb.metrics if climb is not None else None,
-                relations=relations,
-                retain_root_alpha=config.substitute or config.child_policy != "full",
-            )
-        except TimeoutError:
-            presolve = None
-    prepared = None
-    root_reported = bound_observer is not None and presolve is not None
-    if root_reported:
-        assert bound_observer is not None and presolve is not None
-        bound_observer.root(presolve.lower_bounds)
-    if presolve is not None:
-        presolve_slack = presolve.spec_row_slack()
-        if presolve_slack is not None:
-            assert presolve.thresholds is not None
-            unproven = unproven_spec_rows(
-                presolve_slack, assert_layer.params["kind"],
-                torch.maximum(presolve.margins.abs(), presolve.thresholds.abs()),
-            ).any(dim=0)
-            if replay_required:
-                # The presolver can screen a row before alpha optimization.
-                # Replay every original rival before any exit or compaction.
-                from act.back_end.bab.substitution import prepare_root
-                started = _monotonic()
-                try:
-                    if node_root_fwd is None:
-                        raise ValueError("missing unconditional root")
-                    prepared = prepare_root(net, node_root_fwd, presolve, started + _remaining())
-                    checked = prepared[2]
-                    if checked.shape != unproven.shape:
-                        raise ValueError("incomplete root replay")
-                    presolve_slack = checked.unsqueeze(0) - presolve.thresholds.double()
-                    reopened = unproven_spec_rows(
-                        presolve_slack, assert_layer.params["kind"],
-                        torch.maximum(checked.to(presolve.thresholds).abs(), presolve.thresholds.abs()),
-                    ).any(dim=0)
-                except (ValueError, TimeoutError, torch.OutOfMemoryError) as exc:
-                    return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-                        "nodes": 1, "reason": "root_replay_unavailable", "detail": str(exc),
-                    })
-                if config.profile_search:
-                    profile.update(root_replay_s=_monotonic() - started,
-                                   reopened_rows=torch.where(reopened & ~unproven)[0].tolist())
-                unproven = reopened
-            total_rows = int(unproven.numel())
-            if config.profile_search:
-                profile.update(root_elapsed_s=_elapsed(), root_open_rows=torch.where(unproven)[0].tolist(),
-                               root_thresholds=presolve.thresholds.tolist(), root_slack=presolve_slack.tolist())
-            policy.seed(presolve.alpha_state)
-            if config.profile_search:
-                profile.update(root_alpha_layers=len(presolve.alpha_state or {}),
-                               root_warm_retained=root_batch.incremental_alpha is not None,
-                               policy_alpha_layers=len(policy.root))
-            if not bool(unproven.any().item()):
-                if progress_emitter is not None:
-                    progress_emitter.finish_terminal(
-                        wave=0, status=VerifyStatus.CERTIFIED.name,
-                        reason="root_presolve", frontier_size=0,
-                        node_id=int(root_batch.node_id[0]) if root_batch.node_id is not None else None,
-                        parent_id=-1, depth=0,
-                    )
-                return VerifyResult(
-                    VerifyStatus.CERTIFIED,
-                    metadata={
-                        "nodes": root_batch.batch_size,
-                        "iterations": 0,
-                        "pool_remaining": 0,
-                        "spec_rows_total": total_rows,
-                        "spec_rows_kept": 0,
-                        "resolved_by": "root_presolve",
-                        **({"search_profile": profile} if config.profile_search else {}),
-                        **(climb.metadata() if climb is not None else {}),
-                        **(_climb_storage_metadata() if climb is not None else {}),
-                    },
-                )
-            keep = torch.where(unproven)[0]
-            # Row compaction or presplitting may discard the entire root
-            # solution. Check concrete inputs before either transformation.
-            if (config.recover_witness and presolve.witness_input is not None
-                    and SolveStatus.SAT in presolve.solution.statuses and _remaining() > 0.0):
-                valid = validate_counterexamples(
-                    net, presolve.witness_input, tolerance=0.0,
-                ).tolist()
-                for lane, status in enumerate(presolve.solution.statuses):
-                    if status != SolveStatus.SAT or not valid[lane]:
-                        continue
-                    if progress_emitter is not None:
-                        progress_emitter.finish_terminal(
-                            wave=0, status=VerifyStatus.FALSIFIED.name,
-                            reason="root_witness", frontier_size=0,
-                            node_id=int(root_batch.node_id[lane]) if root_batch.node_id is not None else None,
-                            parent_id=-1, depth=0,
-                        )
-                    return VerifyResult(
-                        VerifyStatus.FALSIFIED,
-                        counterexample=presolve.witness_input[lane].detach().cpu().clone(),
-                        metadata={
-                            "nodes": root_batch.batch_size, "iterations": 0, "lane": lane,
-                            "pool_remaining": 0, "resolved_by": "root_witness",
-                            **({"search_profile": profile} if config.profile_search else {}),
-                            "spec_rows_total": total_rows, "spec_rows_kept": int(keep.numel()),
-                            "root_elapsed_s": _elapsed(),
-                            **(climb.metadata() if climb is not None else {}),
-                            **(_climb_storage_metadata() if climb is not None else {}),
-                        },
-                    )
-            if (config.substitute and node_root_fwd is not None and _remaining() > 0
-                    and assert_layer.params["kind"] == OutKind.TOP1_ROBUST):
-                from act.back_end.bab.substitution import prove_rows
-                lift = (row_climb if config.climb_lift_rows and config.spec_row_lanes
-                        and config.column_cuts else None)
-                keep, reports = prove_rows(
-                    net, node_root_fwd, presolve, keep, _monotonic() + (.93 if config.expand_cuts else .8) * _remaining(),
-                    min(config.max_nodes, 1_500_000), config.profile_search, config.substitution_candidates,
-                    column_cuts=config.column_cuts, row_climb=lift, shifted=config.shifted_cuts,
-                    expand=config.expand_cuts, reuse=config.reuse_dual, replay=config.replay_prices,
-                    bias_columns=config.bias_columns, full_columns=config.full_columns,
-                    lane_columns=config.lane_columns, prepared=prepared,
-                )
-                substitution_nodes = sum(r.get("nodes", 0) for r in reports)
-                profile["substitution"] = reports
-                if config.expand_cuts:
-                    waves = [r for entry in reports for r in
-                             (entry, entry.get("first_pass", {}), entry.get("screen", {}))]
-                    cut_stats = {k: sum(r.get(k, 0) for r in waves) for k in
-                                 ("column_pruned", "reserve_nodes", "reserve_pruned",
-                                  "saved_bounds", "projected_out", "warm_nodes", "reused_rows",
-                                  "lane_nodes", "lane_pruned")}
-                    cut_stats["expanded_rows"] = sum("first_pass" in r for r in reports)
-                    cut_stats["substitution_s"] = round(sum(
-                        r.get("build_s", 0.) + r.get("elapsed_s", 0.) for r in reports), 4)
-                if keep.numel() == 0:
-                    if progress_emitter is not None:
-                        progress_emitter.finish_terminal(
-                            wave=0, status=VerifyStatus.CERTIFIED.name, reason="substitution",
-                            frontier_size=0, node_id=None, parent_id=-1, depth=0,
-                        )
-                    return VerifyResult(VerifyStatus.CERTIFIED, metadata={
-                        "nodes": substitution_nodes, "substitution_nodes": substitution_nodes, **cut_stats,
-                        "spec_rows_total": total_rows, "spec_rows_kept": 0, "pool_remaining": 0,
-                        "iterations": 0, "resolved_by": "substitution",
-                        **({"search_profile": profile} if config.profile_search else {}),
-                    })
-            if replay_bn_dag:
-                # Ordinary descendants do not carry BatchNorm error budgets.
-                return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-                    "nodes": substitution_nodes, "reason": "incomplete_batchnorm_replay",
-                    "spec_rows_kept": int(keep.numel()),
-                    **({"search_profile": profile} if config.profile_search else {}),
-                })
-            if int(keep.numel()) < total_rows:
-                spec_keep_rows = keep
-                root_batch.incremental_alpha = _alpha_tree_select_spec_rows(
-                    root_batch.incremental_alpha, keep,
-                )
-                root_batch.incremental_eta = _select_spec_rows(
-                    root_batch.incremental_eta, keep,
-                )
-                root_batch.split_signs = _select_spec_rows(
-                    root_batch.split_signs, keep,
-                )
-                lam = root_batch.incremental_lambda
-                if lam is not None and lam.shape[1] > 1:
-                    root_batch.incremental_lambda = lam.index_select(1, keep.to(lam.device))
-            if config.spec_row_lanes and int(keep.numel()) > 1 and root_batch.batch_size == 1:
-                spec_keep_rows = keep
-                root_id = root_batch.node_id
-                root_batch = spec_row_lanes(root_batch, keep)
-                if root_batch.lower_bound is not None:
-                    root_batch.lower_bound = _queue_endpoint(
-                        presolve_slack[0].index_select(0, keep.to(presolve_slack.device)),
-                        root_batch.lower_bound, -float("inf"),
-                    )
-                if root_id is not None:
-                    root_batch.parent_id = root_id.expand(root_batch.batch_size).clone()
-                    root_batch.node_id = torch.arange(
-                        node_counter, node_counter + root_batch.batch_size,
-                        device=root_batch.lb.device,
-                    )
-                    node_counter += root_batch.batch_size
-        if prepared is not None:
-            # Use the same unconditional endpoints for presplits, CLIMB
-            # and the subsequent queue, including any reopened rivals.
-            assert node_root_fwd is not None
-            try:
-                node_root_fwd = _replayed_bounds(node_root_fwd, prepared[1])
-            except (KeyError, ValueError, RuntimeError) as exc:
-                return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-                    "nodes": substitution_nodes, "reason": "root_replay_unavailable", "detail": str(exc),
-                })
-            if climb is not None and config.climb_relations != "off":
-                relations = climb.seed_relations(node_root_fwd, dual_config, deadline=run_started + presolve_budget_s)
-        presplit_k = int(config.presplit_levels)
-        presolve_bounds = node_root_fwd if prepared is not None else presolve.intermediate_bounds()
-        presolve_sensitivities = presolve.neuron_sensitivities()
-        if (
-            presplit_k > 0
-            and root_batch.batch_size == 1
-            and presolve_bounds is not None
-            and presolve_sensitivities is not None
-        ):
-            presplit = presplit_root(
-                root_batch,
-                net,
-                presolve_bounds,
-                presolve_sensitivities,
-                presplit_k,
-            )
-            if presplit is not None:
-                if provenance:
-                    assert root_batch.node_id is not None
-                    presplit.parent_id = root_batch.node_id.expand(presplit.batch_size).clone()
-                    presplit.node_id = torch.arange(node_counter, node_counter + presplit.batch_size, device=presplit.lb.device)
-                root_batch = presplit
-                node_counter += root_batch.batch_size
-
-    if replay_required and prepared is None:
-        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-            "nodes": substitution_nodes, "reason": "root_replay_unavailable",
-        })
-    if config.root_screen_only:
-        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
-            "nodes": substitution_nodes, "reason": "incomplete_root_screen",
-            **({"search_profile": profile} if config.profile_search else {}),
-        })
-    phase_cuts = None
-    if (config.phase_cuts or config.multi_bounds or config.multi_dual) and presolve is not None and node_root_fwd is not None:
-        from act.back_end.bab.phase_cuts import find_phase_cuts
-
-        phase_cuts = find_phase_cuts(
-            net, node_root_fwd, presolve.neuron_sensitivities() or {}, spec_keep_rows,
-            dual_config, cap=config.climb_relation_pairs_cap,
-            max_tensor_mib=config.intermediate_refine_max_tensor_mib, time_cap=_root_time_cap(),
-        )
-
+    def _branching_metadata(self) -> dict[str, Any]:
+        config, climb, run = self.config, self.climb, self.frontier
+        retired = run.retired
+        _assert_multi_split_invariants(self.multi_split_stats)
+        meta: dict[str, Any] = dict(self.multi_split_stats)
+        meta.update(run.terminal_stats)
+        if config.profile_search:
+            meta["search_profile"] = self.profile
+        if config.substitute:
+            meta["substitution_nodes"] = self.substitution_nodes
+            meta.update(self.cut_stats)
+        if config.child_policy != "full":
+            meta["child_lanes"] = self.bounder.policy.lanes
+        if config.climb_probes:
+            meta.update(self.probes)
+        if self.row_climb is not None:
+            meta.update(self.row_climb.metadata())
         if config.multi_dual:
-            from act.back_end.bab.multi_neuron import compile_term
-            relations = compile_term(phase_cuts.support, node_root_fwd)
-
-    # A completed root solve can replace a second solve after its optimization
-    # window expires, but only while its spec axis and lane domain still match.
-    if prepared is not None or spec_keep_rows is not None or bool((root_batch.depths > 0).any().item()):
-        presolve = None
-    prepared = None
-
-    if config.climb_tensor_frontier:
-        assert node_root_fwd is not None and climb is not None and climb_pool is not None
-        column_plan = ColumnPlan.build(climb.codec, node_root_fwd)
-        specs = int(spec_keep_rows.numel()) if spec_keep_rows is not None else int(assert_layer.params["M"])
-        max_split = max(1, config.multi_split_levels, config.ramp_split_levels)
-        slab_shape = FrontierShape(
-            min(config.max_depth + max_split + config.presplit_levels, column_plan.padded_width),
-            specs, specs if dual_config.per_class_alpha else 1, provenance,
-            relations.count if relations is not None else 0,
-            stamps=config.climb_merge_guard == "revision",
+            meta["multi_dual_rows"] = self.bounder.relations.count if self.bounder.relations else 0
+        if self.bounder.phase_cuts is not None:
+            meta.update(self.bounder.phase_cuts.metadata())
+        meta.update(run.planner.metadata())
+        if run.slab_pool is not None:
+            meta.update(run.slab_pool.slab_metadata())
+        meta.update(
+            any_dropped_max_depth=retired.any_dropped_max_depth,
+            dropped_max_depth_nodes=retired.dropped_max_depth_nodes,
+            unsplittable_inputs=retired.unsplittable_inputs,
+            dropped_frontier_cap_nodes=run.dropped_frontier_cap_nodes,
+            any_retired_no_relu_candidate=retired.any_retired_no_relu_candidate,
+            any_retired_terminal=retired.any_retired_terminal,
         )
-        root_rows = len(root_batch)
-        # Free slots are stored as signed 32-bit indices.
-        search_limit = min(2**31, root_rows + config.max_nodes * (2**max_split - 1))
-        capacity = planner.slab_capacity(
-            slab_shape.row_bytes(column_plan),
-            min(search_limit, max(root_rows, 4 * effective_batch)),
-        )
-        if capacity >= root_rows:
-            slab_pool = SlabTopKBounding(
-                climb_pool, TensorFrontier(column_plan, root_batch, slab_shape, capacity),
-                planner, search_limit=search_limit, revision=lambda: climb.library.revision,
+        meta["bounding_top_k_effective"] = int(getattr(run.pool, "k", 0))
+        meta["max_wave_lanes"] = run.max_k_seen
+        if _witness_residual_branching_active(config):
+            meta["witness_residual_fallback_count"] = int(getattr(self.brancher, "fallback_count", 0))
+            meta["witness_residual_diff_from_babsr_count"] = int(
+                getattr(self.brancher, "different_from_babsr_count", 0)
             )
-            pool = climb_pool = slab_pool
+        if climb is not None:
+            meta.update(climb.metadata())
+            meta.update(self._climb_storage_metadata())
+        return meta
 
-    wave_blocks = (
-        WaveBlocks(config.climb_wave_blocks, config.climb_wave_overlap, root_bounds.lb.device)
-        if climb is not None and config.climb_wave_blocks > 1 else None
-    )
-    pool.push(planner.prepare_push(pool, root_batch, allow_evict=True))
-    if copies is not None and climb_pool is not None:
-        initial_copy_bytes = copies.copied
-        climb_pool.observe_climb_storage()
-    del root_batch
-    presplit = presolve_bounds = presolve_sensitivities = None
-    any_dropped_frontier_cap = False
-    dropped_frontier_cap_nodes = 0
-    if frontier_cap > 0 and len(pool) > frontier_cap:
-        dropped_frontier_cap_nodes = pool.evict_to(frontier_cap)
-        if dropped_frontier_cap_nodes > 0:
-            any_dropped_frontier_cap = True
-
-    start = run_started
-    processed = substitution_nodes
-    iteration = 0
-
-    def _trace_row(
-        k: int,
-        pool_before: int,
-        pruned_unsat: int,
-        branched: int,
-        falsified_lane: Optional[int],
-        max_depth: int,
-        bounded: bool = False,
-    ) -> Dict[str, Any]:
-        nonlocal root_reported
-        row: dict[str, int | float | None | dict[str, float]] = {
+    def _trace(self, wave: WaveTransaction, bounded: _BoundWave | None = None,
+               *, lane: int | None = None, k: int | None = None) -> None:
+        """Append exactly one record and pair observer data with its committed solve."""
+        if self.trace is None:
+            return
+        pool, iteration = self.frontier.pool, self.frontier.iteration
+        spec_keep_rows = self.bounder.spec_keep_rows
+        climb, climb_pool, copies, syncs = self.climb, self.climb_pool, self.copies, self.syncs
+        bound_observer = self.bound_observer
+        row: dict[str, Any] = {
             "iter": iteration,
-            "K": k,
-            "pool_before": pool_before,
+            "K": wave.k_actual if k is None else k,
+            "pool_before": wave.pool_before,
             "pool_after": len(pool),
-            "pruned_unsat": pruned_unsat,
-            "branched": branched,
-            "falsified_lane": falsified_lane,
-            "max_depth": max_depth,
+            "pruned_unsat": bounded.pruned if bounded is not None else 0,
+            "branched": bounded.branched if bounded is not None else 0,
+            "falsified_lane": lane,
+            "max_depth": wave.batch_max_depth,
             "spec_rows_kept": (
                 int(spec_keep_rows.numel()) if spec_keep_rows is not None else None
             ),
-            "elapsed_s": _monotonic() - start,
+            "elapsed_s": self.budget.elapsed(),
         }
         if climb is not None and copies is not None and climb_pool is not None:
             row.update({
-                key: value - wave_pass_start[key]
+                key: value - wave.pass_start[key]
                 for key, value in climb.metrics.pass_counts().items()
             })
             row.update(
-                climb_pool_bytes_copied=copies.copied - wave_copy_start,
+                climb_pool_bytes_copied=copies.copied - wave.copy_start,
                 climb_bytes_per_row_by_field=dict(copies.wave_by_field),
                 climb_host_syncs=syncs.wave if syncs is not None else 0,
             )
@@ -1387,1124 +839,481 @@ def verify_bab_batched(
                 syncs.trace_row = row
         if bound_observer is not None:
             frontier_lb = pool.frontier_lower_bound()
-            if bounded:
-                # The wave's own bounds: rows reach here only after its solve committed.
-                assert original_batch is not None and dual_solve_result is not None
-                if not root_reported:
-                    bound_observer.root(dual_solve_result.lower_bounds)
-                    root_reported = True
+            if bounded is not None:
+                original_batch, dual = wave.original_batch, bounded.dual
+                assert original_batch is not None and dual is not None
+                if not self.root_reported:
+                    bound_observer.root(dual.lower_bounds)
+                    self.root_reported = True
                 bound_observer.wave(
-                    original_batch.lower_bound, dual_solve_result.lower_bounds, node_lower_bound,
-                    [status == SolveStatus.UNSAT for status in solution.statuses], frontier_lb,
+                    original_batch.lower_bound, dual.lower_bounds, bounded.lower_bound,
+                    [status == SolveStatus.UNSAT for status in bounded.solution.statuses], frontier_lb,
                 )
             else:
                 bound_observer.wave(None, None, None, None, frontier_lb)
-        return row
+        self.trace.append(row)
 
-    any_dropped_max_depth = False
-    any_retired_no_relu_candidate = False
-    any_retired_terminal = False
-    any_oom_exhausted = False
-    pending_oom_nodes = 0
-    dropped_max_depth_nodes = 0
-    unsplittable_inputs = 0
-    pending_children: List[SubproblemBatch] = []
-    pending_phases: PackedPhases | None = None
-    pending_phase_owner: TensorFrontier | None = None
-    _last_input_widths: Optional[list[float]] = None
-
-    def _enqueue_children(
-        parents: SubproblemBatch, children: SubproblemBatch, parent_index: torch.Tensor,
-        *, phases: PackedPhases | None = None,
-    ) -> None:
-        """Share provenance, frontier caps and CLIMB accounting for every split."""
-        nonlocal node_counter, any_dropped_frontier_cap, dropped_frontier_cap_nodes
-        nonlocal pending_phases, pending_phase_owner
-        if row_climb is not None and config.climb_lift_rows and phases is None:
-            start_core = _monotonic()
-            children, parent_index = row_climb.before_push(children, parent_index)
-            if config.profile_search:
-                profile["core_s"] += _monotonic() - start_core
-            if not len(parent_index):
+    def _enqueue(self, wave: WaveTransaction, split: SplitChildren) -> None:
+        """Apply row-local cores before minting provenance for surviving children."""
+        if self.row_climb is not None and self.config.climb_lift_rows and split.phases is None:
+            start_core = self.budget.now()
+            split.children, split.parent_index = self.row_climb.before_push(
+                split.children, split.parent_index,
+            )
+            if self.config.profile_search:
+                self.profile["core_s"] += self.budget.now() - start_core
+            if not len(split.parent_index):
                 return
-        if provenance:
-            assert parents.node_id is not None
-            children.parent_id = parents.node_id.index_select(
-                0, parent_index.to(parents.node_id.device),
-            )
-            nc = children.batch_size
-            children.node_id = torch.arange(
-                node_counter, node_counter + nc, device=children.lb.device, dtype=torch.long,
-            )
-            node_counter += nc
-        if progress_emitter is not None:
-            assert phases is None
-            progress_emitter.record_children(parents, children, parent_index)
-        # Commit terminal fallback and ordinary children together. A later
-        # allocation failure must never requeue parents of already-pushed rows.
-        if planner.active:
-            pending_children.append(children)
-            if phases is not None:
-                assert slab_pool is not None and slab_pool.slab is not None
-                pending_phases, pending_phase_owner = phases, slab_pool.slab
-        else:
-            if phases is None:
-                pool.push(children)
-            else:
-                assert slab_pool is not None
-                slab_pool.push(children, phases)
-            if climb is not None:
-                climb.after_children(children.batch_size, len(pool))
-            if frontier_cap > 0 and len(pool) > frontier_cap:
-                before_ids = pool.node_ids() if progress_emitter is not None else []
-                dropped = pool.evict_to(frontier_cap)
-                if progress_emitter is not None:
-                    progress_emitter.record_eviction(before_ids, pool.node_ids())
-                dropped_frontier_cap_nodes += dropped
-                any_dropped_frontier_cap |= dropped > 0
+        wave.enqueue(split)
 
-    def _retire_lanes(
-        keep: torch.Tensor,
-        branch_batch: SubproblemBatch,
-        bounds_dict: Optional[Dict[int, Bounds]],
-        nu_per_layer: Optional[Dict[int, torch.Tensor]],
-        witness_preact: Optional[Dict[int, torch.Tensor]],
-    ) -> tuple[
-        Optional[SubproblemBatch],
-        Optional[Dict[int, Bounds]],
-        Optional[Dict[int, torch.Tensor]],
-        Optional[Dict[int, torch.Tensor]],
-    ]:
-        """Retire unresolved CLIMB lanes without interpreting them as proofs."""
-        nonlocal any_retired_no_relu_candidate
-        assert climb is not None
-        retired = int((~keep).sum().item())
-        if retired == 0:
-            return branch_batch, bounds_dict, nu_per_layer, witness_preact
-        climb.retire_lanes_without_relu_candidate(retired)
-        any_retired_no_relu_candidate = True
-        if not bool(keep.any().item()):
-            return None, None, None, None
-        return _keep_branch_lanes(
-            branch_batch, bounds_dict, nu_per_layer, witness_preact, keep
-        )
-
-    def _recover_wave() -> bool:
-        """Restore uncommitted domains after the failed traceback is released."""
-        nonlocal any_dropped_max_depth, any_oom_exhausted, any_retired_no_relu_candidate, any_retired_terminal
-        nonlocal checkpoint_tensors, climb_checkpoint, dropped_max_depth_nodes, effective_batch, unsplittable_inputs
-        nonlocal frontier_checkpoint, node_counter, original_batch, pending_oom_nodes
-        nonlocal processed
-        restored = original_batch is None
-        prepop_relieved = False
-        if not wave_committed and planner.active:
-            if climb_checkpoint is not None:
-                assert climb is not None
-                cast(TopKBounding, pool).restore(frontier_checkpoint)
-                climb.restore_frontier(climb_checkpoint)
-                planner.offloaded, planner.evicted_nodes = memory_checkpoint
-                frontier_checkpoint = climb_checkpoint = None
-                checkpoint_tensors = ()
-            # Completed complement probes retain their consumed node budget
-            # and valid learned cores even when the main wave retries.
-            node_counter = counter_before
-            (any_dropped_max_depth, any_retired_no_relu_candidate,
-             any_retired_terminal, dropped_max_depth_nodes, unsplittable_inputs) = retirement_before
-            terminal_calls = {
-                key: terminal_stats[key]
-                for key in ("terminal_lp_calls", "terminal_lp_lanes")
-                if key in terminal_stats
-            }
-            terminal_stats.clear()
-            terminal_stats.update(terminal_before)
-            terminal_stats.update(terminal_calls)
-            try:
-                if original_batch is None:
-                    if wave_blocks is not None:
-                        # A held block's Lift refers to cores and a slab the relief may replace.
-                        wave_blocks.drop_lifts()
-                    before_relief = planner.offload_count, planner.warm_drop_count
-                    planner._relieve(pool)
-                    prepop_relieved = before_relief != (
-                        planner.offload_count, planner.warm_drop_count,
-                    )
-                else:
-                    original_batch = original_batch.drop_warm_state()
-                    planner._relieve(pool)
-                    if planner.offloaded:
-                        original_batch = original_batch.to("cpu")
-                    pool.push(original_batch)
-                    for held in wave_blocks.drain() if wave_blocks is not None else ():
-                        held = held.drop_warm_state()
-                        pool.push(held.to("cpu") if planner.offloaded else held)
-                    restored = True
-            except torch.cuda.OutOfMemoryError:
-                # Retain the domain count even if requeue itself cannot
-                # allocate. This is an UNKNOWN, never an empty-pool proof.
-                if original_batch is not None:
-                    pending_oom_nodes = original_batch.batch_size
-        if wave_committed and not wave_accounted:
-            processed += k_actual
-        if trace is not None and len(trace) == trace_before:
-            trace.append(_trace_row(
-                k_actual or min(effective_batch, _pool_before), _pool_before,
-                0, 0, None, batch_max_depth,
-            ))
-        failed_k = k_actual or k_requested or effective_batch
-        if in_prepop_climb and prepop_relieved:
-            # Pre-pop CLIMB work gathers the full frontier, independently of K.
-            # Retry only after offload or warm-state removal actually helped.
-            planner.oom_retries += 1
-            return True
-        if not (planner.active and restored and not wave_committed
-                and not in_prepop_climb and failed_k > 1):
-            if original_batch is not None and not restored and not wave_committed:
-                pending_oom_nodes = original_batch.batch_size
-            planner.oom_failures += 1
-            any_oom_exhausted = True
-            return False
-        effective_batch = max(1, min(effective_batch // 2, failed_k // 2))
-        if not planner.wave_oom_budget:
-            # An allocation failed: keep recalibration from returning to that size.
-            # A planner budget check is re-evaluated every wave, so it only halves this one.
-            batch_policy.auto_batch_cap = min(batch_policy.auto_batch_cap, effective_batch)
-            batch_policy.auto_batch_floor = min(batch_policy.auto_batch_floor, effective_batch)
-        planner.oom_retries += 1
-        return True
-
-    terminal_lane_bases: Dict[tuple[bytes, bytes], Any] = {}
-    ramp_split_active = any(layer.kind == LayerKind.CONV2D.value for layer in net.layers)
-    while not pool.empty or (wave_blocks is not None and wave_blocks.pending):
-        elapsed = _monotonic() - start
-        if elapsed >= budget_s or processed >= config.max_nodes:
-            break
-
-        original_batch: Optional[SubproblemBatch] = None
-        in_prepop_climb = False
-        wave_committed = False
-        wave_accounted = False
-        k_actual = 0
-        k_requested = min(len(pool), effective_batch, config.max_nodes - processed)
-        _pool_before = len(pool)
-        batch_max_depth = 0
-        iteration_before = iteration
-        trace_before = len(trace) if trace is not None else 0
-        if climb is not None and copies is not None and climb_pool is not None:
-            wave_pass_start = climb.metrics.pass_counts()
-            wave_copy_start = copies.copied
-            copies.wave_by_field.clear()
-            climb_pool.observe_climb_storage()
-        pending_children.clear()
-        pending_phases = pending_phase_owner = None
-        if progress_emitter is not None:
-            progress_emitter.begin_wave()
-        # Optimizer output may mutate warm state, never domain geometry.
-        counter_before: int = node_counter
-        retirement_before: tuple[bool, bool, bool, int, int] = (
-            any_dropped_max_depth, any_retired_no_relu_candidate,
-            any_retired_terminal, dropped_max_depth_nodes, unsplittable_inputs,
-        )
-        terminal_before: Dict[str, Any] = dict(terminal_stats) if planner.active else {}
-        if planner.active and terminal_stats:
-            terminal_before["terminal_failure_reasons"] = dict(terminal_stats["terminal_failure_reasons"])
-        frontier_checkpoint: SubproblemBatch | SlabCheckpoint | None = None
-        climb_checkpoint: Optional[tuple[bool, int, int, int]] = None
-        checkpoint_tensors: tuple[torch.Tensor, ...] = ()
-        memory_checkpoint: tuple[bool, int] = planner.offloaded, planner.evicted_nodes
-        with (syncs.count() if syncs is not None else nullcontext()), planner.wave():
-            next_block = wave_blocks is not None and wave_blocks.pending
-            if next_block:
-                # Only Lift runs between the blocks of one wave; Fold and Merge wait for the next wave.
-                assert wave_blocks is not None and climb is not None
-                original_batch = wave_blocks.next(climb, slab_pool.slab if slab_pool is not None else None)
-                if not len(original_batch):
-                    continue
-            elif climb is not None:
-                in_prepop_climb = True
-                climb.before_pop(cast(TopKBounding, pool))
-                node_root_fwd = climb.fold(cast(TopKBounding, pool), node_root_fwd)
-                in_prepop_climb = False
-            if pool.empty and not next_block:
-                break
-
-            remaining_nodes = config.max_nodes - processed
-            k_requested = len(original_batch) if original_batch is not None else min(
-                len(pool), effective_batch, remaining_nodes,
-            )
-            if k_requested <= 0:
-                break
-
-            iteration += 1
-            _wave_t0 = time.time()
-            _pool_before = len(pool)
-            _wave_policy = None
-            _wave_split_used = None
-            if llm_probe is not None and _llm is not None:
-                _wave_policy = llm_probe.begin_wave(_llm.build_frontier_stats(
-                    wave_index=_wave_index,
-                    pool_size=len(pool),
-                    effective_batch=effective_batch,
-                    remaining_nodes=remaining_nodes,
-                    elapsed_s=elapsed,
-                    remaining_s=max(0.0, budget_s - elapsed),
-                    input_widths=_last_input_widths,
-                ))
-                if _wave_policy.k_requested is not None:
-                    k_requested = max(1, min(_wave_policy.k_requested, len(pool), effective_batch, remaining_nodes))
-
-            if not next_block:
-                planned_k = planner.plan_wave(pool, k_requested)
-                if planner.active and 0 < planned_k < k_requested:
-                    effective_batch = planned_k
-                k_requested = planned_k
-                if not k_requested or pool.empty:
-                    if pool.empty:
-                        if trace is not None:
-                            trace.append(_trace_row(0, _pool_before, 0, 0, None, 0))
-                        break
-                    raise BudgetOutOfMemory("one wave lane exceeds memory budget")
-                original_batch = pool.pop(batch_size=k_requested)
-                if wave_blocks is not None:
-                    original_batch = wave_blocks.split(original_batch)
-            assert original_batch is not None
-            k_actual = original_batch.batch_size
-            batch_max_depth = int(original_batch.depths.max().item()) if trace is not None else 0
-            batch = original_batch.to(root_bounds.lb.device) if planner.active else original_batch
-            if phase_cuts is not None and config.phase_cuts:
-                batch = phase_cuts.apply(batch)
-            bound_start = _monotonic() if config.profile_search else 0.
-            stage = None
-            if climb is not None:
-                climb.after_pop(len(pool) + k_actual + (wave_blocks.held_rows if wave_blocks is not None else 0))
-
-            if input_shape:
-                k_lb = batch.lb.reshape(k_actual, *input_shape)
-                k_ub = batch.ub.reshape(k_actual, *input_shape)
-            else:
-                k_lb = batch.lb
-                k_ub = batch.ub
-            batched_bounds = Bounds(k_lb, k_ub)
-            wave_start_bytes = planner.begin_bound()
-
-            solver_tier = config.solver_tier
-            neuron_branching_supported = _neuron_branching_supported(config)
-            bounds_dict_for_branching: Optional[Dict[int, Bounds]] = None
-            nu_per_layer_for_branching: Optional[Dict[int, torch.Tensor]] = None
-            witness_input_for_branching: Optional[torch.Tensor] = None
-            dual_solve_result: Optional[DualBatchResult] = None
-            if solver_tier == "lp":
-                solver = solver_factory()
-                solution = setup_and_solve_batch(
-                    net, batched_bounds, solver, timelimit=None,
-                )
-            elif solver_tier in ("dual", "dual_alpha", "dual_alpha_eta"):
-                has_root = bool((batch.depths == 0).any().item())
-                optimize = solver_tier != "dual"
-                stage = policy.select(k_actual, has_root=has_root,
-                                      split=bool(batch.split_signs) and neuron_branching_supported)
-                wave_config, fixed = policy.bounds.settings(
-                    stage, config, dual_config,
-                    batch.spec_rows if batch.spec_rows is not None else spec_keep_rows, k_actual,
-                )
-                if has_root and presolve is not None and _root_time_cap() <= 0.0:
-                    dual_solve_result = presolve
-                else:
-                    # The root window caps optimization, not search. If setup uses
-                    # up that window, a fixed bound still permits root branching.
-                    modes = (True, False) if has_root and optimize else (optimize,)
-                    for optimize in modes:
-                        dual_time_cap = (
-                            _root_time_cap() if has_root and optimize else _remaining()
-                        )
-                        if dual_time_cap <= 0.0:
-                            continue
-                        try:
-                            dual_solve_result = _solve_dual_batch(
-                                net=net,
-                                assert_layer=assert_layer,
-                                batched_bounds=batched_bounds,
-                                k_actual=k_actual,
-                                batch=batch,
-                                config=wave_config,
-                                dual_config=dual_config,
-                                fixed_slopes=fixed,
-                                phase_cache=phase_cuts if config.multi_bounds else None,
-                                optimize=optimize,
-                                keep_rows=spec_keep_rows,
-                                root_bounds_dict=node_root_fwd,
-                                round_policy=_wave_policy,
-                                time_cap=dual_time_cap,
-                                memory_planner=planner,
-                                climb_metrics=climb.metrics if climb is not None else None,
-                                relations=relations,
-                            )
-                        except TimeoutError:
-                            continue
-                        break
-                presolve = None
-                if dual_solve_result is None:
-                    pool.push(batch)
-                    if trace is not None:
-                        trace.append(_trace_row(
-                            k_actual, _pool_before, 0, 0, None, batch_max_depth,
-                        ))
-                    break
-                solution = dual_solve_result.lane_solution()
-                bounds_dict_for_branching = dual_solve_result.intermediate_bounds()
-                nu_per_layer_for_branching = dual_solve_result.neuron_sensitivities()
-                witness_input_for_branching = dual_solve_result.lane_witness_inputs()
-            else:
-                raise ValueError(
-                    f"Unknown solver_tier={solver_tier!r}. Valid: {VALID_SOLVER_TIERS}."
-                )
-
-            if climb is not None:
-                climb.after_main_bound(k_actual)
-
-            n_unsat = sum(1 for s in solution.statuses if s == SolveStatus.UNSAT)
-            if stage is not None:
-                policy.observe(stage, k_actual, n_unsat)
-            if config.profile_search:
-                profile["bound_s"] += _monotonic() - bound_start
-                profile["bounded"] += k_actual
-                profile["pruned"] += n_unsat
-            branched_lanes = 0
-            node_lower_bound = (-solution.max_viol).detach()
-            if batch.lower_bound is not None:
-                # Bound inheritance: a child region is a subset of its parent, so
-                # the parent's certified lower bound stays valid; clamping removes
-                # per-subproblem optimization regressions (observed: re-optimized
-                # children reporting bounds below their parent's).
-                node_lower_bound = torch.maximum(
-                    node_lower_bound, batch.lower_bound.to(node_lower_bound.device)
-                )
-
-            sat_lane_idx = [
-                i for i, s in enumerate(solution.statuses) if s == SolveStatus.SAT
-            ]
-            if sat_lane_idx:
-                input_index = _variable_index(input_ids, solution.x.device)
-                sat_idx_t = torch.tensor(
-                    sat_lane_idx, device=solution.x.device, dtype=torch.long,
-                )
-                # Select lanes and input coordinates together. The intermediate
-                # variables can be hundreds of times wider than the inputs.
-                x_input_flat = solution.x[sat_idx_t[:, None], input_index[None, :]]
-                x_input_shaped = (
-                    x_input_flat.reshape(len(sat_lane_idx), *input_shape)
-                    if input_shape
-                    else x_input_flat
-                )
-                violations = validate_counterexamples(net, x_input_shaped).tolist()
-                for j, lane in enumerate(sat_lane_idx):
-                    if violations[j]:
-                        if trace is not None:
-                            trace.append(_trace_row(
-                                k_actual, _pool_before, n_unsat, 0, lane, batch_max_depth, bounded=True,
-                            ))
-                        if progress_emitter is not None:
-                            progress_emitter.finish_terminal(
-                                wave=iteration, status=VerifyStatus.FALSIFIED.name,
-                                reason="counterexample", frontier_size=len(pool),
-                                node_id=int(batch.node_id[lane]) if batch.node_id is not None else None,
-                                parent_id=int(batch.parent_id[lane]) if batch.parent_id is not None else None,
-                                depth=int(batch.depths[lane]),
-                            )
-                        return VerifyResult(
-                            VerifyStatus.FALSIFIED,
-                            counterexample=x_input_shaped[j].detach().cpu().clone(),
-                            metadata={
-                                "nodes": processed + k_actual,
-                                "iterations": iteration,
-                                "lane": lane,
-                                "K": k_actual,
-                                "nodes_minted": node_counter,
-                                "any_dropped_frontier_cap": any_dropped_frontier_cap,
-                                **_branching_metadata(),
-                            },
-                        )
-
-            unresolved_idx = torch.tensor(
-                [i for i, status in enumerate(solution.statuses) if status != SolveStatus.UNSAT],
-                device=batch.lb.device,
-                dtype=torch.long,
-            )
-            if climb is not None:
-                assert dual_solve_result is not None
-                climb.learn(batch, solution.statuses, dual_solve_result, k_actual)
-                processed += climb.bound_complements(
-                    lambda candidate, cap: _solve_dual_batch(
-                        net=net, assert_layer=assert_layer,
-                        batched_bounds=Bounds(
-                            candidate.lb.reshape(candidate.batch_size, *input_shape),
-                            candidate.ub.reshape(candidate.batch_size, *input_shape),
-                        ),
-                        k_actual=candidate.batch_size, batch=candidate, config=config,
-                        dual_config=dual_config, optimize=True, keep_rows=spec_keep_rows,
-                        root_bounds_dict=node_root_fwd, time_cap=cap,
-                        climb_metrics=climb.metrics, relations=relations,
-                    ),
-                    _remaining, min(effective_batch, config.max_nodes - processed - k_actual),
-                )
-
-            if row_climb is not None and dual_solve_result is not None and _remaining() > 0:
-                core_start = _monotonic()
-                row_climb.learn(batch, dual_solve_result)
-                if config.profile_search:
-                    profile["core_s"] += _monotonic() - core_start
-
-            if int(unresolved_idx.numel()) > 0:
-                unresolved = batch.select(unresolved_idx)
-                unresolved.lower_bound = node_lower_bound.index_select(
-                    0, unresolved_idx.to(node_lower_bound.device)
-                )
-                if row_climb is not None and dual_solve_result is not None:
-                    core_start = _monotonic()
-                    unresolved, kept = row_climb.restrict(unresolved)
-                    unresolved_idx = unresolved_idx.index_select(0, kept)
-                    if config.profile_search:
-                        profile["core_s"] += _monotonic() - core_start
-                if climb is not None:
-                    if planner.active:
-                        memory_checkpoint = planner.offloaded, planner.evicted_nodes
-                        frontier_checkpoint = (
-                            slab_pool.begin_transaction() if slab_pool is not None
-                            else cast(TopKBounding, pool).checkpoint()
-                        )
-                        climb_checkpoint = climb.checkpoint_frontier()
-                        checkpoint_tensors = (
-                            tuple(frontier_checkpoint.tensors()) if frontier_checkpoint is not None else ()
-                        )
-                    unresolved, kept_rows = climb.before_split(cast(TopKBounding, pool), unresolved)
-                    if isinstance(frontier_checkpoint, SlabCheckpoint):
-                        checkpoint_tensors = tuple(frontier_checkpoint.tensors())
-                    unresolved_idx = unresolved_idx.index_select(0, kept_rows)
-                if config.terminal_lp_enabled and unresolved.batch_size:
-                    from act.back_end.solver.solver_torchlp import solve_terminal_batch
-
-                    terminal_bounds, terminal_nu = slice_branching_state(
-                        bounds_dict_for_branching, nu_per_layer_for_branching,
-                        unresolved_idx, k_actual,
-                    )
-                    has_candidate = lanes_with_relu_candidates(
-                        unresolved, terminal_bounds, terminal_nu,
-                    )
-                    terminal_rows = torch.where(~has_candidate)[0]
-                    if terminal_rows.numel():
-                        terminal_batch = unresolved.select(terminal_rows)
-                        terminal_count = terminal_batch.batch_size
-                        terminal_result = solve_terminal_batch(
-                            net, Bounds(
-                                terminal_batch.lb.reshape(terminal_count, *input_shape),
-                                terminal_batch.ub.reshape(terminal_count, *input_shape),
-                            ),
-                            terminal_batch.split_signs, deadline=run_started + budget_s,
-                            reference_bounds=(
-                                None if terminal_bounds is None
-                                else slice_bounds_dict(terminal_bounds, terminal_rows)
-                            ),
-                            lane_bases=terminal_lane_bases,
-                        )
-                        terminal_stats["terminal_lp_calls"] += 1
-                        terminal_stats["terminal_lp_lanes"] += terminal_count
-                        proved = torch.tensor(
-                            [terminal_result.has_lp_certificate(i) for i in range(terminal_count)],
-                            device=batch.lb.device, dtype=torch.bool,
-                        )
-                        n_unsat += int(proved.sum())
-                        terminal_stats["terminal_lp_certified"] += int(proved.sum())
-                        if progress_emitter is not None and bool(proved.any()):
-                            progress_emitter.mark_outcome(
-                                terminal_batch.select(torch.where(proved)[0]), "proved_terminal",
-                            )
-                        for local, status in enumerate(terminal_result.statuses):
-                            if status == VerifyStatus.FALSIFIED:
-                                lane = int(unresolved_idx[terminal_rows[local]])
-                                if trace is not None:
-                                    trace.append(_trace_row(
-                                        k_actual, _pool_before, n_unsat, branched_lanes,
-                                        lane, batch_max_depth, bounded=True,
-                                    ))
-                                if progress_emitter is not None:
-                                    progress_emitter.finish_terminal(
-                                        wave=iteration, status=VerifyStatus.FALSIFIED.name,
-                                        reason="terminal_lp", frontier_size=len(pool),
-                                        node_id=int(batch.node_id[lane]) if batch.node_id is not None else None,
-                                        parent_id=int(batch.parent_id[lane]) if batch.parent_id is not None else None,
-                                        depth=int(batch.depths[lane]),
-                                    )
-                                return VerifyResult(
-                                    VerifyStatus.FALSIFIED,
-                                    counterexample=terminal_result.witnesses[local].detach().cpu().clone(),
-                                    metadata={
-                                        "nodes": processed + k_actual, "iterations": iteration,
-                                        "lane": lane, "K": k_actual, "nodes_minted": node_counter,
-                                        "resolved_by": "terminal_lp",
-                                        "any_dropped_frontier_cap": any_dropped_frontier_cap,
-                                        **_branching_metadata(),
-                                    },
-                                )
-                        if climb is not None and bool(proved.any()):
-                            climb.learn_terminal(
-                                terminal_batch.select(torch.where(proved)[0]),
-                                deadline=run_started + budget_s,
-                            )
-                        splittable, axes = _terminal_input_axes(terminal_batch)
-                        fallback = (~proved & splittable
-                                    & (terminal_batch.depths < int(config.max_depth)))
-                        if _remaining() <= 0:
-                            fallback.fill_(False)
-                        fallback_rows = torch.where(fallback)[0]
-                        if fallback_rows.numel():
-                            fallback_batch = terminal_batch.select(fallback_rows)
-                            fallback_children, fallback_parents = split_input(
-                                fallback_batch, axes.index_select(0, fallback_rows),
-                            )
-                            _enqueue_children(fallback_batch, fallback_children, fallback_parents)
-                            branched_lanes += fallback_batch.batch_size
-                            terminal_stats["terminal_input_fallback_lanes"] += fallback_batch.batch_size
-                        for local in torch.where(~proved & ~fallback)[0].tolist():
-                            if progress_emitter is not None:
-                                progress_emitter.mark_outcome(
-                                    terminal_batch.select(torch.tensor([local], device=terminal_batch.lb.device)),
-                                    "retired_terminal",
-                                )
-                            any_retired_terminal = True
-                            terminal_stats["terminal_retired_lanes"] += 1
-                            failure = terminal_result.reasons[local] or "unproved_terminal"
-                            if _remaining() <= 0:
-                                failure += ":deadline_exhausted"
-                            elif terminal_batch.depths[local] >= int(config.max_depth):
-                                failure += ":max_depth"
-                            elif not bool(splittable[local]):
-                                failure += ":input_unsplittable"
-                            failures = terminal_stats["terminal_failure_reasons"]
-                            failures[failure] = failures.get(failure, 0) + 1
-                            if climb is not None:
-                                climb.retire_lanes_without_relu_candidate(1)
-                        keep = torch.where(has_candidate)[0]
-                        unresolved = unresolved.select(keep)
-                        unresolved_idx = unresolved_idx.index_select(0, keep)
-                branch_mask = unresolved.depths < int(config.max_depth)
-                if bool((~branch_mask).any().item()):
-                    any_dropped_max_depth = True
-                    dropped_max_depth_nodes += int((~branch_mask).sum().item())
-                    if progress_emitter is not None:
-                        progress_emitter.mark_outcome(
-                            unresolved.select(torch.where(~branch_mask)[0]), "retired_max_depth",
-                        )
-                width_scores = None
-                if config.branching_method == "width" and not neuron_branching_supported:
-                    width_scores = brancher.compute_scores(unresolved, net)
-                    assert isinstance(width_scores, torch.Tensor)
-                    blocked = branch_mask & ~torch.isfinite(width_scores).any(dim=1)
-                    if bool(blocked.any().item()):
-                        # A retired lane is still unresolved. Keep a proof veto
-                        # even if all other lanes subsequently certify.
-                        unsplittable_inputs += int(blocked.sum().item())
-                        if progress_emitter is not None:
-                            progress_emitter.mark_outcome(
-                                unresolved.select(torch.where(blocked)[0]), "retired_input_unsplittable",
-                            )
-                        branch_mask = branch_mask & ~blocked
-                branch_idx = torch.where(branch_mask)[0]
-                if int(branch_idx.numel()) > 0:
-                    branch_start = _monotonic() if config.profile_search else 0.
-                    probe_proofs = None
-                    branch_batch = unresolved.select(branch_idx)
-                    children: Optional[SubproblemBatch] = None
-                    parent_index = torch.empty(0, dtype=torch.long, device=branch_batch.lb.device)
-                    if neuron_branching_supported:
-                        full_branch_idx = unresolved_idx.index_select(
-                            0, branch_idx.to(unresolved_idx.device)
-                        )
-                        bd_branch, nu_branch = slice_branching_state(
-                            bounds_dict_for_branching,
-                            nu_per_layer_for_branching,
-                            full_branch_idx,
-                            k_actual,
-                        )
-                        witness_preact_branch: Optional[Dict[int, torch.Tensor]] = None
-                        if _witness_residual_branching_active(config) and witness_input_for_branching is not None:
-                            witness_branch = witness_input_for_branching.index_select(
-                                0,
-                                full_branch_idx.to(witness_input_for_branching.device),
-                            )
-                            witness_preact_branch = witness_relu_preactivations(
-                                net,
-                                witness_branch,
-                                input_shape,
-                                dual_config,
-                            )
-                        multi = None
-                        phases: PackedPhases | None = None
-                        multi_k = 1 if config.branching_method == "kfsb" else int(config.multi_split_levels)
-                        if (config.branching_method != "kfsb" and ramp_split_active
-                                and branch_batch.batch_size < config.ramp_split_lanes):
-                            multi_k = max(multi_k, int(config.ramp_split_levels))
-                            multi_split_stats["multi_split_k_requested"] = max(
-                                multi_split_stats["multi_split_k_requested"], multi_k,
-                            )
-                        if llm_probe is not None and _llm is not None and llm_probe.wants_neuron:
-                            # neuron_topk>0 => never bail on candidate count: enumerate the
-                            # full set (limit=None) and let advise_neuron_groups truncate to
-                            # the top-K by score, so the LLM always decides (with a bounded
-                            # view) instead of falling back to FSB. neuron_topk==0 keeps the
-                            # legacy "bail to FSB when > max_candidates_total" behavior.
-                            _neuron_topk = int(config.llm_probe_neuron_topk)
-                            _cand_dicts = enumerate_unstable_candidates(
-                                branch_batch, bd_branch, nu_branch,
-                                limit=None if _neuron_topk > 0
-                                else config.llm_probe_max_candidates_total,
-                            )
-                            if _cand_dicts:
-                                _ngroups = llm_probe.advise_neuron_groups(_llm.build_frontier_stats(
-                                    wave_index=_wave_index,
-                                    pool_size=len(pool),
-                                    effective_batch=effective_batch,
-                                    remaining_nodes=remaining_nodes,
-                                    elapsed_s=elapsed,
-                                    branch_batch_size=branch_batch.batch_size,
-                                    candidates=[_llm.CandidateSummary(**_d) for _d in _cand_dicts],
-                                ))
-                                if _ngroups is not None:
-                                    _tl, _tn, _keff = groups_to_tensors(_ngroups, branch_batch)
-                                    if _tl is not None and _tn is not None:
-                                        multi = split_neurons(branch_batch, net, _tl, _tn, _keff)
-                                        _wave_split_used = _keff
-                        # Joint splitting is orthogonal to how a split is SCORED, so
-                        # it is no longer keyed on branching_method == "gain": the k
-                        # neurons come from the BaBSR heuristic inside
-                        # _multi_split_from_decision either way. The enclosing
-                        # neuron_branching_supported guard already restricts this to a
-                        # neuron-branching method on a dual_alpha* tier.
-                        if multi is None and multi_k > 1:
-                            # Adaptive split depth: fan out so children roughly
-                            # fill one bounding batch; n_branch lanes x 2^k <=
-                            # max_batch_size keeps the frontier from flooding
-                            # the pool. Note this needs
-                            # effective_batch >= 4 * branch_batch.batch_size before
-                            # k_adaptive can exceed 1 at all, so joint splitting
-                            # stays dormant on waves where most lanes are
-                            # unresolved. The clamp is a memory guard and must stay
-                            # (forcing exact k risks OOM); the user's lever is
-                            # --bab-max-batch-size.
-                            k_adaptive = max(
-                                1,
-                                min(
-                                    multi_k,
-                                    int(math.log2(max(2, effective_batch // max(1, branch_batch.batch_size)))),
-                                ),
-                            )
-                            if _wave_policy is not None and _wave_policy.split_k is not None and _llm is not None:
-                                k_adaptive = _llm.clip_split_k(
-                                    _wave_policy.split_k,
-                                    branch_batch_size=branch_batch.batch_size,
-                                    effective_batch=effective_batch,
-                                    multi_split_levels=multi_k,
-                                )
-                            if k_adaptive < multi_k:
-                                if multi_split_stats["multi_split_clamped_wave_count"] == 0:
-                                    log.warning(
-                                        "joint multi-split clamped: requested k=%d but "
-                                        "effective_batch=%d / branch lanes=%d allows only "
-                                        "k=%d (needs effective_batch >= %d for k=%d); "
-                                        "raise --bab-max-batch-size to lift this",
-                                        multi_k, effective_batch, branch_batch.batch_size,
-                                        k_adaptive, branch_batch.batch_size * (2 ** multi_k),
-                                        multi_k,
-                                    )
-                                multi_split_stats["multi_split_clamped_wave_count"] += 1
-                            _wave_split_used = k_adaptive
-                            if k_adaptive > 1:
-                                multi = _multi_split_from_decision(
-                                    branch_batch, net, bd_branch, nu_branch, k_adaptive,
-                                    steer=climb.steer_scores if climb is not None and config.climb_steer else None,
-                                )
-                                if multi is not None:
-                                    multi_split_stats["multi_split_wave_count"] += 1
-                                    multi_split_stats["multi_split_k_used"] = k_adaptive
-                                    if multi[0].batch_size != branch_batch.batch_size * (2 ** k_adaptive):
-                                        multi_split_stats["multi_split_lane_starved_count"] += 1
-                        if multi is not None:
-                            _assert_multi_split_invariants(
-                                multi_split_stats, active_k=_wave_split_used
-                            )
-                            children, parent_index = multi
-                        else:
-                            decision = None
-                            if climb is not None and config.branching_method == "gain":
-                                branch_batch, bd_branch, nu_branch, witness_preact_branch = _retire_lanes(
-                                    lanes_with_relu_candidates(branch_batch, bd_branch, nu_branch),
-                                    branch_batch, bd_branch, nu_branch, witness_preact_branch,
-                                )
-                            gain_candidates = 0
-                            if (branch_batch is not None and config.branching_method == "gain"
-                                    and _remaining() > 0):
-                                gain_candidates = 3
-                                if planner.active:
-                                    # Each candidate used to materialize two more
-                                    # copies of every layer, even at batch size one.
-                                    free_rows = planner.snapshot(pool).available // planner.lane_bytes
-                                    gain_candidates = _gain_probe_count(branch_batch.batch_size,
-                                                               min(effective_batch, free_rows))
-                            if branch_batch is not None and gain_candidates:
-                                decision = gain_tested_decision(
-                                    branch_batch,
-                                    net,
-                                    assert_layer,
-                                    config,
-                                    dual_config,
-                                    spec_keep_rows,
-                                    node_root_fwd,
-                                    bd_branch,
-                                    nu_branch,
-                                    input_shape,
-                                    solve_dual=_solve_dual_batch, n_candidates=gain_candidates,
-                                    steer=climb.steer_scores if climb is not None and config.climb_steer else None,
-                                )
-                            if branch_batch is not None and decision is None:
-                                extra_branch_kwargs = (
-                                    {"witness_preact_per_layer": witness_preact_branch}
-                                    if _witness_residual_branching_active(config)
-                                    else {}
-                                )
-                                scores = cast(Any, brancher).compute_scores(
-                                    branch_batch,
-                                    net,
-                                    bounds_dict=bd_branch,
-                                    nu_per_layer=nu_branch,
-                                    **extra_branch_kwargs,
-                                )
-                                if climb is not None:
-                                    scores = climb.steer_scores(scores)
-                                if probe_policy is not None and dual_solve_result is not None:
-                                    probe_rows = max(4 * len(branch_batch), effective_batch)
-                                    if planner.active:
-                                        probe_rows = min(
-                                            probe_rows, planner.snapshot(pool).available // planner.lane_bytes,
-                                        )
-                                    choices = filtered_choices(
-                                        net, ProbeParents(
-                                            branch_batch, dual_solve_result, full_branch_idx,
-                                            OutKind(assert_layer.params["kind"]),
-                                        ), scores, probe_policy, row_cap=probe_rows,
-                                        deadline=run_started + budget_s,
-                                    )
-                                    if choices is not None:
-                                        if climb is None:
-                                            if bool(choices.valid.all()):
-                                                probe_proofs = choices.proofs
-                                                decision = SplitDecision(
-                                                    kind="neuron", layer_id=choices.layers,
-                                                    neuron_idx=choices.neurons,
-                                                )
-                                        else:
-                                            keep_rows = torch.where(choices.valid)[0]
-                                            retired = len(branch_batch) - keep_rows.numel()
-                                            if retired:
-                                                any_retired_no_relu_candidate = True
-                                                climb.retire_lanes_without_relu_candidate(retired)
-                                                branch_batch = branch_batch.select(keep_rows) if keep_rows.numel() else None
-                                            decision = SplitDecision(
-                                                kind="neuron", layer_id=choices.layers[keep_rows],
-                                                neuron_idx=choices.neurons[keep_rows],
-                                            )
-                                if decision is None:
-                                    decision = cast(SplitDecision, cast(Any, brancher).select(scores))
-                                if climb is not None and decision.lane_mask is not None:
-                                    branch_batch, bd_branch, nu_branch, witness_preact_branch = _retire_lanes(
-                                        decision.lane_mask,
-                                        branch_batch, bd_branch, nu_branch, witness_preact_branch,
-                                    )
-                                if branch_batch is not None and _witness_residual_branching_active(config):
-                                    _assert_witness_residual_decision_unstable(
-                                        decision, bd_branch
-                                    )
-                            if branch_batch is not None and decision is not None:
-                                if decision.kind == "input_axis":
-                                    decision.fanout = fanout
-                                slab = slab_pool.slab if slab_pool is not None else None
-                                if slab is not None and decision.kind == "neuron" and progress_emitter is None:
-                                    assert decision.layer_id is not None and decision.neuron_idx is not None
-                                    layers = decision.layer_id.reshape(-1, 1).expand(len(branch_batch), 1)
-                                    neurons = decision.neuron_idx.reshape(-1, 1).expand(len(branch_batch), 1)
-                                    children, parent_index, phases = slab.split_neurons(branch_batch, layers, neurons)
-                                else:
-                                    children, parent_index = decision.apply(branch_batch, net)
-                                    if probe_proofs is not None:
-                                        from act.back_end.bab.row_climb import restrict_children
-                                        children, parent_index = restrict_children(
-                                            net, children, parent_index, probe_proofs, probes)
-                    else:
-                        scores = (width_scores.index_select(0, branch_idx) if width_scores is not None
-                                  else brancher.compute_scores(branch_batch, net))
-                        legacy_decision = cast(Any, brancher).select(scores)
-                        if isinstance(legacy_decision, SplitDecision):
-                            decision = legacy_decision
-                            split_dims = decision.input_axes(branch_batch)
-                        else:
-                            split_dims = torch.as_tensor(
-                                legacy_decision,
-                                device=branch_batch.lb.device,
-                                dtype=torch.long,
-                            ).reshape(-1)
-                            decision = SplitDecision(
-                                kind="input_axis",
-                                input_axis=split_dims,
-                                fanout=fanout,
-                            )
-                        widths = branch_batch.widths()
-                        _last_input_widths = (
-                            widths.mean(dim=0).tolist() if widths.shape[1] <= 32 else None
-                        )
-                        if _wave_policy is not None and _wave_policy.input_split_dim is not None:
-                            # LLM-advised input dimension (already range-clipped). Lanes where
-                            # the advised dim has zero width keep the brancher's choice:
-                            # splitting a zero-width dim yields identical children (livelock).
-                            advised = torch.full_like(split_dims, int(_wave_policy.input_split_dim))
-                            has_width = widths.gather(1, advised.unsqueeze(1)).squeeze(1) > 0
-                            if width_scores is not None:
-                                has_width &= torch.isfinite(scores.gather(1, advised.unsqueeze(1)).squeeze(1))
-                            split_dims = torch.where(has_width, advised, split_dims)
-                        decision.input_axis = split_dims
-                        if _wave_policy is not None and _wave_policy.input_split_fanout is not None:
-                            decision.fanout = int(_wave_policy.input_split_fanout)
-                        children, parent_index = decision.apply(branch_batch, net)
-
-                    if config.profile_search:
-                        profile["branch_s"] += _monotonic() - branch_start
-                    if children is not None:
-                        assert branch_batch is not None
-                        branched_lanes += branch_batch.batch_size
-                        _enqueue_children(
-                            branch_batch, children, parent_index,
-                            phases=phases if neuron_branching_supported else None,
-                        )
-
-            if pending_children:
-                if pending_phases is not None and len(pending_children) > 1:
-                    assert pending_phase_owner is not None
-                    pending_children[-1] = pending_phase_owner.materialize(pending_children[-1], pending_phases)
-                    pending_phases = None
-                incoming = pending_children[0]
-                for extra_children in pending_children[1:]:
-                    # Both sources and the concat destination coexist at peak.
-                    sources = tuple(incoming.tensors()) + tuple(extra_children.tensors())
-                    temporary = sum(t.numel() * t.element_size() for t in sources)
-                    if not planner.snapshot(
-                        pool, incoming, (*batch.tensors(), *extra_children.tensors(), *checkpoint_tensors),
-                        temporary,
-                    ).fits:
-                        raise BudgetOutOfMemory("staged children concatenation budget")
-                    incoming = incoming.concat(extra_children)
-                incoming = planner.prepare_push(
-                    pool, incoming, (*batch.tensors(), *checkpoint_tensors),
-                    allow_evict=effective_batch == 1,
-                )
-                if pending_phases is not None:
-                    assert slab_pool is not None and pending_phase_owner is not None
-                    if slab_pool.slab is None:
-                        dense = pending_phase_owner.materialize(incoming, pending_phases)
-                        pool.push(dense.to(incoming.lb.device))
-                    else:
-                        slab_pool.push(incoming, pending_phases)
-                else:
-                    pool.push(incoming)
-                wave_committed = True
-                if climb is not None:
-                    climb.after_children(incoming.batch_size, len(pool))
-                pending_children.clear()
-                pending_phases = pending_phase_owner = None
-            if frontier_cap > 0 and len(pool) > frontier_cap:
-                before_ids = pool.node_ids() if progress_emitter is not None else []
-                dropped = pool.evict_to(frontier_cap)
-                if progress_emitter is not None:
-                    progress_emitter.record_eviction(before_ids, pool.node_ids())
-                dropped_frontier_cap_nodes += dropped
-                any_dropped_frontier_cap |= dropped > 0
-
-            processed += k_actual
-            wave_accounted = True
-            wave_committed = True
-            if config.profile_search and (iteration <= 5 or iteration % 25 == 0):
-                profile["history"].append(dict(wave=iteration, elapsed_s=_elapsed(), frontier=len(pool),
-                                               frontier_lb=pool.frontier_lower_bound(),
-                                               wave_lb=float(node_lower_bound.min()), stage=stage))
-            if isinstance(pool, MCTSBounding):
-                # Only a committed, concretely checked wave earns a visit/reward.
-                assert batch.node_id is not None
-                n_unstable = max(1, sum(
-                    int(((b.lb < 0) & (b.ub > 0)).sum().item())
-                    for b in (bounds_dict_for_branching or {}).values()
-                ) // k_actual)
-                pool.observe(
-                    batch.node_id, node_lower_bound, solution.statuses,
-                    batch.depths, n_unstable,
-                )
-
-            if trace is not None:
-                trace.append(_trace_row(
-                    k_actual, _pool_before, n_unsat, branched_lanes, None, batch_max_depth, bounded=True,
-                ))
-
-            if progress_emitter is not None:
-                progress_emitter.finish_wave(
-                    iteration, batch, solution, node_lower_bound,
-                    dual_solve_result.reference_bounds if dual_solve_result is not None else None,
-                    solver_tier, len(pool), pool.node_ids(),
-                )
-
-            if isinstance(pool, MCTSBounding):
-                log.info(
-                    "mcts: nodes=%d n_tot=%d frontier N[parent] histogram=%s",
-                    processed,
-                    pool.n_tot,
-                    pool.frontier_parent_visit_histogram(),
-                )
-
-            planner.end_bound(wave_start_bytes, k_actual)
-            if (auto_batch or planner.active) and root_bounds.lb.device.type == "cuda":
-                max_k_seen = max(max_k_seen, k_actual)
-                effective_batch = auto_recalibrate_batch(
-                    (planner.lane_bytes * max_k_seen if planner.active
-                     else torch.cuda.max_memory_allocated(root_bounds.lb.device)),
-                    max_k_seen, batch_policy,
-                    budget_bytes=(planner.snapshot(pool).available if planner.active else None),
-                )
-
-            if llm_probe is not None and _llm is not None:
-                llm_probe.end_wave(_llm.WaveOutcome(
-                    wave_index=_wave_index,
-                    pool_before=_pool_before,
-                    pool_after=len(pool),
-                    k_requested_used=k_actual,
-                    split_k_used=_wave_split_used if _wave_split_used is not None else 1,
-                    refine_iters_used=(_wave_policy.refine_iters if (_wave_policy is not None and _wave_policy.refine_iters is not None) else 0),
-                    certified_count=0,
-                    falsified_found=False,
-                    branched_count=0,
-                    best_lb_before=None,
-                    best_lb_after=None,
-                    wave_time_s=time.time() - _wave_t0,
-                    fallback_used=False,
-                ))
-                _wave_index += 1
-
-            if planner.active:
-                # Finished-wave tensors must not masquerade as outside memory
-                # when planning the next wave.
-                original_batch = batch = batched_bounds = dual_solve_result = solution = None
-                bounds_dict_for_branching = nu_per_layer_for_branching = None
-                witness_input_for_branching = unresolved = branch_batch = children = None
-                terminal_batch = fallback_batch = fallback_children = incoming = None
-                extra_children = sources = terminal_result = None
-                bd_branch = nu_branch = witness_preact_branch = terminal_bounds = terminal_nu = None
-                multi = witness_branch = x_input_flat = x_input_shaped = None
-                k_lb = k_ub = node_lower_bound = None
-                frontier_checkpoint = climb_checkpoint = None
-                checkpoint_tensors = ()
-                if slab_pool is not None:
-                    slab_pool.commit_transaction()
-
-        if planner.wave_oom:
-            # Leave the exception handler before allocating during recovery:
-            # its traceback otherwise retains the failing solver's work tensors.
-            # The pool commits each mutation atomically. No children are pushed
-            # before the whole active-planner wave succeeds, so the exact
-            # original rows are still a complete cover of unfinished work.
-            iteration = max(iteration, iteration_before + 1)
-            pending_children.clear()
-            batch = batched_bounds = dual_solve_result = solution = None
-            bounds_dict_for_branching = nu_per_layer_for_branching = None
-            witness_input_for_branching = unresolved = branch_batch = children = None
-            terminal_batch = fallback_batch = fallback_children = incoming = None
-            extra_children = sources = terminal_result = None
-            bd_branch = nu_branch = witness_preact_branch = terminal_bounds = terminal_nu = None
-            multi = witness_branch = x_input_flat = x_input_shaped = None
-            k_lb = k_ub = node_lower_bound = None
-            presolve = None
-            if not _recover_wave():
-                break
-    pool_remaining = len(pool) + pending_oom_nodes + (wave_blocks.held_rows if wave_blocks is not None else 0)
-    elapsed_total = _monotonic() - start
-    exhausted_time = elapsed_total >= budget_s
-    exhausted_nodes = processed >= config.max_nodes
-
-    spec_rows_kept = (
-        int(spec_keep_rows.numel()) if spec_keep_rows is not None else None
-    )
-
-    if (
-        not any_dropped_max_depth
-        and not any_dropped_frontier_cap
-        and not any_retired_no_relu_candidate
-        and not any_retired_terminal
-        and not unsplittable_inputs
-        and not any_oom_exhausted
-        and planner.evicted_nodes == 0
-        and pool_remaining == 0
-    ):
-        if progress_emitter is not None:
-            progress_emitter.finish_terminal(
-                wave=iteration, status=VerifyStatus.CERTIFIED.name,
-                reason="all_resolved_unsat", frontier_size=0,
+    def _falsified(self, wave: WaveTransaction, bound: _BoundWave, lane: int,
+                   witness: torch.Tensor, *, terminal: bool = False) -> VerifyResult:
+        """Emit the original lane ID and preserve the terminal LP source when present."""
+        batch, run = bound.batch, wave.run
+        self._trace(wave, bound, lane=lane)
+        if self.progress_emitter is not None:
+            self.progress_emitter.finish_terminal(
+                wave=run.iteration, status=VerifyStatus.FALSIFIED.name,
+                reason="terminal_lp" if terminal else "counterexample", frontier_size=len(run.pool),
+                node_id=int(batch.node_id[lane]) if batch.node_id is not None else None,
+                parent_id=int(batch.parent_id[lane]) if batch.parent_id is not None else None,
+                depth=int(batch.depths[lane]),
             )
         return VerifyResult(
-            VerifyStatus.CERTIFIED,
+            VerifyStatus.FALSIFIED,
+            counterexample=witness.detach().cpu().clone(),
             metadata={
-                "nodes": processed,
-                "spec_rows_kept": spec_rows_kept,
-                "pool_remaining": 0,
-                "iterations": iteration,
-                "exhausted_budget_time": exhausted_time,
-                "exhausted_budget_nodes": exhausted_nodes,
-                "nodes_minted": node_counter,
-                "any_dropped_frontier_cap": any_dropped_frontier_cap,
-                **_branching_metadata(),
+                "nodes": run.processed + wave.k_actual, "iterations": run.iteration,
+                "lane": lane, "K": wave.k_actual, "nodes_minted": run.node_counter,
+                **({"resolved_by": "terminal_lp"} if terminal else {}),
+                "any_dropped_frontier_cap": run.any_dropped_frontier_cap,
+                **self._branching_metadata(),
             },
         )
 
-    incomplete_reason = (
-        "budget_exhausted_with_unproven_subboxes"
-        if pool_remaining > 0 and (exhausted_time or exhausted_nodes)
-        else "out_of_memory"
-        if any_oom_exhausted
-        else "frontier_memory_eviction"
-        if planner.evicted_nodes
-        else "frontier_cap_eviction"
-        if any_dropped_frontier_cap
-        else "no_representable_input_split"
-        if unsplittable_inputs
-        else "terminal_lp_unproved_retirement"
-        if any_retired_terminal
-        else "climb_retired_without_relu_candidate"
-        if any_retired_no_relu_candidate
-        else "max_depth_unproved_retirement"
-        if any_dropped_max_depth
-        else "budget_exhausted_with_unproven_subboxes"
-    )
-    if progress_emitter is not None:
-        progress_emitter.finish_terminal(
-            wave=iteration, status=VerifyStatus.UNKNOWN.name,
-            reason=incomplete_reason, frontier_size=pool_remaining,
+    def _witness(self, wave: WaveTransaction, bound: _BoundWave) -> VerifyResult | None:
+        """Validate solver candidates on the concrete network before branching."""
+        solution, net, input_ids = bound.solution, self.net, self.input_ids
+        input_shape = self.bounder.input_shape
+        sat_lane_idx = [
+            i for i, s in enumerate(solution.statuses) if s == SolveStatus.SAT
+        ]
+        if sat_lane_idx:
+            input_index = _variable_index(input_ids, solution.x.device)
+            sat_idx_t = torch.tensor(
+                sat_lane_idx, device=solution.x.device, dtype=torch.long,
+            )
+            # Select lanes and input coordinates together. The intermediate
+            # variables can be hundreds of times wider than the inputs.
+            x_input_flat = solution.x[sat_idx_t[:, None], input_index[None, :]]
+            x_input_shaped = (
+                x_input_flat.reshape(len(sat_lane_idx), *input_shape)
+                if input_shape
+                else x_input_flat
+            )
+            violations = validate_counterexamples(net, x_input_shaped).tolist()
+            for j, lane in enumerate(sat_lane_idx):
+                if violations[j]:
+                    return self._falsified(wave, bound, lane, x_input_shaped[j])
+        return None
+
+    def _learn(self, wave: WaveTransaction, bound: _BoundWave) -> torch.Tensor:
+        """Charge complement solves immediately, including if the main wave retries."""
+        config, climb, row_climb = self.config, self.climb, self.row_climb
+        batch, solution, dual_solve_result = bound.batch, bound.solution, bound.dual
+        k_actual, run = wave.k_actual, wave.run
+        unresolved_idx = torch.tensor(
+            [i for i, status in enumerate(solution.statuses) if status != SolveStatus.UNSAT],
+            device=batch.lb.device,
+            dtype=torch.long,
         )
-    return VerifyResult(
-        VerifyStatus.UNKNOWN,
-        metadata={
-            "nodes": processed,
+        if climb is not None:
+            assert dual_solve_result is not None
+            climb.learn(batch, solution.statuses, dual_solve_result, k_actual)
+            run.processed += climb.bound_complements(
+                self.bounder.complement,
+                self.budget.remaining, min(run.effective_batch, config.max_nodes - run.processed - k_actual),
+            )
+
+        if row_climb is not None and dual_solve_result is not None and self.budget.remaining() > 0:
+            core_start = _monotonic()
+            row_climb.learn(batch, dual_solve_result)
+            if config.profile_search:
+                self.profile["core_s"] += _monotonic() - core_start
+        return unresolved_idx
+
+    def _terminal(
+        self, wave: WaveTransaction, bound: _BoundWave,
+        unresolved: SubproblemBatch, unresolved_idx: torch.Tensor,
+    ) -> tuple[SubproblemBatch, torch.Tensor] | VerifyResult:
+        """Retire a terminal lane only with a certificate, a witness or a proof veto."""
+        from act.back_end.solver.solver_torchlp import solve_terminal_batch
+
+        config, net, climb = self.config, self.net, self.climb
+        progress_emitter = self.progress_emitter
+        terminal_stats, terminal_lane_bases = wave.run.terminal_stats, self.terminal_lane_bases
+        batch, k_actual = bound.batch, wave.k_actual
+        bounds_dict_for_branching, nu_per_layer_for_branching = bound.bounds, bound.sensitivities
+        terminal_bounds, terminal_nu = slice_branching_state(
+            bounds_dict_for_branching, nu_per_layer_for_branching,
+            unresolved_idx, k_actual,
+        )
+        has_candidate = lanes_with_relu_candidates(
+            unresolved, terminal_bounds, terminal_nu,
+        )
+        terminal_rows = torch.where(~has_candidate)[0]
+        if terminal_rows.numel():
+            terminal_batch = unresolved.select(terminal_rows)
+            terminal_count = terminal_batch.batch_size
+            terminal_result = solve_terminal_batch(
+                net, self.bounder.inputs(terminal_batch),
+                terminal_batch.split_signs, deadline=self.budget.deadline,
+                reference_bounds=(
+                    None if terminal_bounds is None
+                    else slice_bounds_dict(terminal_bounds, terminal_rows)
+                ),
+                lane_bases=terminal_lane_bases,
+            )
+            terminal_stats["terminal_lp_calls"] += 1
+            terminal_stats["terminal_lp_lanes"] += terminal_count
+            proved = torch.tensor(
+                [terminal_result.has_lp_certificate(i) for i in range(terminal_count)],
+                device=batch.lb.device, dtype=torch.bool,
+            )
+            certified = int(proved.sum())
+            bound.pruned += certified
+            terminal_stats["terminal_lp_certified"] += certified
+            if progress_emitter is not None and certified:
+                progress_emitter.mark_outcome(
+                    terminal_batch.select(torch.where(proved)[0]), "proved_terminal",
+                )
+            for local, status in enumerate(terminal_result.statuses):
+                if status == VerifyStatus.FALSIFIED:
+                    lane = int(unresolved_idx[terminal_rows[local]])
+                    return self._falsified(
+                        wave, bound, lane, terminal_result.witnesses[local], terminal=True,
+                    )
+            if climb is not None and certified:
+                climb.learn_terminal(
+                    terminal_batch.select(torch.where(proved)[0]),
+                    deadline=self.budget.deadline,
+                )
+            splittable, axes = _terminal_input_axes(terminal_batch)
+            fallback = (~proved & splittable
+                        & (terminal_batch.depths < int(config.max_depth)))
+            if self.budget.remaining() <= 0:
+                fallback.fill_(False)
+            fallback_rows = torch.where(fallback)[0]
+            if fallback_rows.numel():
+                fallback_batch = terminal_batch.select(fallback_rows)
+                fallback_children, fallback_parents = split_input(
+                    fallback_batch, axes.index_select(0, fallback_rows),
+                )
+                self._enqueue(wave, SplitChildren(fallback_batch, fallback_children, fallback_parents))
+                bound.branched += fallback_batch.batch_size
+                terminal_stats["terminal_input_fallback_lanes"] += fallback_batch.batch_size
+            for local in torch.where(~proved & ~fallback)[0].tolist():
+                if progress_emitter is not None:
+                    progress_emitter.mark_outcome(
+                        terminal_batch.select(torch.tensor([local], device=terminal_batch.lb.device)),
+                        "retired_terminal",
+                    )
+                wave.run.retired.any_retired_terminal = True
+                terminal_stats["terminal_retired_lanes"] += 1
+                failure = terminal_result.reasons[local] or "unproved_terminal"
+                if self.budget.remaining() <= 0:
+                    failure += ":deadline_exhausted"
+                elif terminal_batch.depths[local] >= int(config.max_depth):
+                    failure += ":max_depth"
+                elif not bool(splittable[local]):
+                    failure += ":input_unsplittable"
+                failures = terminal_stats["terminal_failure_reasons"]
+                failures[failure] = failures.get(failure, 0) + 1
+                if climb is not None:
+                    climb.retire_lanes_without_relu_candidate(1)
+            keep = torch.where(has_candidate)[0]
+            unresolved = unresolved.select(keep)
+            unresolved_idx = unresolved_idx.index_select(0, keep)
+        return unresolved, unresolved_idx
+
+    def _branch(self, wave: WaveTransaction, bound: _BoundWave, unresolved_idx: torch.Tensor,
+                policy: Any, remaining_nodes: int, elapsed: float) -> VerifyResult | None:
+        """Keep a lane-to-solve index through row restrictions and terminal LPs."""
+        config, run = self.config, wave.run
+        batch, node_lower_bound = bound.batch, bound.lower_bound
+        row_climb, profile = self.row_climb, self.profile
+        unresolved = batch.select(unresolved_idx)
+        unresolved.lower_bound = node_lower_bound.index_select(
+            0, unresolved_idx.to(node_lower_bound.device)
+        )
+        if row_climb is not None and bound.dual is not None:
+            core_start = _monotonic()
+            unresolved, kept = row_climb.restrict(unresolved)
+            unresolved_idx = unresolved_idx.index_select(0, kept)
+            if config.profile_search:
+                profile["core_s"] += _monotonic() - core_start
+        if self.climb is not None:
+            unresolved, kept_rows = wave.restrict(unresolved)
+            unresolved_idx = unresolved_idx.index_select(0, kept_rows)
+        if config.terminal_lp_enabled and unresolved.batch_size:
+            outcome = self._terminal(wave, bound, unresolved, unresolved_idx)
+            if isinstance(outcome, VerifyResult):
+                return outcome
+            unresolved, unresolved_idx = outcome
+
+        branch = BranchWave(
+            plan=self.branch_plan, run=run, profile=self.profile, input_shape=self.bounder.input_shape,
+            spec_keep_rows=self.bounder.spec_keep_rows, node_root_fwd=self.bounder.node_root_fwd,
+            dual_solve_result=bound.dual, wave_policy=policy, wave_index=self.wave_index,
+            remaining_nodes=remaining_nodes, elapsed=elapsed,
+        )
+        split = branch.split(
+            unresolved, unresolved_idx, wave.k_actual, bound.bounds, bound.sensitivities, bound.witness,
+        )
+        self.split_used = branch.split_used
+        if split is not None:
+            bound.branched += split.parents.batch_size
+            self._enqueue(wave, split)
+        return None
+
+    def _finish(self, wave: WaveTransaction, bound: _BoundWave, policy: Any, started: float) -> None:
+        """Observe and recalibrate only after a successful frontier commit."""
+        run, config = wave.run, self.config
+        pool, planner, iteration, k_actual = run.pool, run.planner, run.iteration, wave.k_actual
+        batch, solution, node_lower_bound = bound.batch, bound.solution, bound.lower_bound
+        profile, stage, bounds_dict_for_branching = self.profile, bound.stage, bound.bounds
+        if config.profile_search and (iteration <= 5 or iteration % 25 == 0):
+            profile["history"].append(dict(wave=iteration, elapsed_s=self.budget.elapsed(), frontier=len(pool),
+                                           frontier_lb=pool.frontier_lower_bound(),
+                                           wave_lb=float(node_lower_bound.min()), stage=stage))
+        if isinstance(pool, MCTSBounding):
+            # Only a committed, concretely checked wave earns a visit/reward.
+            assert batch.node_id is not None
+            n_unstable = max(1, sum(
+                int(((b.lb < 0) & (b.ub > 0)).sum().item())
+                for b in (bounds_dict_for_branching or {}).values()
+            ) // k_actual)
+            pool.observe(
+                batch.node_id, node_lower_bound, solution.statuses,
+                batch.depths, n_unstable,
+            )
+        self._trace(wave, bound)
+        if self.progress_emitter is not None:
+            self.progress_emitter.finish_wave(
+                iteration, batch, solution, node_lower_bound,
+                bound.dual.reference_bounds if bound.dual is not None else None,
+                config.solver_tier, len(pool), pool.node_ids(),
+            )
+
+        if isinstance(pool, MCTSBounding):
+            log.info(
+                "mcts: nodes=%d n_tot=%d frontier N[parent] histogram=%s",
+                run.processed,
+                pool.n_tot,
+                pool.frontier_parent_visit_histogram(),
+            )
+
+        planner.end_bound(bound.start_bytes, k_actual)
+        if (self.auto_batch or planner.active) and self.root_bounds.lb.device.type == "cuda":
+            run.max_k_seen = max(run.max_k_seen, k_actual)
+            run.effective_batch = auto_recalibrate_batch(
+                (planner.lane_bytes * run.max_k_seen if planner.active
+                 else torch.cuda.max_memory_allocated(self.root_bounds.lb.device)),
+                run.max_k_seen, run.batch_policy,
+                budget_bytes=(planner.snapshot(pool).available if planner.active else None),
+            )
+
+        if self.llm_probe is not None:
+            from act.pipeline.verification import llm_probe
+            self.llm_probe.end_wave(llm_probe.WaveOutcome(
+                wave_index=self.wave_index,
+                pool_before=wave.pool_before,
+                pool_after=len(pool),
+                k_requested_used=k_actual,
+                split_k_used=self.split_used if self.split_used is not None else 1,
+                refine_iters_used=policy.refine_iters if policy is not None and policy.refine_iters is not None else 0,
+                certified_count=0,
+                falsified_found=False,
+                branched_count=0,
+                best_lb_before=None,
+                best_lb_after=None,
+                wave_time_s=time.time() - started,
+                fallback_used=False,
+            ))
+            self.wave_index += 1
+
+    def _wave(self, wave: WaveTransaction, elapsed: float) -> bool | VerifyResult:
+        """Run one bounded attempt. True continues the search, False stops with open work."""
+        run, config, climb = wave.run, self.config, self.climb
+        pool, wave_blocks, slab_pool = run.pool, run.wave_blocks, run.slab_pool
+        next_block = wave_blocks is not None and wave_blocks.pending
+        if next_block:
+            # Only Lift runs between blocks. Fold and Merge wait for the next wave.
+            assert wave_blocks is not None and climb is not None
+            wave.original_batch = wave_blocks.next(climb, slab_pool.slab if slab_pool is not None else None)
+            if not len(wave.original_batch):
+                return True
+        elif climb is not None:
+            wave.in_prepop_climb = True
+            climb.before_pop(cast(TopKBounding, pool))
+            self.bounder.node_root_fwd = climb.fold(cast(TopKBounding, pool), self.bounder.node_root_fwd)
+            wave.in_prepop_climb = False
+        if pool.empty and not next_block:
+            return False
+
+        remaining_nodes = config.max_nodes - run.processed
+        wave.k_requested = len(wave.original_batch) if wave.original_batch is not None else min(
+            len(pool), run.effective_batch, remaining_nodes,
+        )
+        if wave.k_requested <= 0:
+            return False
+
+        run.iteration += 1
+        started = time.time()
+        wave.pool_before = len(pool)
+        policy = None
+        self.split_used = None
+        if self.llm_probe is not None:
+            from act.pipeline.verification import llm_probe
+            policy = self.llm_probe.begin_wave(llm_probe.build_frontier_stats(
+                wave_index=self.wave_index, pool_size=len(pool), effective_batch=run.effective_batch,
+                remaining_nodes=remaining_nodes, elapsed_s=elapsed,
+                remaining_s=max(0.0, self.budget.seconds - elapsed), input_widths=self.branch_plan.last_input_widths,
+            ))
+            if policy.k_requested is not None:
+                wave.k_requested = max(1, min(policy.k_requested, len(pool), run.effective_batch, remaining_nodes))
+
+        if not next_block:
+            planned_k = run.planner.plan_wave(pool, wave.k_requested)
+            if run.planner.active and 0 < planned_k < wave.k_requested:
+                run.effective_batch = planned_k
+            wave.k_requested = planned_k
+            if not planned_k or pool.empty:
+                if pool.empty:
+                    self._trace(wave, k=0)
+                    return False
+                raise BudgetOutOfMemory("one wave lane exceeds memory budget")
+            wave.original_batch = pool.pop(batch_size=planned_k)
+            if wave_blocks is not None:
+                wave.original_batch = wave_blocks.split(wave.original_batch)
+        assert wave.original_batch is not None
+        wave.k_actual = wave.original_batch.batch_size
+        if self.trace is not None:
+            wave.batch_max_depth = int(wave.original_batch.depths.max().item())
+        batch = wave.original_batch.to(self.root_bounds.lb.device) if run.planner.active else wave.original_batch
+        if self.bounder.phase_cuts is not None and config.phase_cuts:
+            batch = self.bounder.phase_cuts.apply(batch)
+        bound = self.bounder.solve(wave, batch, policy)
+        if bound is None:
+            pool.push(batch)
+            self._trace(wave)
+            return False
+
+        outcome = self._witness(wave, bound)
+        if outcome is not None:
+            return outcome
+        unresolved_idx = self._learn(wave, bound)
+        if unresolved_idx.numel():
+            outcome = self._branch(wave, bound, unresolved_idx, policy, remaining_nodes, elapsed)
+            if outcome is not None:
+                return outcome
+        wave.commit(batch)
+        self._finish(wave, bound, policy, started)
+        return True
+
+    def _trace_oom(self, wave: WaveTransaction) -> None:
+        if self.trace is not None and len(self.trace) == wave.trace_before:
+            self._trace(wave, k=wave.k_actual or min(wave.run.effective_batch, wave.pool_before))
+
+    def run(self) -> VerifyResult:
+        """Retry OOM outside the failed solve stack, with its original domains intact."""
+        run, planner = self.frontier, self.frontier.planner
+        while not run.pool.empty or (run.wave_blocks is not None and run.wave_blocks.pending):
+            elapsed = self.budget.elapsed()
+            remaining_nodes = self.config.max_nodes - run.processed
+            if elapsed >= self.budget.seconds or remaining_nodes <= 0:
+                break
+            wave = WaveTransaction(run, remaining_nodes, len(self.trace) if self.trace is not None else 0)
+            if self.climb is not None and self.copies is not None and self.climb_pool is not None:
+                wave.pass_start = self.climb.metrics.pass_counts()
+                wave.copy_start = self.copies.copied
+                self.copies.wave_by_field.clear()
+                self.climb_pool.observe_climb_storage()
+            if self.progress_emitter is not None:
+                self.progress_emitter.begin_wave()
+            with (self.syncs.count() if self.syncs is not None else nullcontext()), planner.wave():
+                outcome = self._wave(wave, elapsed)
+                if isinstance(outcome, VerifyResult):
+                    return outcome
+                if not outcome:
+                    break
+                if planner.active and wave.wave_committed:
+                    wave.release()
+
+            if planner.wave_oom:
+                # Recovery never retains references to temporary bounds, splits or LP results.
+                run.iteration = max(run.iteration, wave.iteration_before + 1)
+                self.bounder.presolve = None
+                if not wave.recover(lambda wave=wave: self._trace_oom(wave)):
+                    break
+            del wave
+        return self._final_result()
+
+    def _final_result(self) -> VerifyResult:
+        """An empty queue certifies only if no operation lost an unresolved domain."""
+        run, retired = self.frontier, self.frontier.retired
+        pool_remaining = run.remaining
+        exhausted_time = self.budget.elapsed() >= self.budget.seconds
+        exhausted_nodes = run.processed >= self.config.max_nodes
+        keep_rows = self.bounder.spec_keep_rows
+        spec_rows_kept = int(keep_rows.numel()) if keep_rows is not None else None
+        complete = (
+            not retired.any_dropped_max_depth
+            and not run.any_dropped_frontier_cap
+            and not retired.any_retired_no_relu_candidate
+            and not retired.any_retired_terminal
+            and not retired.unsplittable_inputs
+            and not run.any_oom_exhausted
+            and run.planner.evicted_nodes == 0
+            and pool_remaining == 0
+        )
+        status = VerifyStatus.CERTIFIED if complete else VerifyStatus.UNKNOWN
+        reason = "all_resolved_unsat"
+        if not complete:
+            if pool_remaining > 0 and (exhausted_time or exhausted_nodes):
+                reason = "budget_exhausted_with_unproven_subboxes"
+            elif run.any_oom_exhausted:
+                reason = "out_of_memory"
+            elif run.planner.evicted_nodes:
+                reason = "frontier_memory_eviction"
+            elif run.any_dropped_frontier_cap:
+                reason = "frontier_cap_eviction"
+            elif retired.unsplittable_inputs:
+                reason = "no_representable_input_split"
+            elif retired.any_retired_terminal:
+                reason = "terminal_lp_unproved_retirement"
+            elif retired.any_retired_no_relu_candidate:
+                reason = "climb_retired_without_relu_candidate"
+            elif retired.any_dropped_max_depth:
+                reason = "max_depth_unproved_retirement"
+            else:
+                reason = "budget_exhausted_with_unproven_subboxes"
+        if self.progress_emitter is not None:
+            self.progress_emitter.finish_terminal(
+                wave=run.iteration, status=status.name, reason=reason, frontier_size=pool_remaining,
+            )
+        return VerifyResult(status, metadata={
+            "nodes": run.processed,
             "spec_rows_kept": spec_rows_kept,
             "pool_remaining": pool_remaining,
-            "iterations": iteration,
+            "iterations": run.iteration,
             "exhausted_budget_time": exhausted_time,
             "exhausted_budget_nodes": exhausted_nodes,
-            "nodes_minted": node_counter,
-            "any_dropped_frontier_cap": any_dropped_frontier_cap,
-            "unrequeued_oom_nodes": pending_oom_nodes,
-            "reason": incomplete_reason,
-            **_branching_metadata(),
-        },
-    )
+            "nodes_minted": run.node_counter,
+            "any_dropped_frontier_cap": run.any_dropped_frontier_cap,
+            **({} if complete else {"unrequeued_oom_nodes": run.pending_oom_nodes, "reason": reason}),
+            **self._branching_metadata(),
+        })
 
 
 @torch.no_grad()

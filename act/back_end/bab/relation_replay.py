@@ -2,7 +2,8 @@
 
 The input is the explicit BOX on the original graph. Search bounds, including
 intermediate bounds tightened for a particular row, never enter the proof.
-CPU binary32 parameters widen exactly to binary64. Each operation in the
+The checker copies binary32/64 source bits to the CPU before widening
+binary32 parameters exactly to binary64. Each operation in the
 enclosure moves one representable number outwards, including subtractions,
 products and each level of the reduction tree. Gradual underflow is required.
 A nonfinite endpoint invalidates the entire attempt.
@@ -18,6 +19,12 @@ import torch
 from act.back_end.core import Bounds, Net
 from act.back_end.layer_schema import LayerKind
 from act.front_end.specs import InKind
+from act.util.device_manager import require_gradual_underflow
+
+
+# Keep the release gate on the architecture/precision combinations exercised
+# by the relation regressions. The proof arithmetic itself always runs on CPU.
+_CUDA_REPLAY = frozenset({((12, 1), torch.float32), ((12, 1), torch.float64)})
 
 
 def _check_time(deadline: float) -> None:
@@ -53,10 +60,40 @@ def _support(w: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray,
     return _out(b + _sum(_out(products, direction), direction), direction)
 
 
-def _array(x: torch.Tensor, dtype: torch.dtype) -> np.ndarray:
-    if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or x.dtype != dtype:
-        raise ValueError("mixed or unsupported parameter precision")
-    a = x.detach().numpy().astype(np.float64, copy=False)
+def _check_arithmetic(device: torch.device, dtype: torch.dtype) -> None:
+    """Reject flush-to-zero on the host or in device-side multiplier updates."""
+    if dtype not in (torch.float32, torch.float64) or device.type not in ("cpu", "cuda"):
+        raise ValueError("unvalidated device or precision")
+    require_gradual_underflow()
+    if device.type == "cpu":
+        return
+    if (torch.cuda.get_device_capability(device), dtype) not in _CUDA_REPLAY:
+        raise ValueError("unvalidated CUDA architecture or precision")
+    # Check subnormal operands, results and the directed step used by
+    # RelationTerm.apply. Compare on the host so device FTZ cannot hide zeros.
+    kind = np.float32 if dtype == torch.float32 else np.float64
+    tiny = np.finfo(kind).tiny
+    ulp = np.finfo(kind).smallest_subnormal
+    x = torch.from_numpy(np.array([tiny, ulp], dtype=kind)).to(device)
+    half = x[0] * .5
+    down = torch.nextafter(torch.zeros_like(x[0]), -x[0])
+    actual = torch.stack((half, half * 2, x[1] + x[1], down)).cpu().numpy()
+    expected = np.array([tiny / 2, tiny, ulp * 2, -ulp], dtype=kind)
+    if actual.tobytes() != expected.tobytes():
+        raise ArithmeticError("CUDA gradual underflow unavailable")
+
+
+def _array(x: torch.Tensor, dtype: torch.dtype, device: torch.device) -> np.ndarray:
+    """Copy the stored values without any floating-point conversion on the source."""
+    if (not isinstance(x, torch.Tensor) or x.device != device or x.dtype != dtype
+            or x.layout != torch.strided or x.is_neg()):
+        raise ValueError("mixed or unsupported parameter device, layout or precision")
+    # Widen only on the checked CPU. The integer view also preserves signed
+    # zeros and subnormals when packing a transposed Dense matrix for transfer.
+    integer = torch.int32 if dtype == torch.float32 else torch.int64
+    kind = np.float32 if dtype == torch.float32 else np.float64
+    bits = x.detach().view(integer).to(device="cpu", copy=True)
+    a = bits.numpy().view(kind).astype(np.float64, copy=False)
     if not np.isfinite(a).all():
         raise ArithmeticError("nonfinite root or parameter")
     return a
@@ -64,14 +101,8 @@ def _array(x: torch.Tensor, dtype: torch.dtype) -> np.ndarray:
 
 def trusted_input(net: Net, box: Bounds) -> tuple[int, np.ndarray, np.ndarray]:
     """Require the query box to be the single explicit root INPUT_SPEC."""
-    dtype = box.lb.dtype
-    if dtype not in (torch.float32, torch.float64) or box.lb.device.type != "cpu":
-        raise ValueError("unvalidated device or precision")
-    # Either DAZ or FTZ would invalidate nextafter at zero or input conversion.
-    for kind in (np.float32, np.float64):
-        tiny = np.array(np.finfo(kind).tiny, dtype=kind)
-        if not (tiny * kind(.5) * kind(2) == tiny):
-            raise ArithmeticError("gradual underflow unavailable")
+    dtype, device = box.lb.dtype, box.lb.device
+    _check_arithmetic(device, dtype)
     inputs = [l for l in net.layers if l.kind == LayerKind.INPUT]
     specs = [l for l in net.layers if l.kind == LayerKind.INPUT_SPEC]
     if len(inputs) != 1 or len(specs) != 1:
@@ -81,12 +112,12 @@ def trusted_input(net: Net, box: Bounds) -> tuple[int, np.ndarray, np.ndarray]:
     if (p.get("kind") != InKind.BOX or net.preds[spec.id] != [inputs[0].id]
             or spec.in_vars != inputs[0].out_vars or spec.out_vars != spec.in_vars):
         raise ValueError("expected an explicit input box")
-    lo, hi = _array(p["lb"], dtype), _array(p["ub"], dtype)
+    lo, hi = _array(p["lb"], dtype, device), _array(p["ub"], dtype, device)
     if (lo.ndim != 2 or lo.shape[0] != 1 or lo.shape != hi.shape or not lo.size
             or list(inputs[0].params.get("shape", lo.shape)) != list(lo.shape)
             or len(spec.out_vars) != lo.size or (lo > hi).any()
-            or not np.array_equal(lo, _array(box.lb, dtype))
-            or not np.array_equal(hi, _array(box.ub, dtype))):
+            or not np.array_equal(lo, _array(box.lb, dtype, device))
+            or not np.array_equal(hi, _array(box.ub, dtype, device))):
         raise ValueError("query and specification boxes disagree")
     return spec.id, lo.reshape(-1), hi.reshape(-1)
 
@@ -103,6 +134,7 @@ def dense_prefix(net: Net, lid: int, root: tuple[int, np.ndarray, np.ndarray],
                  dtype: torch.dtype, deadline: float) -> list[DenseStep]:
     """Rebuild unconditional preactivations from the spec, in graph order."""
     source, lo, hi = root
+    device = net.by_id[source].params["lb"].device
     relu, layers, seen = lid, [], set()
     while relu != source:
         _check_time(deadline)
@@ -123,8 +155,8 @@ def dense_prefix(net: Net, lid: int, root: tuple[int, np.ndarray, np.ndarray],
     steps = []
     for layer in reversed(layers):
         _check_time(deadline)
-        w = _array(layer.params["weight"], dtype)
-        b = (_array(layer.params["bias"], dtype) if "bias" in layer.params
+        w = _array(layer.params["weight"], dtype, device)
+        b = (_array(layer.params["bias"], dtype, device) if "bias" in layer.params
              else np.zeros(len(layer.out_vars)))
         if (layer.params.get("in_features", lo.size) != lo.size
                 or layer.params.get("out_features", len(b)) != len(b)

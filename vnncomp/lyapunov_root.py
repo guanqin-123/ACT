@@ -1,7 +1,6 @@
 """Strict adapters for the audited LSNC and closed-loop invariant graphs."""
 from __future__ import annotations
 
-from hashlib import sha256
 import logging
 import math
 from pathlib import Path
@@ -12,23 +11,36 @@ import numpy as np
 import torch
 
 from act.back_end.solver.lyapunov import Dynamics, Property, certify, exit_candidates
+from vnncomp.graph_contract import identify
 from vnncomp.run_evidence import attempt
+from vnncomp.box_formula import outward
+from vnncomp.witness_check import NUMBER
 
 
 MODEL_SHA = 'f5f9704f027ba5c7d45674c4a1407c8594f2d75c54f54f660ae872d91ff8c8af'
 CART_POLE_SHA = '9e4e6852c3a9cfc13549465b68a7977bacd84705df40dad5eb42b516b8281f47'
 UNICYCLE_SHA = '5ccbf8d2678a42b7fb4b81b4c5066c12a32bb725575e6cd037c839c42a448311'
+_LAYOUTS = {
+    "d616bbaac7464c22c0041a9abfa4c00bdd8f143c3edd2a6f428910bb383c3467": MODEL_SHA,
+    "c755a3c99a89ae81df6bc7b55f5693e8ab958732de8a583c8f077c0e113ac6ab": CART_POLE_SHA,
+    "fa7e28359b7302361724465d5fce21eabb44cbcc40337e4780e844372126136e": UNICYCLE_SHA,
+}
 log = logging.getLogger('act.vnncomp.runner')
-_NUMBER = r'([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)'
+_NUMBER = f"({NUMBER.pattern})"
 
 
 def _double(x):
     return torch.tensor(x,dtype=torch.float64,device='cpu')
 
 
-def load_graph(raw):
+def _identity(raw, method="try_lyapunov_root"):
+    return identify(raw, method=method, references=(MODEL_SHA, CART_POLE_SHA, UNICYCLE_SHA),
+                    layouts=_LAYOUTS)
+
+
+def load_graph(raw, *, method="try_lyapunov_root"):
     """Bind the equations to the same bytes from which all weights are read."""
-    if sha256(raw).hexdigest()!=MODEL_SHA:
+    if _identity(raw, method) != MODEL_SHA:
         raise ValueError('unrecognized LSNC graph')
     import onnx
 
@@ -58,17 +70,6 @@ def load_graph(raw):
         constant(46),constant(19),constant(58),w['lyapunov.R'],constant(71))
 
 
-def _endpoint(literal,up):
-    """Include both the decimal literal and its binary32 interpretation."""
-    value = float(literal)
-    direction = np.inf if up else -np.inf
-    wide = float(np.nextafter(value,direction))
-    single = float(np.nextafter(np.float32(value),np.float32(direction)))
-    if not math.isfinite(wide) or not math.isfinite(single):
-        raise ValueError('nonfinite endpoint')
-    return max(wide,single) if up else min(wide,single)
-
-
 def read_property(path):
     """Accept only the complete ordered slab and 13 specified disjuncts."""
     with Path(path).open(encoding='ascii') as stream:
@@ -82,7 +83,7 @@ def read_property(path):
         match = re.fullmatch(pattern,next(lines,''))
         if not match:
             raise ValueError('missing or reordered Lyapunov constraint')
-        return _endpoint(match[1],op=='<=')
+        return outward(match[1],op=='<=')
 
     require('(vnnlib-version <2.0>)')
     require('(declare-network N')
@@ -147,7 +148,7 @@ def _closed_loop(raw, vnnlib, device, deadline):
     from vnncomp.box_formula import vector_box
 
     n, cover = {CART_POLE_SHA: (4, cover_cart_pole),
-                UNICYCLE_SHA: (3, cover_unicycle)}[sha256(raw).hexdigest()]
+                UNICYCLE_SHA: (3, cover_unicycle)}[_identity(raw)]
     lo, hi, rest = vector_box(vnnlib, n, 2)
     if list(rest) != ["(assert (<= Y[0,0] 0.0))", "(assert (>= Y[0,1] 0.0))"]:
         return False
@@ -173,7 +174,7 @@ def try_lyapunov_root(onnx,vnnlib,device,deadline) -> str | None:
         if model.stat().st_size>65536:
             return None
         raw = model.read_bytes()
-        identity = sha256(raw).hexdigest()
+        identity = _identity(raw)
         if identity in (CART_POLE_SHA, UNICYCLE_SHA):
             if _closed_loop(raw, vnnlib, device, deadline) and time.monotonic() < deadline:
                 return 'unsat'
@@ -204,7 +205,7 @@ def lyapunov_candidate(onnx_path, vnnlib_path, device, deadline):
     try:
         if Path(onnx_path).stat().st_size > 65536:
             return None
-        graph = load_graph(Path(onnx_path).read_bytes())
+        graph = load_graph(Path(onnx_path).read_bytes(), method="lyapunov_candidate")
         spec = read_property(vnnlib_path)
         attempt("lyapunov_candidate", "recognition", "recognized", "fixed six-state Lyapunov graph")
         decls = (("X", "float32", (1, 6)), ("Y", "float32", (1, 8)))

@@ -542,14 +542,16 @@ def _box_dense(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.
 
 def _box_bias(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     c = _align(layer.params["c"], lb.shape[1])
-    return lb + c, ub + c
+    return add_lower(lb, c), -add_lower(-ub, -c)
 
 
 def _box_scale(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     a = _align(layer.params["a"], lb.shape[1])
-    out_lb = torch.where(a >= 0, a * lb, a * ub)
-    out_ub = torch.where(a >= 0, a * ub, a * lb)
-    return out_lb, out_ub
+    lower = torch.where(a >= 0, lb, ub)
+    upper = torch.where(a >= 0, ub, lb)
+    lo = (Ball(lower.double()) * a.double()).lo
+    hi = (Ball(upper.double()) * a.double()).hi
+    return outward(lo, lb.dtype, up=False), outward(hi, ub.dtype, up=True)
 
 
 def _box_bn(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1150,20 +1152,32 @@ def _fwd_bias(layer: Layer, lin: LinearBound) -> LinearBound:
     c = _align(layer.params["c"], lin.b_lb.shape[1])
     return LinearBound(
         A_lb=lin.A_lb,
-        b_lb=lin.b_lb + c,
+        b_lb=add_lower(lin.b_lb, c),
         A_ub=lin.A_ub,
-        b_ub=lin.b_ub + c,
+        b_ub=-add_lower(-lin.b_ub, -c),
     )
 
 
-def _fwd_scale(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
-    """Compose dual-track affine bounds through an element-wise scale.
+def _fwd_scale(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[LinearBound]:
+    """Pay for signed coefficient errors over the current symbolic frame."""
+    if _INTERVAL_SEED.get():
+        return None
+    explicit = _explicit_lin(lin)
+    if explicit is None:
+        return None
+    a = _align(layer.params["a"], lin.b_lb.shape[1]).view(1, -1, 1)
+    lower, upper = _box_scale(layer, lin.b_lb, lin.b_ub)
+    left, right = frame.box.lb.flatten(1)[:, None], frame.box.ub.flatten(1)[:, None]
 
-    Lazy identity: SCALE following INPUT is rare; if input A is None,
-    materialize a diagonal eye·a representation. Common case (SCALE after
-    DENSE/CONV) hits the second branch with materialized A_lb.
-    """
-    return _signed_diag_lin(lin, _align(layer.params["a"], lin.b_lb.shape[1]))
+    def compose(pos, neg):
+        coeff = Ball(torch.where(a >= 0, pos, neg).double()) * a.double()
+        return guarded_coefficients(coeff, left, right, lower.dtype)
+
+    a_lo, guard_lo = compose(explicit.A_lb, explicit.A_ub)
+    a_hi, guard_hi = compose(explicit.A_ub, explicit.A_lb)
+    b_lo = outward((Ball(lower.double()) - guard_lo).lo, lower.dtype, up=False)
+    b_hi = outward((Ball(upper.double()) + guard_hi).hi, upper.dtype, up=True)
+    return LinearBound(a_lo, b_lo, a_hi, b_hi)
 
 
 def _fwd_bn(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:

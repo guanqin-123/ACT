@@ -1,112 +1,147 @@
-"""Validate a dense ONNX chain and the full TOP1 violation disjunction."""
+"""Require a full TOP1 violation disjunction and an uninterrupted dense chain."""
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-import re
 from time import monotonic
 
 import torch
 
 from act.back_end.interval_arithmetic import Ball
 from act.back_end.solver.split_cover import prove_margin
-from vnncomp.box_formula import vector_box
+from act.front_end.vnnlib_loader.dense_chain import read_dense
+from act.front_end.vnnlib_loader.vnnlib_parser import extract_vnnlib_2_io_decls
+from vnncomp.box_formula import outward
 from vnncomp.run_evidence import attempt
+from vnncomp.witness_check import original_property
 
 log = logging.getLogger(__name__)
 
 
-def _width(tensor):
-    import onnx
-    ty = tensor.type.tensor_type
-    dims = ty.shape.dim
-    if (ty.elem_type != onnx.TensorProto.FLOAT or len(dims) != 2
-            or dims[0].dim_value != 1 or not 1 <= dims[1].dim_value <= 2048):
-        raise ValueError("expected one static feature vector")
-    return dims[1].dim_value
-
-
-def _read(net, device):
-    import onnx
-    onnx.checker.check_model(net)
-    graph = net.graph
-    if ([(o.domain, o.version) for o in net.opset_import] != [("", 20)]
-            or net.functions or net.training_info or graph.sparse_initializer
-            or len(graph.node) not in range(5, 16, 2)):
-        raise ValueError("expected plain opset 20 classifier")
-    (x,), (y,) = graph.input, graph.output
-    width, classes = _width(x), _width(y)
+def _property(spec, n, classes):
+    """Validate every rival, regardless of comparison direction or clause order."""
     if not 2 <= classes <= 128:
         raise ValueError("unsupported class count")
-    params = {}
-    for tensor in graph.initializer:
-        if (tensor.data_type != onnx.TensorProto.FLOAT or tensor.external_data
-                or tensor.name in params or tensor.name == x.name):
-            raise ValueError("expected unique embedded binary32 parameters")
-        params[tensor.name] = tensor
-    tip = x.name
-    layers = []
-    for i, node in enumerate(graph.node):
-        op = "Gemm" if i % 2 == 0 else "Relu"
-        if (node.op_type != op or node.domain or len(node.output) != 1
-                or len(node.input) != (3 if op == "Gemm" else 1) or node.input[0] != tip):
-            raise ValueError("unexpected op or dataflow")
-        tip = node.output[0]
-        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-        if op == "Relu":
-            if attrs:
-                raise ValueError("unsupported ReLU attributes")
-            continue
-        if ({"alpha": 1., "beta": 1., "transA": 0, "transB": 0} | attrs
-                != {"alpha": 1., "beta": 1., "transA": 0, "transB": 1}):
-            raise ValueError("expected unscaled Gemm with transposed weights")
-        w, b = (params.pop(name) for name in node.input[1:])
-        if (len(w.dims) != 2 or w.dims[1] != width or not 1 <= w.dims[0] <= 1024
-                or list(b.dims) != [w.dims[0]]):
-            raise ValueError("unexpected affine dimensions")
-        width = w.dims[0]
-        layers.append(tuple(torch.tensor(onnx.numpy_helper.to_array(t).copy(),
-                                         dtype=torch.float64, device=device) for t in (w, b)))
-    if (tip != y.name or width != classes or params
-            or not all(bool(t.isfinite().all()) for pair in layers for t in pair)):
-        raise ValueError("invalid graph output or weights")
-    return layers
+    decls = extract_vnnlib_2_io_decls(spec)
+    if (decls is None or decls[0][1:] != ("float32", (1, n))
+            or decls[1][1:] != ("float32", (1, classes))):
+        raise ValueError("expected single-example float32 classifier declarations")
+    prop = original_property(Path(spec).read_text(), *decls)
+    (term,) = prop.assertions
+    clauses = term[1:] if term and term[0] == "or" else (term,)
+    scores = {f"Y_{i}": i for i in range(classes)}
+    pairs = []
+    for clause in clauses:
+        wrapped = isinstance(clause, tuple) and len(clause) == 2 and clause[0] == "and"
+        test = clause[1] if wrapped else clause
+        if not isinstance(test, tuple) or len(test) != 3:
+            raise ValueError("invalid output comparison")
+        op, lhs, rhs = test
+        if op not in (">=", "<=") or lhs not in scores or rhs not in scores:
+            raise ValueError("expected score comparison")
+        pairs.append((scores[lhs], scores[rhs]) if op == ">=" else (scores[rhs], scores[lhs]))
+    if len(pairs) != classes - 1:
+        raise ValueError("incomplete TOP1 property")
+    target = pairs[0][1]
+    if sorted(pairs) != [(j, target) for j in range(classes) if j != target]:
+        raise ValueError("inconsistent rivals")
+    return prop, target, decls
+
+
+def _proof_box(prop, device):
+    lo, hi = (torch.tensor([outward(x, upper) for x in values], dtype=torch.float64, device=device)
+              for upper, values in ((False, prop.lb), (True, prop.ub)))
+    return Ball.endpoints(lo, hi)
 
 
 def _query(spec, n, classes, device):
-    lo, hi, lines = vector_box(spec, n, classes)
-    if next(lines) != "(assert (or":
-        raise ValueError("expected single TOP1 disjunction")
-    pairs = []
-    for _ in range(classes-1):
-        match = re.fullmatch(r"\(and \(>= Y\[0,(\d+)\] Y\[0,(\d+)\]\)\)", next(lines))
-        if match is None:
-            raise ValueError("invalid output comparison")
-        pairs.append((int(match[1]), int(match[2])))
-    target = pairs[0][1]
-    if (not 0 <= target < classes or list(lines) != ["))"]
-            or sorted(pairs) != [(j, target) for j in range(classes) if j != target]):
-        raise ValueError("inconsistent rivals or trailing assertions")
-    return Ball.endpoints(*(torch.tensor(v, dtype=torch.float64, device=device)
-                            for v in (lo, hi))), target
+    prop, target, _ = _property(spec, n, classes)
+    return _proof_box(prop, device), target
+
+
+def _vertex(chain, prop, target, model, decls, deadline):
+    """Propose a vertex before the phase cover can consume the whole budget."""
+    from act.back_end.solver.activation_vertices import piece_vertices
+    from vnncomp.onnx_replay import original_forward, representable_box
+
+    # The inward rounding belongs only to witness generation. The cover
+    # still uses the full outward-rounded box, even for an empty float grid.
+    lo, hi = representable_box(prop)
+    weight, bias = chain.layers[-1]
+    lo, hi = (v[None].to(weight) for v in (lo, hi))
+
+    def logits(x):
+        for w, b in chain.layers[:-1]:
+            x = torch.nn.functional.linear(x, w, b).relu()
+        return torch.nn.functional.linear(x, weight, bias)
+
+    # Two evaluations cover the center and the first set of phase vertices.
+    # A binary64 score alone must not displace an available proof attempt.
+    forward = None
+    for x in piece_vertices(logits, lo, hi, target, chain.outputs, deadline, max_patterns=2):
+        if forward is None:
+            forward = original_forward(model, decls)
+        scores = forward(x)[0]
+        if monotonic() < deadline and bool((scores >= scores[target]).sum() > 1):
+            return x.float()
+    return None
+
+
+def _classifier(model, spec, device, deadline, *, method, joint, vertices):
+    """Match the complete graph and property before proposal or certification."""
+    import onnx
+    from google.protobuf.message import DecodeError
+    if not monotonic() < deadline:
+        return False, None
+    try:
+        chain = read_dense(model, device)
+        layers = chain.layers
+        if (not 2 <= chain.outputs <= 128 or not 2 <= len(layers) <= 10
+                or any(len(b) > 1024 for _, b in layers)):
+            return False, None
+        prop, target, decls = _property(spec, chain.inputs, chain.outputs)
+        box = _proof_box(prop, device)
+        attempt(method, "recognition", "recognized", "dense ReLU classifier and complete TOP1 disjunction")
+        if vertices and monotonic() < deadline:
+            attempt(method, "search", "started", "fixed activation vertices")
+            try:
+                candidate = _vertex(chain, prop, target, model, decls, deadline)
+            except (ArithmeticError, ImportError, RuntimeError, ValueError, OSError) as exc:
+                attempt(method, "search", "failed", type(exc).__name__)
+            else:
+                if candidate is not None:
+                    return False, candidate
+                attempt(method, "search", "inconclusive", "no vertex accepted")
+        if not monotonic() < deadline:
+            return False, None
+        # Both Gemm and MatMul/Add have already been validated and lowered.
+        # Pair detection checks the actual signed map. Joint bounds apply to
+        # the retained hidden maps, with their original rounding allowances.
+        second_bound = prefix_bound = None
+        if joint and len(layers) >= 3:
+            from act.back_end.solver.cora_cover import prefix_bound, second_bound
+        attempt(method, "coverage", "started", "dense ReLU phase cover")
+        proved = prove_margin(box, layers, target, deadline, paired=None, fixed_screen=True,
+                              second_bound=second_bound, prefix_bound=prefix_bound)
+        return proved, None
+    except (ArithmeticError, LookupError, RuntimeError, TypeError, ValueError,
+            OSError, DecodeError, onnx.checker.ValidationError) as exc:
+        attempt(method, "adapter", "failed", type(exc).__name__)
+        log.info("[%s] no classifier certificate (%s)", method, exc)
+        return False, None
+
+
+def solve_classifier(onnx_path, vnnlib_path, device, deadline):
+    """Only a full phase proof can certify. Candidates still require runner replay."""
+    return _classifier(onnx_path, vnnlib_path, device, deadline,
+                       method="solve_classifier", joint=True, vertices=True)
+
+
+def prove_classifier(model, spec, device, deadline, *, method, joint):
+    """Keep proof-only callers separate from the dispatcher's proposal contract."""
+    proved, _ = _classifier(model, spec, device, deadline, method=method, joint=joint, vertices=False)
+    return proved
 
 
 def prove_split(onnx_path, vnnlib_path, device, deadline):
-    if not monotonic() < deadline:
-        return False
-    try:
-        import onnx
-        path = Path(onnx_path)
-        if path.stat().st_size > 16 * 1024**2:
-            return False
-        layers = _read(onnx.load_model_from_string(path.read_bytes()), device)
-        box, target = _query(vnnlib_path, layers[0][0].shape[1], len(layers[-1][1]), device)
-        # In the split topology the first affine width is doubled. A width
-        # match only selects the path. _normalize must prove the pair identity.
-        paired = len(layers[0][1]) == 2 * len(layers[1][1])
-        attempt("prove_split", "recognition", "recognized", "Gemm classifier and TOP1 disjunction")
-        return prove_margin(box, layers, target, deadline, paired=paired)
-    except Exception as exc:
-        attempt("prove_split", "adapter", "failed", type(exc).__name__)
-        log.info("[split-root] no certificate (%s: %s)", type(exc).__name__, exc)
-        return False
+    return prove_classifier(onnx_path, vnnlib_path, device, deadline, method="prove_split", joint=False)

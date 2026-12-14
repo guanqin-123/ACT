@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import time
 
+from vnncomp.root_dispatch import RootResult, State, interpret
+
 _CURRENT = ContextVar("act_run_evidence", default=None)
 _MISSING = "unattributed"
 
@@ -26,7 +28,8 @@ class _Run:
         self.methods = {}
         self.proofs = {}
         self.candidate = None
-        self.replay = None
+        self.witness_replay = None
+        self.certificate_replays = {}
         self.reason = None
         self.entered_bab = False
         self.relation_count = 0
@@ -58,15 +61,27 @@ class _Run:
             # The two-network adapter transfers the candidate by exception
             # and replaces the answer only after its own independent audit.
             if self.candidate and str(self.args.onnx).startswith("["):
-                self.replay = "paired_onnx_valid"
+                self.witness_replay = "paired_onnx_valid"
             reason = "witness_published"
         elif verdict == "unsat":
             certificate = "+".join(self.proofs) or _MISSING
             reason = "proof_published"
         elif verdict == "timeout":
             reason = "deadline"
+        # A witness may fail before an unrelated proof succeeds. Attribute
+        # replay only to the methods participating in the published proof.
+        methods = self.proofs if verdict == "unsat" else self.certificate_replays
+        statuses = {m: self.certificate_replays.get(m, "not_observed") for m in methods}
+        observed = set(statuses.values())
+        proof_replay = ("not_observed" if not observed else
+                        next(iter(observed)) if len(observed) == 1 else "mixed")
+        witness_replay = self.witness_replay or "not_observed"
+        # Retain the original single field for older receipt readers.
+        legacy = proof_replay if verdict != "sat" and proof_replay != "not_observed" else witness_replay
         self.emit("final", verdict=verdict, candidate_source=self.candidate or _MISSING,
-                  certificate_source=certificate or _MISSING, replay_status=self.replay or "not_observed",
+                  certificate_source=certificate or _MISSING, replay_status=legacy,
+                  witness_replay_status=witness_replay, certificate_replay_status=proof_replay,
+                  certificate_replays=statuses,
                   reason=reason or _MISSING, entered_bab=self.entered_bab,
                   relation_count=self.relation_count, methods=list(self.methods))
 
@@ -107,9 +122,11 @@ def attempt(method: str, stage: str, status: str, reason: str = "") -> None:
     if stage == "recognition" or (stage == "adapter" and status == "failed"):
         run.recognition[method] = status
     if stage == "candidate" and status == "proposed":
-        run.candidate, run.replay = method, None
+        run.candidate, run.witness_replay = method, None
     elif stage == "witness":
-        run.replay = status
+        run.witness_replay = status
+    elif stage == "replay":
+        run.certificate_replays[method] = "incomplete" if status == "started" else status
     elif stage == "certificate" and status == "proved":
         run.proofs[method] = None
     if status in ("timeout", "failed", "rejected", "inconclusive", "unrecognized"):
@@ -117,41 +134,43 @@ def attempt(method: str, stage: str, status: str, reason: str = "") -> None:
     run.emit("attempt", method=method, stage=stage, status=status, reason=reason)
 
 
-def root_call(fn, *args, outcome="proof", until, **kwargs):
-    """Observe adapter return contracts without changing fall-through order."""
-    run = _CURRENT.get()
-    if run is None:
-        return fn(*args, **kwargs)
+def _invoke(fn, *args, outcome, until, **kwargs):
+    """Use the same contract for the verifier and the optional evidence log."""
     name = getattr(fn, "__name__", _MISSING)
-    run.recognition.pop(name, None)
+    run = _CURRENT.get()
+    if run is not None:
+        run.recognition.pop(name, None)
+        run.certificate_replays.pop(name, None)
     attempt(name, "root", "started")
     try:
-        result = fn(*args, **kwargs)
+        value = fn(*args, **kwargs)
+        result = interpret(value, outcome)
     except Exception as exc:
-        if run.candidate != name:
+        if run is None or run.candidate != name:
             attempt(name, "adapter", "failed", type(exc).__name__)
         raise
-    if outcome == "candidate":
-        proved, candidate = False, result
-    elif outcome == "status":
-        proved, candidate = result == "unsat", None
-    elif outcome == "status_candidate":
-        proved, candidate = result[0] == "unsat", result[1]
-    elif outcome == "proof_candidate":
-        proved, candidate = result
-    else:
-        proved, candidate = result, None
-    if time.monotonic() >= until:
+    if not time.monotonic() < until:
         attempt(name, "root", "timeout", "deadline")
-    elif proved:
+        result = RootResult(State.EXPIRED)
+    elif result.state is State.PROVED:
         attempt(name, "certificate", "proved")
-    elif candidate is not None:
+    elif result.state is State.CANDIDATE:
         attempt(name, "candidate", "proposed")
-    elif name not in run.recognition:
-        attempt(name, "recognition", "unrecognized", "no matching graph or property")
-    elif run.recognition[name] == "recognized":
-        attempt(name, "root", "inconclusive", "recognized_without_proof")
-    return result
+    elif run is not None:
+        if name not in run.recognition:
+            attempt(name, "recognition", "unrecognized", "no matching graph or property")
+        elif run.recognition[name] == "recognized":
+            attempt(name, "root", "inconclusive", "recognized_without_proof")
+    return value, result
+
+
+def observe_root(fn, *args, outcome="proof", until, **kwargs) -> RootResult:
+    return _invoke(fn, *args, outcome=outcome, until=until, **kwargs)[1]
+
+
+def root_call(fn, *args, outcome="proof", until, **kwargs):
+    """Keep the adapter's original return type for callers outside the runner."""
+    return _invoke(fn, *args, outcome=outcome, until=until, **kwargs)[0]
 
 
 def _settings(config):
@@ -183,7 +202,7 @@ def bound_result(result, *, stage="bab"):
     run.methods[method] = None
     if stage != "verify_once":
         relations = meta.get("climb_relation_pairs")
-        if relations is None and run.last_config["config"].get("climb_relations") == "off":
+        if relations is None and run.last_config and run.last_config["config"].get("climb_relations") == "off":
             relations = 0
         if run.relation_count is not None:
             run.relation_count = None if relations is None else run.relation_count + relations

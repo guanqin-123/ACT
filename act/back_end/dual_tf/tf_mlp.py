@@ -513,10 +513,17 @@ def forward_bias(
 
 
 def backward_bias(L: Any, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
-                  preds: List[int], M: int = 1, alpha=None
+                  preds: List[int], M: int = 1, alpha=None, *, guarded: bool = False,
                   ) -> Tuple[List[torch.Tensor], torch.Tensor]:
-    nu_out, contrib = dual_bias_backward(nu, L.params["c"])
     assert len(preds) == 1, f"BIAS expects 1 predecessor, got {len(preds)}"
+    if guarded:
+        # Products of opposite signs can round to equal magnitudes before
+        # summation. The dual solver negates affine contributions. Replay
+        # takes the central value below and pays its own two-sided error.
+        v = nu.flatten(1)
+        c = _align(L.params["c"], v.shape[-1])
+        return [nu], -linear_lower(v, c, c)
+    nu_out, contrib = dual_bias_backward(nu, L.params["c"])
     return [nu_out], contrib
 
 
@@ -545,17 +552,30 @@ def forward_scale(
     parent_lin = parent_lins[0]
     parent_frame = parent_frames[0]
     prev_lb, prev_ub = parent_box.lb, parent_box.ub
-    lin = _fwd_scale(L, parent_lin)
+    lin = _fwd_scale(L, parent_lin, parent_frame)
     int_lb, int_ub = _box_scale(L, prev_lb, prev_ub)
     return _compose_forward(
         lin, int_lb, int_ub, parent_frame, None, post_activation, device, dtype)
 
 
 def backward_scale(L: Any, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
-                   preds: List[int], M: int = 1, alpha=None
+                   preds: List[int], M: int = 1, alpha=None, *, guarded: bool = False,
                    ) -> Tuple[List[torch.Tensor], torch.Tensor]:
-    nu_out, contrib = dual_scale_backward(nu, L.params["a"])
     assert len(preds) == 1, f"SCALE expects 1 predecessor, got {len(preds)}"
+    if guarded:
+        parent = bounds_dict[preds[0]]
+        width = nu.flatten(1).size(1)
+        if (M < 1 or len(nu) % M or len(parent.lb) not in (1, len(nu) // M)
+                or parent.lb.flatten(1).size(1) != width or parent.lb.shape != parent.ub.shape):
+            raise ValueError("inconsistent scale objective and predecessor shapes")
+        a = _align(L.params["a"], width)
+        coeff = Ball(nu.reshape(-1, M, width).double()) * a.double()
+        rounded, guard = guarded_coefficients(
+            coeff, parent.lb.flatten(1)[:, None], parent.ub.flatten(1)[:, None], nu.dtype,
+        )
+        # SCALE contributes directly to the lower bound (no affine bias).
+        return [rounded.reshape_as(nu)], outward(-guard.flatten(), nu.dtype, up=False)
+    nu_out, contrib = dual_scale_backward(nu, L.params["a"])
     return [nu_out], contrib
 
 

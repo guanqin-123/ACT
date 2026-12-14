@@ -73,12 +73,22 @@ def _endpoints(bounds, lower):
     return torch.where(outside, torch.nextafter(values, direction), values)
 
 
-def inside_box(x, spec, decls, *, prop=None):
-    """Move only endpoint roundoff into a representable float32 interval."""
-    prop = prop or original_property(Path(spec).read_text(), *decls)
+def representable_box(prop):
+    """Inward FP32 endpoints for witnesses only. Never narrow a proof box."""
     low, high = _endpoints(prop.lb, True), _endpoints(prop.ub, False)
     if not torch.isfinite(low).all() or not torch.isfinite(high).all() or (low > high).any():
         raise ValueError("no representable float32 input in the exact box")
+    return low, high
+
+
+def inside_box(x, spec, decls, *, prop=None):
+    """Move only endpoint roundoff into a representable float32 interval."""
+    prop = prop or original_property(Path(spec).read_text(), *decls)
+    return adjust_candidate(x, *representable_box(prop))
+
+
+def adjust_candidate(x, low, high):
+    """Use cached inward endpoints when a search proposes several candidates."""
     original = x.detach().cpu().flatten()
     if original.numel() != low.numel() or not torch.isfinite(original).all():
         raise ValueError("invalid candidate input length or non-finite value")

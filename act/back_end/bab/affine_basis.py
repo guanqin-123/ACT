@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from math import isfinite, prod
 
 import torch
@@ -42,6 +43,52 @@ class AffineBasis:
     # The full residual coordinate order is invariant under ranking and
     # shortlisting. Rows store layer and flat neuron IDs respectively.
     residual_ids: torch.Tensor | None = None
+
+
+class FixedPreactivations:
+    """Share one shortlist of fixed-chord equations within a root solve.
+
+    With no optimized slopes, z_i has the same affine coefficients and
+    rounding budget for every output objective. Never reuse the objective,
+    sign choices, cuts or pruning decisions. A different root needs a new
+    cache, even if it has the same number of unstable neurons.
+    """
+
+    def __init__(self, root: ReplayedRoot):
+        self._root = root
+        self._rows = None
+
+    def _restore(self, root, ids, selected, rows, backward):
+        if root is not self._root:
+            raise ValueError("preactivation equations belong to another root")
+        if self._rows is None:
+            return backward(*rows, selected)
+        root.check_scope(root.source, root.net, root.boxes)
+        if not torch.equal(ids, self._ids):
+            raise ValueError("residual coordinates changed")
+        source = self._index.index_select(0, selected)
+        missing = torch.where(source < 0)[0]
+        if len(missing) == len(selected):
+            return backward(*rows, selected)
+        # New rows must start at zero: the backward pass adds route
+        # contributions in place and leaves disconnected residuals untouched.
+        if len(missing):
+            fresh = tuple(row.new_zeros(len(missing), *row.shape[1:]) for row in rows)
+            backward(*fresh, selected.index_select(0, missing))
+        source.clamp_min_(0)
+        for j, (out, old) in enumerate(zip(rows, self._rows, strict=True)):
+            out.copy_(old.index_select(0, source))
+            if len(missing):
+                out.index_copy_(0, missing, fresh[j])
+
+    def _save(self, root, ids, selected, rows):
+        if self._rows is None and root._revision is not None:
+            # Neither ranking nor a write to a returned basis may modify
+            # the proof used for a later objective.
+            self._ids = ids.clone()
+            self._index = selected.new_full((ids.size(1),), -1)
+            self._index[selected] = torch.arange(len(selected), device=selected.device)
+            self._rows = tuple(row.clone() for row in rows)
 
 
 _AFFINE = {LayerKind.CONV2D, LayerKind.CONVTRANSPOSE2D, LayerKind.DENSE, LayerKind.ADD,
@@ -116,7 +163,7 @@ def _valid_root(net, order, bounds, objective, alpha) -> bool:
 def build_basis(
     net: Net, bounds: dict[int, Bounds] | ReplayedRoot, objective: torch.Tensor,
     alpha: dict[int, torch.Tensor] | None = None, limit: int = 64,
-    *, negative_weight: float = 1.,
+    *, negative_weight: float = 1., fixed_rows: FixedPreactivations | None = None,
 ) -> AffineBasis | None:
     """Build rows for a single root box with unconditional ReLU input bounds.
 
@@ -146,7 +193,8 @@ def build_basis(
             alpha = {lid: a.double() for lid, a in alpha.items()}
         if not _valid_root(net, order, root.boxes, objective, alpha):
             return None
-        return _build(net, order, root, objective, alpha, limit, negative_weight)
+        return _build(net, order, root, objective, alpha, limit, negative_weight,
+                      None if alpha else fixed_rows)
     except torch.OutOfMemoryError:
         raise
     except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
@@ -154,19 +202,43 @@ def build_basis(
         return None
 
 
-def _build(net, order, root, objective, alpha, limit, negative_weight) -> AffineBasis | None:
+def _unstable_coordinates(net, order, bounds):
+    """Keep layer/flat order while avoiding a synchronizing nonzero per layer."""
+    keys = [i for i in order if net.by_id[i].kind == LayerKind.RELU]
+    if not keys:
+        return {}, 0
+    masks = [((bounds[i].lb < 0) & (bounds[i].ub > 0)).flatten() for i in keys]
+    ends = list(accumulate(mask.numel() for mask in masks))
+    flat = torch.where(torch.cat(masks))[0]
+    splits = torch.searchsorted(flat, flat.new_tensor(ends[:-1])).tolist()
+    start = offset = 0
+    unstable = {}
+    for lid, stop, end in zip(keys, [*splits, len(flat)], ends, strict=True):
+        unstable[lid] = flat[start:stop] - offset, slice(start, stop)
+        start, offset = stop, end
+    return unstable, len(flat)
+
+
+def _injections(selected, residual_ids):
+    """Map each shortlisted row to its owner in one transfer per backward pass."""
+    if not len(selected):
+        return {}
+    layers, order = residual_ids[0].index_select(0, selected).sort()
+    groups = {}
+    for index, lid in enumerate(layers.tolist()):
+        if lid not in groups:
+            groups[lid] = index
+    starts = list(groups.values())
+    return {lid: order[start:stop] for (lid, start), stop in
+            zip(groups.items(), [*starts[1:], len(order)], strict=True)}
+
+
+def _build(net, order, root, objective, alpha, limit, negative_weight, fixed_rows=None) -> AffineBasis | None:
     bounds = root.boxes
     input_id, output_id = order[1], net.preds[order[-1]][0]
     box = bounds[input_id]
     n = box.lb.numel()
-    unstable = {}
-    count = 0
-    for lid in order:
-        if net.by_id[lid].kind == LayerKind.RELU:
-            b = bounds[lid]
-            ids = torch.where((b.lb.flatten() < 0) & (b.ub.flatten() > 0))[0]
-            unstable[lid] = ids, slice(count, count + len(ids))
-            count += len(ids)
+    unstable, count = _unstable_coordinates(net, order, bounds)
 
     k = min(limit, count)
     coeff = objective.new_zeros(1 + k, n + count)
@@ -185,15 +257,21 @@ def _build(net, order, root, objective, alpha, limit, negative_weight) -> Affine
     # residual joins). These are separate from the heuristic split scores.
     roundoff = objective.new_zeros(1 + k)
 
-    def backward(rows, shifts, selected=None):
+    def backward(rows, shifts, budget, selected=None):
         residuals = rows[:, n:]
-        budget = roundoff[:1] if selected is None else roundoff[1:]
+        injections = _injections(selected, residual_ids) if selected is not None else {}
         pending = {output_id: objective[None]} if selected is None else {}
+        cut_zero = False
         for lid in get_topo_order(net, reverse=True):
             if lid in (order[0], input_id, order[-1]):
                 continue
             nu = pending.pop(lid, None)
             layer, preds = net.by_id[lid], net.preds[lid]
+            # A dead ReLU has no unstable coordinate to inject. During
+            # the first sweep still populate slopes for all earlier layers.
+            if selected is not None and nu is not None and lid in root._zero_relus:
+                cut_zero = True
+                continue
             if nu is not None:
                 root.account(lid, nu, budget)
             if nu is None and selected is None:
@@ -209,8 +287,8 @@ def _build(net, order, root, objective, alpha, limit, negative_weight) -> Affine
                     fixed[lid] = (bounds[lid].lb.flatten() >= 0).to(objective)
                     fixed[lid][ids] = d
                 else:
-                    inject = torch.where((selected >= span.start) & (selected < span.stop))[0]
-                    if nu is None and not len(inject):
+                    inject = injections.get(lid)
+                    if nu is None and inject is None:
                         continue
                 # nu * ReLU(z) = nu * r + (nu * s) * z. Inject each query
                 # on the z side so it has no dependence on its own residual.
@@ -232,11 +310,14 @@ def _build(net, order, root, objective, alpha, limit, negative_weight) -> Affine
                     raise ValueError("invalid affine predecessor width")
                 # ADD may alias its routes. Accumulate out of place.
                 pending[pred] = pending[pred] + route if pred in pending else route
-        rows[:, :n] = pending.pop(input_id)
+        if cut_zero and input_id not in pending:
+            rows[:, :n].zero_()
+        else:
+            rows[:, :n] = pending.pop(input_id)
         if pending:
             raise ValueError("unconsumed backward routes")
 
-    backward(coeff[:1], bias[:1])
+    backward(coeff[:1], bias[:1], roundoff[:1])
     scores = coeff[0, n:].abs() * (-lo * chord)
     if negative_weight != 1. and k < count:
         # A negative coefficient pays for the full upper endpoint of the
@@ -244,10 +325,16 @@ def _build(net, order, root, objective, alpha, limit, negative_weight) -> Affine
         scores = torch.where(coeff[0, n:] < 0, scores * negative_weight, scores)
     selected = scores.argsort(descending=True, stable=True)[:k]
     if k:
-        backward(coeff[1:], bias[1:], selected)
+        rows = coeff[1:], bias[1:], roundoff[1:]
+        if fixed_rows is None:
+            backward(*rows, selected)
+        else:
+            fixed_rows._restore(root, residual_ids, selected, rows, backward)
     upper = residual_upper(lo, hi, slope)
     if not torch.stack([v.isfinite().all() for v in (coeff, bias, width, scores, upper, roundoff)]).all():
         return None
+    if k and fixed_rows is not None:
+        fixed_rows._save(root, residual_ids, selected, rows)
     return AffineBasis(
         coeff, bias, torch.cat((box.lb.flatten(), torch.zeros_like(upper))),
         torch.cat((box.ub.flatten(), upper)), n + selected,

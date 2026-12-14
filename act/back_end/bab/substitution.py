@@ -12,8 +12,8 @@ from time import monotonic
 
 import torch
 
-from act.back_end.bab.affine_basis import AffineBasis, _valid_root, build_basis
-from act.back_end.bab.affine_prefix import Prefix  # Also exported for existing substitution callers.
+from act.back_end.bab.affine_basis import AffineBasis, FixedPreactivations, _valid_root, build_basis
+from act.back_end.bab.affine_prefix import FreeBox, Prefix
 from act.back_end.bab.group_rank import permute
 from act.back_end.bab.root_replay import double_root as _double_root
 from act.back_end.solver.solver_dual import certification_tolerance
@@ -53,9 +53,15 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
            lift=None, layout=None, shifted=False, reserve=False, reuse=False, bootstrap=0, replay=False, lane_columns=False):
     """One complete binary partition per level. True requires an empty frontier."""
     start = monotonic()
+    if threshold.numel() != 1 or not threshold.is_floating_point():
+        raise ValueError("a column proof covers one scalar threshold")
+    threshold = threshold.reshape(())
+    if chunk <= 0:
+        raise ValueError("column search needs a positive chunk size")
     guard = certification_tolerance(threshold)
     report = dict(nodes=0, depth=0, peak=1, frontier=1, columns=basis.coeff.shape[1])
     history = []
+    minima = []
     if replay and not reuse:
         raise ValueError("price replay needs a reusable ordered reserve")
     if replay:
@@ -88,7 +94,13 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
             lift.partition = OpenProjection(codes[:phases.shape[1]], phases, smallest)
         if reserve:
             report["reserve_pruned"] = int(extra_closed)
+        if reserve or (profile and column_cuts and minima):
             report["column_pruned"] = int(by_cut)
+        if minima:
+            # Adaptive lane search collects its own history. Only the
+            # fixed-prefix loop defers the per-level device reads here.
+            for entry, value in zip(history, torch.stack(minima).tolist(), strict=True):
+                entry["min_lb"] = value
         report.update(reason=reason, elapsed_s=monotonic() - start)
         if reason == "closed":
             report["min_pruned_slack"] = float(smallest)
@@ -96,14 +108,18 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
             report["history"] = history
         return reason == "closed", report
 
+    if not start < deadline or max_nodes < 1:
+        report.update(reason="time" if not start < deadline else "nodes", elapsed_s=monotonic() - start)
+        return False, report
     if column_cuts:
         from act.back_end.bab.tight_dual import ColumnCut
         if basis.coeff.dtype != torch.float64:
             raise ValueError("residual cuts require FP64")
         # A row can be proved without making any activation decision.
-        root = Prefix.make(basis, 0)
+        box = FreeBox(basis, 0)
+        root = Prefix.from_box(box)
         by_cut = torch.zeros((), dtype=torch.long, device=phases.device)
-        root_cut = ColumnCut.make(basis, 0)
+        root_cut = ColumnCut.from_box(box)
         initial_value = root_cut.bound(root, phases, warm)[0]
         if reserve and len(basis.columns) > 32 and initial_value - threshold <= guard:
             # A small set keeps more free coordinates available for cost
@@ -177,21 +193,22 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
         by_cut += report["lane_pruned"]
         return done("closed" if reason == "closed" else "lane_" + reason)
     template = None
+    signs = torch.arange(2, device=phases.device).bool().view(2, 1, 1)
     for depth in range(max(1, start_depth), len(basis.columns)+1):
         if monotonic() >= deadline:
             return done("time")
         from_table = depth == start_depth
         if report["nodes"] + (1 if from_table else 2) * len(phases) > max_nodes:
             return done("nodes")
-        problem = Prefix.make(basis, depth)
         if from_table:
             children, padded = phases, warm
         else:
-            children = torch.cat((phases, phases))
-            on = torch.arange(len(children), device=phases.device) >= len(phases)
-            children = torch.cat((children, on[:, None]), dim=1)
-            padded = torch.nn.functional.pad(warm, (0, 1)).repeat(2, 1)
-            padded[:, -1] = initial[depth-1, on.long()]
+            # Both children inherit exactly the same parent order. Form
+            # the two signs and their initial multipliers in one copy each.
+            branches = signs.expand(-1, len(phases), -1)
+            prices = initial[depth-1].view(2, 1, 1).expand_as(branches)
+            children = torch.cat((phases.expand(2, -1, -1), branches), 2).flatten(0, 1)
+            padded = torch.cat((warm.expand(2, -1, -1), prices), 2).flatten(0, 1)
         # ReserveTemplate orders the remaining residuals by split index.
         # Discard exactly the price for the new split and mirror the
         # parent permutation used by both projection filters below.
@@ -236,7 +253,9 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
                     or len(children) >= 48 or (depth >= 20 and depth % 8 == 0)))
         cheap = reprice and replay
         count = 160 if cheap else cut_count
-        cut = ColumnCut.make(basis, depth, count) if column_cuts else None
+        box = FreeBox(basis, depth)
+        problem = Prefix.from_box(box)
+        cut = ColumnCut.from_box(box, count) if column_cuts else None
         wide = None
         if reprice:
             if template is None:
@@ -303,17 +322,18 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
             scores.append(v)
             duals.append(w)
             report["nodes"] += len(v)
-        values = torch.cat(scores)
+        values = scores[0] if len(scores) == 1 else torch.cat(scores)
         # Keep ACT's strict safety margin even for the FP64 basis.
         band = torch.maximum(guard, certification_tolerance(values.to(threshold)))
         closed = values.isfinite() & (values - threshold > band)
         smallest = torch.minimum(smallest, (values - threshold).masked_fill(~closed, torch.inf).amin())
+        if profile:
+            history.append(dict(depth=depth))
+            minima.append(values.min())
         open_rows = torch.where(~closed)[0]
         report.update(depth=depth, peak=max(report["peak"], len(open_rows)), frontier=len(open_rows))
         if profile:
-            history.append(dict(depth=depth, open=len(open_rows), min_lb=float(values.min())))
-            if column_cuts:
-                report["column_pruned"] = int(by_cut)
+            history[-1]["open"] = len(open_rows)
         if not len(open_rows):
             return done("closed" if monotonic() < deadline else "time")
         if len(open_rows) > frontier_cap:
@@ -323,18 +343,23 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
         phases = children.index_select(0, open_rows)
         if projection is not None:
             packed = packed.index_select(0, open_rows)
-        warm = torch.cat(duals).index_select(0, open_rows)
+        dual = duals[0] if len(duals) == 1 else torch.cat(duals)
+        warm = dual.index_select(0, open_rows)
     return done("depth")
 
 
 @torch.no_grad()
-def prepare_root(net, bounds, presolve, deadline, *, max_refine_width=None):
+def prepare_root(net, bounds, presolve, deadline, *, max_refine_width=None, replay=None):
     """Return the copied network, unconditional proof root and each original row's lower bound.
 
     An unavailable proof raises ValueError, TimeoutError or torch.OutOfMemoryError.
     """
     try:
-        local, root = _double_root(net, bounds, deadline=deadline, max_refine_width=max_refine_width)
+        if replay is None:
+            local, root = _double_root(net, bounds, deadline=deadline, max_refine_width=max_refine_width)
+        else:
+            local, root = replay.net, replay
+            root.check_scope(net, local, bounds)
         if not _valid_root(local, root.order, root.boxes, presolve.c_rows[0].double(), {}):
             raise ValueError("invalid replayed root")
         lower = root.lower_bounds(presolve, deadline)
@@ -376,6 +401,10 @@ def prove_rows(net, bounds, presolve, keep, deadline, max_nodes, profile, candid
             return keep, [dict(reason="time", build_s=monotonic() - replay_start)]
         except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
             return keep, [dict(reason="unsupported", build_s=monotonic() - replay_start)]
+        # Share equations only during this fixed-slope pass. Each rival
+        # still constructs its own objective and owns its own search state.
+        fixed_rows = (FixedPreactivations(root) if len(keep) > 1 and not presolve.alpha_state
+                      and not expand else None)
         for row in keep.tolist():
             if monotonic() >= deadline or max_nodes < 2:
                 break
@@ -404,7 +433,8 @@ def prove_rows(net, bounds, presolve, keep, deadline, max_nodes, profile, candid
                         reports.append(dict(row=row, build_s=small_build, **screening))
                         break
                     start += screening["elapsed_s"]
-            basis = build_basis(local, root, presolve.c_rows[row].double(), alpha, limit=candidates)
+            basis = build_basis(local, root, presolve.c_rows[row].double(), alpha, limit=candidates,
+                                fixed_rows=fixed_rows)
             if basis is None:
                 reports.append(dict(row=row, reason="unsupported"))
                 break
@@ -468,6 +498,12 @@ def prove_rows(net, bounds, presolve, keep, deadline, max_nodes, profile, candid
                 proved.add(row)
     except torch.OutOfMemoryError:
         reports.append(dict(reason="oom"))
+    except TimeoutError:
+        reports.append(dict(reason="time"))
+    except (ArithmeticError, ValueError) as exc:
+        # The cut is optional. A rejected replay or layout cannot close its
+        # row or export its partial projection to subsequent branch-and-bound.
+        reports.append(dict(reason="unsupported", detail=str(exc)))
     remaining = keep.new_tensor([i for i in keep.tolist() if i not in proved])
     if banks and monotonic() < deadline:
         row_climb.import_residual(banks, remaining)

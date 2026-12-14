@@ -1,33 +1,23 @@
-"""Consistency check: CLI options <-> YAML keys <-> config.py dataclass fields.
+"""Consistency check: CLI options <-> YAML keys <-> configuration dataclass fields.
 
 Run in CI (``.github/workflows/act.config.yml``) or locally
 (``python -m act.config.check_parity``). Exits non-zero on any drift, so an
 option added to one surface can never be silently missed by the others.
 
-The config.py dataclasses are the single source of truth. One documented
-asymmetry is allowed:
-
-* pipeline ``verification.bab`` is a SPARSE override of ``backend.yaml``
-  (its YAML lists only non-default keys), so there the YAML keys must be a
-  subset of the CLI surface rather than equal to it.
+The pipeline's verification sections override dataclass defaults sparsely.
+The architecture DSL is supplied as generation YAML, not a scalar flag.
+Inspect parser destinations as well as override registries so missing flags
+and destinations that nobody reads are visible in CI.
 """
 from __future__ import annotations
 
 import sys
 from dataclasses import fields
-from pathlib import Path
-from typing import Any
-
-import yaml
+from act.config.config import _load_yaml
 
 
 def _field_names(dataclass_type) -> set[str]:
     return {field.name for field in fields(dataclass_type)}
-
-
-def _load_yaml(path: Path) -> dict[str, Any]:
-    with open(path) as handle:
-        return yaml.safe_load(handle) or {}
 
 
 def _fmt(names: set[str]) -> str:
@@ -50,10 +40,12 @@ class ParityReport:
 
 
 def check_backend(report: ParityReport) -> None:
+    from act.config.backend_cli import _build_parser
     from act.config.config import _BACKEND_YAML, _NETGEN_YAML, BaBConfig
-    from act.config.backend_cli import (
+    from act.config.backend_flags import (
         _BACKEND_OVERRIDE_SPEC,
         _BACKEND_SUBCONFIG_PREFIX,
+        _FILE_ONLY_OVERRIDES,
         _backend_override_keys_from_dataclasses,
     )
 
@@ -82,18 +74,28 @@ def check_backend(report: ParityReport) -> None:
             yaml_keys.add(f"gen_{key}")
 
     print("[backend]")
+    actual = {action.dest for action in _build_parser()._actions}
+    missing = {attr for key, attr, *_ in _BACKEND_OVERRIDE_SPEC
+               if key not in _FILE_ONLY_OVERRIDES and attr not in actual}
+    report.require("scalar override destinations exist on the backend parser", not missing, _fmt(missing))
     report.require("CLI options are backed by a dataclass field",
                    cli_options <= dataclass_fields, _fmt(cli_options - dataclass_fields))
-    report.require("every dataclass field is CLI-exposed",
+    report.require("every dataclass field supports an override",
                    dataclass_fields <= cli_options, _fmt(dataclass_fields - cli_options))
     report.require("YAML keys are backed by a dataclass field",
                    yaml_keys <= dataclass_fields, _fmt(yaml_keys - dataclass_fields))
-    report.require("CLI and YAML are 1-to-1",
+    report.require("override keys and YAML are 1-to-1",
                    cli_options == yaml_keys,
                    f"cli-only={_fmt(cli_options - yaml_keys)} yaml-only={_fmt(yaml_keys - cli_options)}")
 
     print("[backend.bab_presets]")
-    bab_yaml_keys = set((backend_yaml.get("bab") or {}).keys()) - {"enabled"}
+    bab_yaml = backend_yaml.get("bab") or {}
+    bab_yaml_keys = set(bab_yaml) - {"enabled"}
+    # Depth and node budgets are profile-specific. The uncapped memory
+    # settings must agree between the general backend and direct API.
+    drift = {name for name in ("frontier_mem_safety", "auto_batch_floor", "auto_batch_cap", "auto_batch_safety")
+             if bab_yaml.get(name) != getattr(BaBConfig, name)}
+    report.require("uncapped CUDA memory defaults agree", not drift, _fmt(drift))
     for preset_name, preset in (backend_document.get("bab_presets") or {}).items():
         preset_keys = set(preset or {})
         report.require(
@@ -120,7 +122,9 @@ def check_pipeline(report: ParityReport) -> None:
     from act.config.config import _PIPELINE_YAML, BaBConfig, DualConfig, ValidationConfig
     from act.pipeline.fuzzing.actfuzzer import FuzzingConfig
     from act.config.pipeline_cli import (
-        _FUZZ_OVERRIDE_SPEC, _PIPELINE_BAB_OVERRIDE_FIELDS, _PIPELINE_DUAL_OVERRIDE_FIELDS, _PIPELINE_VAL_ATTR_MAP,
+        _build_parser, _FUZZ_OVERRIDE_SPEC, _PIPELINE_BAB_ATTR_MAP,
+        _PIPELINE_BAB_OVERRIDE_FIELDS, _PIPELINE_DUAL_ATTR_MAP, _PIPELINE_DUAL_OVERRIDE_FIELDS,
+        _PIPELINE_VAL_ATTR_MAP,
     )
     pipeline_yaml = _load_yaml(_PIPELINE_YAML)
 
@@ -128,6 +132,10 @@ def check_pipeline(report: ParityReport) -> None:
     fuzz_cli = {key for key, *_ in _FUZZ_OVERRIDE_SPEC}
     fuzz_yaml = set((pipeline_yaml.get("fuzzing") or {}).keys())
     print("[pipeline.fuzzing]")
+    actions = _build_parser()._actions
+    destinations = {flag: action.dest for action in actions for flag in action.option_strings}
+    errors = {flag for _, flag, attr, _ in _FUZZ_OVERRIDE_SPEC if destinations.get(flag) != attr}
+    report.require("fuzzing flags populate their declared destinations", not errors, _fmt(errors))
     report.require("CLI options are backed by a dataclass field",
                    fuzz_cli <= fuzz_fields, _fmt(fuzz_cli - fuzz_fields))
     report.require("YAML keys are backed by a dataclass field",
@@ -140,6 +148,8 @@ def check_pipeline(report: ParityReport) -> None:
     val_cli = set(_PIPELINE_VAL_ATTR_MAP)
     val_yaml = set((pipeline_yaml.get("validation") or {}).keys())
     print("[pipeline.validation]")
+    missing = set(_PIPELINE_VAL_ATTR_MAP.values()) - set(destinations.values())
+    report.require("validation destinations exist on the pipeline parser", not missing, _fmt(missing))
     report.require("CLI options are backed by a dataclass field",
                    val_cli <= val_fields, _fmt(val_cli - val_fields))
     report.require("YAML keys are backed by a dataclass field",
@@ -152,7 +162,9 @@ def check_pipeline(report: ParityReport) -> None:
     bab_cli = set(_PIPELINE_BAB_OVERRIDE_FIELDS)
     verification_yaml = pipeline_yaml.get("verification") or {}
     bab_yaml = set((verification_yaml.get("bab") or {}).keys())
-    print("[pipeline.verification.bab]  (sparse override of backend.yaml)")
+    print("[pipeline.verification.bab]  (sparse overrides)")
+    missing = set(_PIPELINE_BAB_ATTR_MAP.values()) - set(destinations.values())
+    report.require("BaB destinations exist on the pipeline parser", not missing, _fmt(missing))
     report.require("CLI options are backed by a dataclass field",
                    bab_cli <= bab_fields, _fmt(bab_cli - bab_fields))
     report.require("YAML keys are backed by a dataclass field",
@@ -163,7 +175,9 @@ def check_pipeline(report: ParityReport) -> None:
     dual_fields = _field_names(DualConfig)
     dual_cli = set(_PIPELINE_DUAL_OVERRIDE_FIELDS)
     dual_yaml = set((verification_yaml.get("dual") or {}).keys())
-    print("[pipeline.verification.dual]  (sparse override of backend.yaml)")
+    print("[pipeline.verification.dual]  (sparse overrides)")
+    missing = set(_PIPELINE_DUAL_ATTR_MAP.values()) - set(destinations.values())
+    report.require("dual destinations exist on the pipeline parser", not missing, _fmt(missing))
     report.require("CLI options are backed by a dataclass field",
                    dual_cli <= dual_fields, _fmt(dual_cli - dual_fields))
     report.require("YAML keys are backed by a dataclass field",
@@ -207,7 +221,7 @@ def main() -> int:
         for failure in report.failures:
             print(f"  - {failure}")
         print("\nAdd the option in all three places: the CLI (act/config/*_cli.py), the "
-              "YAML (act/config/*_config.yaml), and the dataclass (act/config/config.py).")
+              "YAML (act/config/*.yaml), and the dataclass under act/config/.")
         return 1
     print("CONFIG PARITY: OK - CLI options, YAML keys, and dataclass fields are in sync.")
     return 0

@@ -23,13 +23,60 @@ from act.front_end.specs import InKind
 from act.pipeline.verification.act2torch import ActGraphModule
 from act.util.counterexample import get_concrete_model, validate_counterexamples
 
-
 # In particular, no MaxPool or products of variable operands.
 _AFFINE_RELU = frozenset("""
     INPUT INPUT_SPEC ASSERT DENSE CONV1D CONV2D CONV3D CONVTRANSPOSE2D
     BN SCALE BIAS CONSTANT RELU ADD SUB AVGPOOL1D AVGPOOL2D AVGPOOL3D
     ADAPTIVEAVGPOOL2D RESHAPE FLATTEN TRANSPOSE CONCAT
 """.split())
+
+
+def box_vertices(lo: torch.Tensor, hi: torch.Tensor, *, limit: int = 64) -> torch.Tensor | None:
+    """Enumerate the distinct extrema of linear objectives over a small input box.
+
+    A nonlinear network can attain a more extreme value in the interior.
+    A miss therefore supplies no lower bound or pruning information.
+    """
+    if lo.ndim != 1 or lo.shape != hi.shape or not bool((lo <= hi).all()):
+        raise ValueError("expected a nonempty flat input box")
+    free = torch.where(lo != hi)[0]
+    if (1 << len(free)) > limit:
+        return None
+    rows = torch.arange(1 << len(free), device=lo.device)
+    bits = torch.arange(len(free), device=lo.device)
+    high = ((rows[:, None] >> bits) & 1).bool()
+    result = lo.expand(len(rows), -1).clone()
+    result[:, free] = torch.where(high, hi[free], lo[free])
+    return result
+
+
+@torch.no_grad()
+def affine_piece_vertices(model, bounds: Bounds, vertices: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Minimize the local affine objective over nested sets of box vertices.
+
+    On a fixed ReLU piece, changing at most k coordinates is a linear
+    selection problem. Take the k largest decreases. A new vertex may leave
+    that piece, so it is only a proposal for the original concrete checker.
+    """
+    lo, hi = bounds.lb, bounds.ub
+    x = vertices.to(lo).reshape(-1, *lo.shape[1:])
+    # The root emits every objective in the same order at each trial.
+    with torch.enable_grad():
+        x = x.detach().requires_grad_(True)
+        output = model(x).flatten(1)
+        scores = (output.view(-1, len(rows), output.size(1)) * rows.to(output)).sum(2).flatten()
+        selected = scores.detach().topk(min(2, len(scores)), largest=False).indices
+        coeff, = torch.autograd.grad(scores.index_select(0, selected).sum(), x)
+    coeff = coeff.index_select(0, selected).flatten(1)
+    current = x.index_select(0, selected).flatten(1)
+    vertex = torch.where(coeff > 0., lo.flatten(1), hi.flatten(1))
+    gains = coeff * (current - vertex)
+    width = gains.size(1)
+    order = gains.argsort(1, descending=True)
+    ranks = torch.empty_like(order).scatter_(1, order, torch.arange(width, device=x.device).expand_as(order))
+    sizes = 1 << torch.arange(0, width.bit_length(), 2, device=x.device)
+    partial = torch.where(ranks < sizes[:, None, None], vertex, current)
+    return torch.cat((vertex, partial.flatten(0, 1)))
 
 
 def supports_recovery(net: Net, input_shape: tuple[int, ...]) -> bool:

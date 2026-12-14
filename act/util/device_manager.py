@@ -17,6 +17,20 @@ _DEFAULT_DEVICE: Optional[torch.device] = None
 _THREAD_STATE = threading.local()
 
 
+def require_gradual_underflow() -> None:
+    """Require that the calling thread preserves tiny coefficients and bounds.
+
+    Test arithmetic at runtime. Both flush-to-zero and denormals-are-zero
+    can destroy a stored coefficient before it is widened to binary64.
+    """
+    import numpy as np
+
+    for kind in (np.float32, np.float64):
+        tiny = np.array(np.finfo(kind).tiny, dtype=kind)
+        if not (tiny * kind(.5) * kind(2) == tiny):
+            raise ArithmeticError("gradual underflow unavailable")
+
+
 def _apply_precision_policy() -> str:
     """Keep float32 matmul and convolution at full float32 precision.
 
@@ -72,7 +86,7 @@ def initialize_device(device: str, dtype: str) -> None:
     # Handle gpu/cuda aliasing
     if device == 'gpu':
         device = 'cuda'
-        print(f"🔄 Device alias: 'gpu' → 'cuda'")
+        print("🔄 Device alias: 'gpu' → 'cuda'")
         
     # Determine target device. CLI defaults already select an available device,
     # so an unavailable explicit request is a configuration error.

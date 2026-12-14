@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 
+from act.front_end.vnnlib_loader.dense_chain import gemm_relu_chain
 from act.back_end.solver.scalar_range import excludes, hinge_range
 from vnncomp.witness_check import original_property
 from vnncomp.run_evidence import attempt
@@ -34,43 +35,11 @@ def _dyadic(values):
     return np.asarray(words, dtype=object).reshape(values.shape), scale
 
 
-def _chain(model):
-    """Validate a sequential affine/ReLU graph with a signed clipping head."""
-    import onnx
-    onnx.checker.check_model(model)
-    graph = model.graph
-    _check([(o.domain, o.version) for o in model.opset_import] == [("", 9)])
-    _check(not model.functions and not graph.sparse_initializer)
-    _check(len(graph.input) == len(graph.output) == 1 and 3 <= len(graph.node) <= 40)
-    for tensor, width in ((graph.input[0], 2), (graph.output[0], 1)):
-        spec = tensor.type.tensor_type
-        _check(spec.elem_type == onnx.TensorProto.FLOAT)
-        _check([d.dim_value for d in spec.shape.dim] == [1, width])
-
-    params = {}
-    for tensor in graph.initializer:
-        _check(tensor.data_type == onnx.TensorProto.FLOAT and not tensor.external_data)
-        _check(tensor.name != graph.input[0].name)
-        params[tensor.name] = onnx.numpy_helper.to_array(tensor)
-    width, tip = 2, graph.input[0].name
-    chain = []
-    for node in graph.node:
-        _check(not node.domain and len(node.input) >= 1 and node.input[0] == tip)
-        _check(len(node.output) == 1)
-        tip = node.output[0]
-        if node.op_type == "Relu":
-            _check(len(node.input) == 1 and not node.attribute)
-            chain.append(None)
-            continue
-        _check(node.op_type == "Gemm" and len(node.input) == 3)
-        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-        _check(attrs == {"alpha": 1., "beta": 1., "transB": 1})
-        weight, bias = (params[k] for k in node.input[1:])
-        _check(bias.ndim == 1 and 0 < bias.size <= 256 and weight.shape == (bias.size, width))
-        width = bias.size
-        chain.append((weight, bias))
-    _check(width == 1 and tip == graph.output[0].name and chain[-2] is None)
-    _check(chain[-3] is not None and chain[-1] is not None)
+def _clipped_chain(inputs, chain):
+    """Check the signed clipping identity required by the region solver."""
+    _check(inputs == 2 and 3 <= len(chain) <= 40)
+    _check(all(step is None or len(step[1]) <= 256 for step in chain))
+    _check(chain[-3] is not None and chain[-2] is None and chain[-1] is not None)
     weight, bias = chain[-3]
     _check(weight.tolist() == [[1.], [-1.], [1.], [-1.]])
     _check(bias.tolist() == [0., 0., -1., -1.])
@@ -109,41 +78,49 @@ def _cruise_excluded(assertions, box, output):
     return vmin >= 5 or 200*xmin + 200 >= max((vmin-20)**2, (min(5, vmax)-20)**2)
 
 
+def _scalar_head(model):
+    """Bound a scalar Gemm/ReLU/Gemm suffix over every possible prefix value."""
+    inputs, chain = gemm_relu_chain(model)
+    if len(chain) < 3 or chain[-3] is None or chain[-2] is not None or chain[-1] is None:
+        raise ValueError("expected a scalar hinge head")
+    first, shifts = chain[-3]
+    last, bias = chain[-1]
+    if first.shape[1] != 1 or len(shifts) > 256 or len(bias) != 1:
+        raise ValueError("not a scalar hinge")
+    return inputs, hinge_range(first[:, 0], shifts, last[0], bias[0]), chain
+
+
 def prove_scalar(onnx_path, spec_path, deadline):
     """Check the real graph. No sampled input participates in the proof."""
+    import onnx
+    from google.protobuf.message import DecodeError
     try:
-        raw = Path(onnx_path).read_bytes()
-        if sha256(raw).hexdigest() != _MODEL:
+        if not time.monotonic() < deadline or Path(onnx_path).stat().st_size > 16 * 1024**2:
             return False
-        import onnx
+        raw = Path(onnx_path).read_bytes()
         model = onnx.load_model_from_string(raw)
-        graph = model.graph
-        # The pinned suffix is scalar Gemm -> ReLU -> scalar Gemm, both
-        # with transB=1 and unit alpha and beta. The prefix is unrestricted.
-        data = {t.name: onnx.numpy_helper.to_array(t).flatten().tolist() for t in graph.initializer}
-        positive, final = graph.node[-3], graph.node[-1]
-        output = hinge_range(data[positive.input[1]], data[positive.input[2]],
-                             data[final.input[1]], data[final.input[2]][0])
-        prop = original_property(Path(spec_path).read_text(), ("X", "real", (1, 2)), ("Y", "real", (1, 1)))
+        width, output, chain = _scalar_head(model)
+        prop = original_property(Path(spec_path).read_text(), ("X", "real", (1, width)), ("Y", "real", (1, 1)))
         box = [(Fraction(a), Fraction(b)) for a, b in zip(prop.lb, prop.ub, strict=True)]
-        attempt("prove_scalar", "recognition", "recognized", "fixed scalar clipping head")
+        attempt("prove_scalar", "recognition", "recognized", "bounded scalar hinge head")
         complete = excludes(prop.assertions, box, output)
         if complete:
             attempt("prove_scalar", "coverage", "complete", "scalar range")
-        else:
+        elif width == 2:
             complete = _cruise_excluded(prop.assertions, box, output)
             if complete:
                 attempt("prove_scalar", "coverage", "complete", "braking polynomial exclusion")
-        if not complete and _braking_formula(prop.assertions):
+        if not complete and sha256(raw).hexdigest() == _MODEL and _braking_formula(prop.assertions):
             from act.back_end.solver.plane_regions import prove_regions
             bounds = (*box[0], *box[1])
-            cells = prove_regions(_chain(model), bounds, deadline)
+            cells = prove_regions(_clipped_chain(width, chain), bounds, deadline)
             log.info("[scalar] certified affine regions=%d", cells)
             complete = cells > 0
             attempt("prove_scalar", "coverage", "complete" if complete else "incomplete", "affine regions")
         log.info("[scalar] range=%s excluded=%s", output, complete)
         return complete and time.monotonic() < deadline
-    except (ArithmeticError, KeyError, IndexError, ValueError, TypeError, OSError, RecursionError) as exc:
+    except (ArithmeticError, KeyError, IndexError, ValueError, TypeError, OSError, RecursionError,
+            DecodeError, onnx.checker.ValidationError) as exc:
         attempt("prove_scalar", "adapter", "failed", type(exc).__name__)
         log.info("[scalar] unavailable (%s)", exc)
         return False
@@ -152,18 +129,16 @@ def prove_scalar(onnx_path, spec_path, deadline):
 def _exact_output(raw, values):
     """Evaluate the pinned Gemm/ReLU chain exactly on the stored input."""
     import onnx
-    graph = onnx.load_model_from_string(raw).graph
-    data = {t.name: onnx.numpy_helper.to_array(t).tolist() for t in graph.initializer}
+    width, steps = gemm_relu_chain(onnx.load_model_from_string(raw))
     state = list(map(Fraction, values))
-    for node in graph.node:
-        if node.op_type == "Relu":
+    _check(len(state) == width)
+    for step in steps:
+        if step is None:
             state = [max(Fraction(), value) for value in state]
-        elif node.op_type == "Gemm":
-            w, b = (data[key] for key in node.input[1:])
+        else:
+            w, b = step
             state = [sum((Fraction(a)*x for a, x in zip(row, state, strict=True)), Fraction(offset))
                      for row, offset in zip(w, b, strict=True)]
-        else:
-            raise ValueError("unexpected scalar operation")
     out, = state
     return out
 
@@ -178,12 +153,20 @@ def check_scalar_witness(onnx_path, prop, x):
     values = x.detach().cpu().flatten().tolist()
     result = _exact_output(raw, values)
     ok = _satisfies(prop.assertions, values, [result])
-    attempt("check_scalar_witness", "replay", "passed" if ok else "failed", "exact scalar evaluation")
+    attempt("check_scalar_witness", "witness_check", "passed" if ok else "failed", "exact scalar evaluation")
     log.info("[scalar] exact real output %.15g valid=%s", float(result), ok)
     return ok
 
 
 def braking_candidate(onnx_path, spec_path, deadline):
+    try:
+        return _braking_candidate(onnx_path, spec_path, deadline)
+    except (ArithmeticError, ValueError, KeyError, OSError) as exc:
+        attempt("braking_candidate", "adapter", "failed", type(exc).__name__)
+        return None
+
+
+def _braking_candidate(onnx_path, spec_path, deadline):
     """Solve the active quadratic input constraint at dyadic velocities.
 
     On delta=0 the braking inequality is violated for small negative

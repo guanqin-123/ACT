@@ -1,6 +1,6 @@
 """Input partition proof for controller minus linear predictor objectives.
 
-Each hidden affine form retains four normalized input coefficients. Independent
+Each hidden affine form retains one coefficient per input coordinate. Independent
 remainder intervals cover discarded ReLU errors. A separate backward pass scores
 each signed output and bounds its full residual against the linear predictor.
 """
@@ -49,7 +49,7 @@ def _upper(net, lo, hi, thresholds):
 
     a = head.expand(batch, -1, -1)
     d = -thresholds.expand(batch, -1)
-    sensitivity = lo.new_zeros((batch, 2, 4))
+    sensitivity = lo.new_zeros((batch, len(head), lo.shape[1]))
     for i in reversed(range(len(weights))):
         prev = hidden[i - 1][3].clamp_min(0.) if i else torch.maximum(lo.abs(), hi.abs())
         # Charge the error in A @ W against the preceding activation
@@ -76,24 +76,34 @@ def _upper(net, lo, hi, thresholds):
     d = d + (a * center[:, None] + width).sum(-1) + pad
     upper, worst = d.max(dim=1)
     scores = width + 8 * sensitivity
-    dim = scores.gather(1, worst[:, None, None].expand(-1, 1, 4)).squeeze(1).argmax(1)
+    dim = scores.gather(1, worst[:, None, None].expand(-1, 1, lo.shape[1])).squeeze(1).argmax(1)
     return upper, dim
 
 
 @torch.no_grad()
 def cover_predictor(net, lo, hi, limits, deadline):
     """Check every closed subbox. Splitting heuristics have no proof role."""
+    if not time.monotonic() < deadline:
+        return False
     thresholds = net[3].new_tensor(limits)
     boxes = thresholds.new_tensor([[lo, hi]])
-    return _cover(boxes, lambda l, h: _upper(net, l, h, thresholds), deadline,
-                  batch=4096 if boxes.is_cuda else 512)
+    # Each pending hidden layer retains a dense input Jacobian. Keep their
+    # combined working set bounded even for long, wide controller chains.
+    inputs = boxes.shape[-1]
+    symbols = (inputs + 1) * (inputs + sum(w.shape[1] for w in (net[0] or ())))
+    batch = min(4096 if boxes.is_cuda else 512, max(1, (128 << 20) // (8 * symbols)))
+    return _cover(boxes, lambda l, h: _upper(net, l, h, thresholds), deadline, batch=batch)
 
 
 def _cover(boxes, support, deadline, *, batch):
     dims = torch.arange(boxes.shape[-1], device=boxes.device)
     visited = 0
+    # Accumulated children coexist with their concatenation. Refuse a wave
+    # that cannot retain its entire cover within the frontier budget.
+    max_frontier = (256 << 20) // (2 * len(dims) * boxes.element_size())
     for depth in range(64):
         children = []
+        next_count = 0
         for block in boxes.split(batch):
             visited += len(block)
             if visited > 2_000_000 or time.monotonic() >= deadline:
@@ -103,6 +113,9 @@ def _cover(boxes, support, deadline, *, batch):
             unresolved = ~(torch.isfinite(bound) & (bound < 0))
             pending = block[unresolved]
             if len(pending):
+                next_count += 2 * len(pending)
+                if next_count > max_frontier:
+                    return False
                 left, right = pending.unbind(dim=1)
                 midpoint = (left + right) * .5
                 selected = split[unresolved, None] == dims[None, :]

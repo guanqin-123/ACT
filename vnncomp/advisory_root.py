@@ -1,32 +1,24 @@
-"""Read conjunctive output comparisons for an ACAS-style dense network."""
+"""Read conjunctive output comparisons for a centered dense ReLU network."""
 import logging
-import math
 from pathlib import Path
 from time import monotonic
 
-import numpy as np
-
 from act.back_end.solver.advisory_cover import certify_advisory
-from act.front_end.vnnlib_loader.paired import read_dense_network
+from act.front_end.vnnlib_loader.paired import declared_widths, read_dense_network
+from vnncomp.box_formula import input_box
 from vnncomp.witness_check import original_property
 from vnncomp.run_evidence import attempt
 
 log = logging.getLogger(__name__)
 
 
-def _query(path):
-    prop = original_property(Path(path).read_text(), ("X", "float32", (1,1,1,5)),
-                             ("Y", "float32", (1,5)))
-    def endpoint(value, sign):
-        x = float(value)
-        if not math.isfinite(x) or abs(x) > 10000:
-            raise ValueError("invalid input bound")
-        outer = min if sign < 0 else max
-        return outer(math.nextafter(x, sign), float(np.float32(x)))
-
-    lower = tuple(endpoint(x, -math.inf) for x in prop.lb)
-    upper = tuple(endpoint(x, math.inf) for x in prop.ub)
-    outputs = {f"Y_{i}": i for i in range(5)}
+def _query(path, network=None):
+    text = Path(path).read_text()
+    inputs, count = declared_widths(text) if network is None else (network.inputs, network.outputs)
+    prop = original_property(text, ("X", "float32", (1, 1, 1, inputs)),
+                             ("Y", "float32", (1, count)))
+    lower, upper = input_box(prop, limit=10000)
+    outputs = {f"Y_{i}": i for i in range(count)}
     comparisons = []
     for term in prop.assertions:
         if not isinstance(term, tuple) or len(term) != 3:
@@ -36,8 +28,8 @@ def _query(path):
             raise ValueError("expected a pair of output scores")
         i, j = outputs[left], outputs[right]
         comparisons.append((j, i) if op == "<=" else (i, j))
-    if not comparisons or any(a > b for a, b in zip(lower,upper)):
-        raise ValueError("empty comparison or input box")
+    if not comparisons:
+        raise ValueError("missing output comparison")
     return lower, upper, comparisons
 
 
@@ -46,7 +38,7 @@ def prove_advisory(onnx_path, spec_path, device, deadline):
         return False
     try:
         net = read_dense_network(onnx_path)
-        query = _query(spec_path)
+        query = _query(spec_path, net)
         attempt("prove_advisory", "recognition", "recognized", "dense conjunction of score comparisons")
         return certify_advisory(net, *query, device, deadline)
     except Exception as exc:

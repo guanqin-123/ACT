@@ -18,17 +18,31 @@ License: AGPLv3+
 """
 
 import argparse
-from dataclasses import fields, replace
-import json
+from dataclasses import replace
 import logging
-import os
 import sys
 import time
 from pathlib import Path
-from types import UnionType
-from typing import Any, NamedTuple, Union, get_args, get_origin, get_type_hints
+from typing import Any, NamedTuple
 
-from act.config.config import ConfigError, GurobiConfig, TorchLPConfig, VALID_BERT_METHODS, VALID_BOUNDINGS, VALID_ROOT_BOUNDS_REUSE, VALID_SOLVER_TIERS, _BACKEND_SUBCONFIG_PREFIX, _VALID_SOLVERS
+from act.config.config import (
+    ConfigError, GurobiConfig, TorchLPConfig, VALID_BERT_METHODS, generation_overrides,
+    VALID_BOUNDINGS, VALID_ROOT_BOUNDS_REUSE, VALID_SOLVER_TIERS, _VALID_SOLVERS,
+)
+from act.config.backend_flags import (
+    _add_dataclass_config_args,
+    _collect_backend_overrides,
+    _resolve_bab_config,
+    explicit_bab_fields,
+    # Retain the historical import paths used by parity checks and callers.
+    _BACKEND_ALIAS_OVERRIDE_SPEC as _BACKEND_ALIAS_OVERRIDE_SPEC,
+    _BACKEND_OVERRIDE_SPEC as _BACKEND_OVERRIDE_SPEC,
+    _BACKEND_SUBCONFIG_PREFIX as _BACKEND_SUBCONFIG_PREFIX,
+    _backend_override_keys_from_dataclasses as _backend_override_keys_from_dataclasses,
+    _build_backend_override_spec as _build_backend_override_spec,
+    _parse_config_value as _parse_config_value,
+    _strip_optional as _strip_optional,
+)
 from act.front_end.specs import OutKind
 from act.util.cli_utils import add_device_args, initialize_from_args
 from act.util.format_utils import rule
@@ -37,141 +51,6 @@ from act.util.format_utils import rule
 _TF_MODES: tuple[str, ...] = ("interval", "hybridz")
 _SOLVERS: tuple[str, ...] = tuple(sorted(_VALID_SOLVERS))
 logger = logging.getLogger(__name__)
-
-
-def _strip_optional(tp: Any) -> Any:
-    origin = get_origin(tp)
-    if origin in (Union, UnionType):
-        args = [arg for arg in get_args(tp) if arg is not type(None)]
-        if len(args) == 1:
-            return args[0]
-    return tp
-
-
-def _parse_config_value(tp: Any):
-    base = _strip_optional(tp)
-    origin = get_origin(base)
-    if base in (int, float, str):
-        return base
-    if origin in (Union, UnionType) and get_args(base) == (int, str):
-        def _parse_batch_size(raw: str) -> int | str:
-            return "auto" if raw == "auto" else int(raw)
-        return _parse_batch_size
-    if origin is list:
-        def _parse_list(raw: str) -> list[Any]:
-            if raw.strip().startswith("["):
-                value = json.loads(raw)
-                if not isinstance(value, list):
-                    raise argparse.ArgumentTypeError("expected a JSON list")
-                return value
-            return [item for item in raw.split(",") if item]
-        return _parse_list
-    return str
-
-
-def _add_dataclass_config_args(
-    parser: argparse.ArgumentParser,
-    bab_group: argparse._ArgumentGroup | None = None,
-    bab_helps: dict[str, str] | None = None,
-) -> None:
-    """Expose all BackendConfig dataclass fields without hand-maintained drift.
-
-    With ``bab_helps`` (BaBConfig field -> help text, in flag order) only those
-    typed --bab-* flags are added, to ``bab_group``: the pipeline CLI shares
-    its BaB flags this way.
-    """
-    from act.config.config import BackendConfig, BaBConfig, DualConfig, GenerationConfig, GurobiConfig, HybridZConfig, TorchLPConfig
-
-    existing_options = {
-        option
-        for action in parser._actions
-        for option in action.option_strings
-    }
-    # Dests _collect_backend_overrides reads. A key aliased to a differently
-    # spelled explicit flag (bab_enabled -> --bab) is absent,
-    # so a generated flag for it would set a dest nothing ever reads.
-    read_dests = {attr for _, attr, *_ in _BACKEND_OVERRIDE_SPEC}
-
-    def add_group(cls: type[Any], title: str, flag_prefix: str, dest_prefix: str, skip: set[str]) -> None:
-        group = parser.add_argument_group(title) if bab_group is None else bab_group
-        type_hints = get_type_hints(cls)
-        cls_fields = {fld.name: fld for fld in fields(cls)}
-        selected = cls_fields if bab_helps is None else bab_helps
-        for fld in (cls_fields[name] for name in selected):
-            if fld.name in skip:
-                continue
-            flag = f"--{flag_prefix}{fld.name.replace('_', '-')}"
-            dest = f"{dest_prefix}{fld.name}"
-            if dest not in read_dests:
-                continue
-            field_type = type_hints.get(fld.name, fld.type)
-            base = _strip_optional(field_type)
-            help_text = (bab_helps or {}).get(
-                fld.name, f"Override config field {cls.__name__}.{fld.name} (default: from config.yaml)"
-            )
-            if flag in existing_options:
-                no_flag = f"--no-{flag[2:]}"
-                if base is bool and no_flag not in existing_options:
-                    group.add_argument(
-                        no_flag,
-                        action="store_false",
-                        default=None,
-                        dest=dest,
-                        help=help_text,
-                    )
-                    existing_options.add(no_flag)
-                continue
-            if base is bool:
-                group.add_argument(
-                    flag,
-                    action=argparse.BooleanOptionalAction,
-                    default=None,
-                    dest=dest,
-                    help=help_text,
-                )
-                existing_options.add(flag)
-                existing_options.add(f"--no-{flag[2:]}")
-            else:
-                group.add_argument(
-                    flag,
-                    type=_parse_config_value(field_type),
-                    default=None,
-                    dest=dest,
-                    help=help_text,
-                )
-                existing_options.add(flag)
-
-    if bab_helps is not None:
-        add_group(BaBConfig, "", "bab-", "bab_", set())
-        return
-    add_group(
-        BackendConfig,
-        "Backend Config Overrides (generated)",
-        "",
-        "",
-        {"bab", "generation", "hybridz", "gurobi", "torchlp", "dual"},
-    )
-    add_group(BaBConfig, "BaB Config Overrides (generated)", "bab-", "bab_", set())
-    add_group(DualConfig, "Dual Config Overrides (generated)", "dual-", "dual_", set())
-    add_group(GenerationConfig, "Generation Config Overrides (generated)", "gen-", "gen_", {"net_factory"})
-    add_group(HybridZConfig, "HybridZ Config Overrides (generated)", "hz-", "hybridz_", set())
-    add_group(GurobiConfig, "Gurobi Config Overrides (generated)", "gurobi-", "gurobi_", set())
-    add_group(TorchLPConfig, "TorchLP Config Overrides (generated)", "torchlp-", "torchlp_", set())
-
-
-def _backend_override_keys_from_dataclasses() -> set[str]:
-    from act.config.config import BackendConfig
-
-    hints = get_type_hints(BackendConfig)
-    keys: set[str] = set()
-    for fld in fields(BackendConfig):
-        prefix = _BACKEND_SUBCONFIG_PREFIX.get(fld.name)
-        if prefix is None:
-            keys.add(fld.name)
-        else:
-            sub_type = _strip_optional(hints.get(fld.name, fld.type))
-            keys.update(f"{prefix}{sub.name}" for sub in fields(sub_type))
-    return keys
 
 
 class _SkipUnsupported(NamedTuple):
@@ -211,45 +90,6 @@ def _make_solver(
     return TorchLPSolver(config=torchlp_config)
 
 
-def explicit_bab_fields(args: argparse.Namespace) -> set[str]:
-    """BaB fields the user pinned on the command line.
-
-    Every BaB override flag parses with ``default=None``, so a non-None value is
-    proof the user typed it. A named preset must yield on exactly those fields.
-    """
-    from act.config.config import BaBConfig
-
-    bab_fields = {fld.name for fld in fields(BaBConfig)}
-    destinations = {
-        key[4:]: attr
-        for key, attr, *_ in _BACKEND_OVERRIDE_SPEC
-        if key.startswith("bab_") and key[4:] in bab_fields
-    }
-    return {
-        field_name
-        for field_name, destination in destinations.items()
-        if getattr(args, destination, None) is not None
-    }
-
-
-def _resolve_bab_config(
-    backend_cfg: Any,
-    pinned_fields: set[str],
-    *,
-    is_dual: bool,
-) -> Any:
-    """Apply the selected BaB preset below explicit CLI overrides."""
-    preset_name = backend_cfg.bab_preset or ("dual" if is_dual else None)
-    if preset_name is None:
-        return backend_cfg.bab
-    preset_values = {
-        field_name: value
-        for field_name, value in backend_cfg.bab_preset_values(preset_name).items()
-        if field_name not in pinned_fields
-    }
-    return replace(backend_cfg.bab, **preset_values) if preset_values else backend_cfg.bab
-
-
 def _verify_net(
     net: Any,
     backend_cfg,
@@ -284,8 +124,8 @@ def _verify_net(
               Its budget is capped by milp_timeout and the same shared
               deadline; BaB receives only the remaining time.
     Tier 3 — BaB (verify_bab_batched): runs on remaining UNKNOWN lanes when
-              backend_cfg.bab_enabled is True AND active TF propagates LP
-              constraints. bab_max_batch_size=1 disables K-batching.
+              backend_cfg.bab_enabled is True, except under HybridZ.
+              bab_max_batch_size=1 disables K-batching.
     """
     from act.util.counterexample import clear_violation_check_module_cache
     from act.back_end.transfer_functions import (
@@ -366,9 +206,9 @@ def _verify_net(
         try:
             lp_results = verify_lp_batched(
                 net,
-            solver_factory=lambda: _make_solver(
-                backend_cfg.solver, backend_cfg.torchlp, backend_cfg.gurobi
-            ),
+                solver_factory=lambda: _make_solver(
+                    backend_cfg.solver, backend_cfg.torchlp, backend_cfg.gurobi
+                ),
                 timelimit=remaining,
             )
             results = [
@@ -590,7 +430,7 @@ def run_query_verification(args, backend_cfg):
 def run_network_factory(args, backend_cfg):
     """Generate example networks using TF-aware NetFactory."""
     print(f"\n{rule()}")
-    print(f"ACT NETWORK FACTORY")
+    print("ACT NETWORK FACTORY")
     print(f"{rule()}\n")
 
     from act.back_end.net_factory import NetFactory
@@ -603,8 +443,10 @@ def run_network_factory(args, backend_cfg):
     print(f"Instances: {gen.num_instances}, Seed: {gen.base_seed}")
     print()
 
+    common = dict(gen.net_factory["common"], coverage_mode=gen.coverage_mode,
+                  coverage_max_attempts=gen.coverage_max_attempts, coverage_report=gen.coverage_report)
     factory = NetFactory(
-        config=gen.net_factory,
+        config=dict(gen.net_factory, common=common),
         output_dir=gen.output_dir,
         base_seed=gen.base_seed,
         num_instances=gen.num_instances,
@@ -615,7 +457,7 @@ def run_network_factory(args, backend_cfg):
     )
     factory.generate()
     print(f"\n{rule()}")
-    print(f"✓ Network generation complete")
+    print("✓ Network generation complete")
     print(f"{rule()}\n")
 
     return 0
@@ -624,7 +466,7 @@ def run_network_factory(args, backend_cfg):
 def run_network_info(args):
     """Display information about a network."""
     print(f"\n{rule()}")
-    print(f"NETWORK INFORMATION")
+    print("NETWORK INFORMATION")
     print(f"{rule()}\n")
 
     from act.back_end.serialization.serialization import load_net_from_file
@@ -644,14 +486,14 @@ def run_network_info(args):
         kind = layer.kind
         layer_kinds[kind] = layer_kinds.get(kind, 0) + 1
 
-    print(f"\nLayer breakdown:")
+    print("\nLayer breakdown:")
     for kind, count in sorted(layer_kinds.items()):
         print(f"  {kind:20s}: {count}")
 
     # Detailed layer info if verbose
     if args.verbose:
         print(f"\n{rule()}")
-        print(f"DETAILED LAYER INFORMATION")
+        print("DETAILED LAYER INFORMATION")
         print(f"{rule()}\n")
 
         for layer in net.layers:
@@ -679,7 +521,7 @@ def run_network_info(args):
 def run_serialization_test(args):
     """Test network serialization (save/load round-trip)."""
     print(f"\n{rule()}")
-    print(f"SERIALIZATION TEST")
+    print("SERIALIZATION TEST")
     print(f"{rule()}\n")
 
     from act.back_end.serialization.test_serialization import main as test_main
@@ -698,7 +540,7 @@ def run_serialization_test(args):
 def list_examples(args):
     """List available example networks."""
     print(f"\n{rule()}")
-    print(f"AVAILABLE EXAMPLE NETWORKS")
+    print("AVAILABLE EXAMPLE NETWORKS")
     print(f"{rule()}\n")
 
     from act.pipeline.verification.model_factory import ModelFactory
@@ -751,7 +593,7 @@ def run_diff_nets(args) -> int:
     net_b = load_net_from_file(path_b)
 
     print(f"\n{rule()}")
-    print(f"NET DIFF")
+    print("NET DIFF")
     print(f"  A: {path_a}")
     print(f"  B: {path_b}")
     print(f"{rule()}\n")
@@ -796,8 +638,8 @@ def run_diff_nets(args) -> int:
     return 0
 
 
-def main():
-    """Main CLI entry point for ACT Back-End."""
+def _build_parser() -> argparse.ArgumentParser:
+    """Construct the parser independently of runtime initialization."""
     parser = argparse.ArgumentParser(
         description="ACT Back-End: Core Verification Engine",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -914,7 +756,7 @@ Exit status (--verify):
     # Network factory options
     factory_group = parser.add_argument_group("Network Factory Options")
     factory_group.add_argument(
-        "--config", "-c", type=str, help="Path to YAML configuration file"
+        "--config", "-c", type=str, help="Generation overrides in gen_act_net.yaml format for --generate"
     )
     factory_group.add_argument(
         "--output",
@@ -1005,7 +847,7 @@ Exit status (--verify):
             "              backward propagation.  No LP cascade (DualSolver is\n"
             "              its own verification pipeline).\n"
             "  'auto'    — try gurobi, fall back to torchlp.\n"
-            "Default: from config.yaml / $ACT_SOLVER / 'auto'."
+            "Default: from backend.yaml / $ACT_SOLVER / 'auto'."
         ),
     )
     verify_group.add_argument(
@@ -1013,7 +855,7 @@ Exit status (--verify):
         "-t",
         type=float,
         default=None,
-        help="Verification timeout in seconds (default: from config.yaml)",
+        help="Verification timeout in seconds (default: from backend.yaml)",
     )
     verify_group.add_argument(
         "--tf-mode",
@@ -1034,9 +876,9 @@ Exit status (--verify):
         type=str,
         choices=[name.replace("_", "-") for name in VALID_BERT_METHODS],
         default=None,
-        help="SST/Yelp method: planar, rule, alpha, ibp, or discrete.",
+        help="SST/Yelp verification method.",
     )
-    # BaB mode: --bab enables, --no-bab disables, absent = from config.yaml
+    # BaB mode: --bab enables, --no-bab disables, absent = from backend.yaml
     bab_toggle = verify_group.add_mutually_exclusive_group()
     bab_toggle.add_argument(
         "--bab",
@@ -1058,7 +900,7 @@ Exit status (--verify):
         type=int,
         default=None,
         dest="bab_max_depth",
-        help="Maximum BaB tree depth (default: from config.yaml)",
+        help="Maximum BaB tree depth (default: from backend.yaml)",
     )
     verify_group.add_argument(
         "--bab-max-nodes",
@@ -1066,7 +908,7 @@ Exit status (--verify):
         type=int,
         default=None,
         dest="bab_max_nodes",
-        help="Maximum number of BaB subproblems (default: from config.yaml)",
+        help="Maximum number of BaB subproblems (default: from backend.yaml)",
     )
     verify_group.add_argument(
         "--bab-solver-tier",
@@ -1074,7 +916,7 @@ Exit status (--verify):
         default=None,
         choices=VALID_SOLVER_TIERS,
         dest="bab_solver_tier",
-        help="Solver tier for BaB bound computation (default: from config.yaml)",
+        help="Solver tier for BaB bound computation (default: from backend.yaml)",
     )
     verify_group.add_argument(
         "--bab-root-bounds-reuse",
@@ -1089,7 +931,7 @@ Exit status (--verify):
             "split_refresh = root dict hardened by the split-derived interval "
             "refresh and --bab-per-subproblem-refine; "
             "split_refresh_linear = affine/ReLU halfspace refresh with interval fallback "
-            "(default: from config.yaml)"
+            "(default: from backend.yaml)"
         ),
     )
     verify_group.add_argument(
@@ -1100,10 +942,10 @@ Exit status (--verify):
         dest="bab_branching_method",
         help=(
             "Branching strategy: which neuron or input axis to split. "
-            "Neuron branching (babsr/fsb/gain) requires "
-            "--bab-solver-tier dual_alpha or dual_alpha_eta. Note that "
-            "--bab-multi-split-levels is orthogonal to this choice "
-            "(default: from config.yaml)"
+            "Neuron branching requires "
+            "--bab-solver-tier dual_alpha or dual_alpha_eta. "
+            "kFSB always splits one neuron "
+            "(default: from backend.yaml)"
         ),
     )
     verify_group.add_argument(
@@ -1122,7 +964,7 @@ Exit status (--verify):
             "random = uniform sampling; "
             "mcts = N/Q side tables over the BaB tree. "
             "The first four honour --bab-top-k; random and mcts reject it "
-            "(default: from config.yaml)"
+            "(default: from backend.yaml)"
         ),
     )
     verify_group.add_argument(
@@ -1131,7 +973,7 @@ Exit status (--verify):
         default=None,
         choices=["mock", "openrouter", "openai", "glm", "minimax", "claude_cli"],
         dest="bab_llm_probe_backend",
-        help="LLM-probe backend (default: from config.yaml)",
+        help="LLM-probe backend (default: from backend.yaml)",
     )
     # Backend config file
     verify_group.add_argument(
@@ -1152,12 +994,16 @@ Exit status (--verify):
     # flags above win on spelling/dest behavior; generated flags fill gaps.
     _add_dataclass_config_args(parser)
 
-    # Detect user-provided flags BEFORE parsing so env vars / config.yaml
-    # can serve as fallbacks without overriding explicit CLI flags.
+    return parser
+
+
+def main():
+    """Run the back end after resolving the same options checked in CI."""
+    parser = _build_parser()
     argv = sys.argv[1:]
-    _user_set = lambda flag: any(  # noqa: E731
-        a == flag or a.startswith(flag + "=") for a in argv
-    )
+
+    def _user_set(flag: str) -> bool:
+        return any(a == flag or a.startswith(flag + "=") for a in argv)
 
     args = parser.parse_args()
 
@@ -1212,19 +1058,17 @@ Exit status (--verify):
     from act.config.config import BackendConfig
 
     try:
+        overrides = generation_overrides(args.config) if args.generate and args.config else {}
+        overrides.update(_collect_backend_overrides(args, _user_set))
         backend_cfg = BackendConfig.from_yaml(
             config_path=args.backend_config,
-            **_collect_backend_overrides(args, _user_set),
+            **overrides,
         )
     except ConfigError as e:
         return _report_config_error(args.network or args.query_index or "Error", e)
 
     # Initialize device manager from the resolved config
-    import argparse as _ap
-
-    initialize_from_args(
-        _ap.Namespace(device=backend_cfg.device, dtype=backend_cfg.dtype)
-    )
+    initialize_from_args(argparse.Namespace(device=backend_cfg.device, dtype=backend_cfg.dtype))
 
     tf_mode = args.tf_mode
     if backend_cfg.solver == "hybridz":
@@ -1270,55 +1114,6 @@ Exit status (--verify):
     except KeyboardInterrupt:
         print("\n\n⚠️  Interrupted by user")
         return 130
-
-
-# (override_key, args_attr, env_var, env_cast, cli_check)
-# cli_check="user_set" for flags with non-None defaults (--device/--dtype/--registry-mode)
-_BACKEND_ALIAS_OVERRIDE_SPEC: list[tuple[str, str, str | None, Any, str]] = [
-    ("solver",               "solver",              "ACT_SOLVER",     None, "not_none"),
-    ("device",               "device",              "ACT_DEVICE",     None, "user_set"),
-    ("dtype",                "dtype",               "ACT_DTYPE",      None, "user_set"),
-    ("verbose",              "verbose",             None,             None, "user_set"),
-    ("bab_enabled",          "bab",                 None,             None, "not_none"),
-    ("gen_output_dir",       "output",              "ACT_GEN_OUTPUT", None, "not_none"),
-    ("gen_num_instances",    "num",                 "ACT_GEN_NUM",    int,  "not_none"),
-    ("gen_base_seed",        "base_seed",           "ACT_GEN_SEED",   int,  "not_none"),
-    ("gen_name_prefix",      "name_prefix",         None,             None, "not_none"),
-    ("gen_tf_targets",       "tf_targets",          None,             None, "not_none"),
-    ("gen_registry_mode",    "registry_mode",       None,             None, "user_set"),
-]
-
-
-def _build_backend_override_spec() -> list[tuple[str, str, str | None, Any, str]]:
-    spec = list(_BACKEND_ALIAS_OVERRIDE_SPEC)
-    aliased_keys = {key for key, *_ in spec}
-    for key in sorted(_backend_override_keys_from_dataclasses() - aliased_keys):
-        spec.append((key, key, None, None, "not_none"))
-    return spec
-
-
-_BACKEND_OVERRIDE_SPEC = _build_backend_override_spec()
-
-
-def _collect_backend_overrides(args: Any, _user_set: Any) -> dict[str, Any]:
-    """Build overrides dict from CLI flags + env vars.
-
-    Precedence before BaB preset resolution: CLI > env > backend.yaml.
-    """
-    overrides: dict[str, Any] = {}
-    for key, attr, env, env_cast, check in _BACKEND_OVERRIDE_SPEC:
-        cli_val = getattr(args, attr, None)
-        if check == "user_set":
-            attr_flag = attr.replace('_', '-')
-            cli_provided = _user_set(f"--{attr_flag}") or _user_set(f"--no-{attr_flag}")
-        else:
-            cli_provided = cli_val is not None
-        if cli_provided:
-            overrides[key] = cli_val
-        elif env is not None and os.environ.get(env):
-            overrides[key] = env_cast(os.environ[env]) if env_cast else os.environ[env]
-
-    return overrides
 
 
 def _run_cli_cascade_smoke() -> int:
@@ -1388,7 +1183,7 @@ def _run_cli_cascade_smoke() -> int:
         if results[0].status == VerifyStatus.UNKNOWN and cfg.lp_enabled:
             lp_results = verify_lp_batched(
                 net,
-        solver_factory=lambda: _make_solver(cfg.solver, cfg.torchlp, cfg.gurobi),
+                solver_factory=lambda: _make_solver(cfg.solver, cfg.torchlp, cfg.gurobi),
                 timelimit=cfg.timeout,
             )
             assert len(lp_results) == 1
@@ -1710,7 +1505,7 @@ def _run_cli_cascade_smoke() -> int:
         from act.config.config import BaBConfig
         from act.util.stats import VerifyResult
 
-        for duration in (1.0, 11.0):
+        def check_deadline(duration: float) -> None:
             clock = [0.0]
             cfg = BackendConfig(solver="torchlp", timeout=10.0, lp_enabled=False, bab_enabled=True,
                                 bab=BaBConfig(milp_escalation=True))
@@ -1737,6 +1532,9 @@ def _run_cli_cascade_smoke() -> int:
             assert error is None
             assert results[0].status == (VerifyStatus.UNKNOWN if duration == 1.0 else VerifyStatus.TIMEOUT)
             assert results[0].metadata == {"bab": True, "milp_escalation": {"reason": "license_unavailable"}}
+
+        check_deadline(1.0)
+        check_deadline(11.0)
 
     print("cli.py cascade smoke tests")
     _check("tier-1 interval verify_once returns VerifyStatus", _t_interval_only)

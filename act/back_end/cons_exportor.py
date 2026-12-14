@@ -26,6 +26,7 @@ import torch
 from typing import TYPE_CHECKING, Any
 from collections.abc import Callable
 from act.back_end.core import Bounds, ConSet, Fact, Layer, Net, get_topo_order
+from act.back_end.interval_arithmetic import Ball, outward
 from act.back_end.interval_tf.tf_mlp import _quantize_params_flat
 from act.back_end.solver.solver_base import BatchLPProblem
 from act.back_end.layer_util import validate_conset_ops
@@ -873,6 +874,26 @@ def _emit_envelope_rows(
     le.add_block(zy_cols, vals_hi, b_hi)
 
 
+def _narrow_scurve_bounds(lo, hi, f_lo, f_hi, narrow, *, tanh):
+    """Use directed endpoint enclosures for the two horizontal LP rows."""
+    if not bool(narrow.any()):
+        return f_lo, f_hi
+    # tanh(x) = 2 * sigmoid(2x) - 1. Beyond the certified exponential
+    # range, use monotonicity at the cutoff and the corresponding limit.
+    x = torch.stack((lo[narrow], hi[narrow])).double()
+    if tanh:
+        x = 2 * x
+    image = (1 + Ball(-x.clamp(-64., 64.)).exp()).reciprocal()
+    if tanh:
+        image = 2 * image - 1
+    lower = torch.where(x[0] < -64., -1. if tanh else 0., image.lo[0])
+    upper = torch.where(x[1] > 64., 1., image.hi[1])
+    f_lo, f_hi = f_lo.clone(), f_hi.clone()
+    f_lo[narrow] = outward(lower, f_lo.dtype, up=False)
+    f_hi[narrow] = outward(upper, f_hi.dtype, up=True)
+    return f_lo, f_hi
+
+
 def _emit_tanh_canonical(
     con: Any,
     le: _RowAcc,
@@ -903,9 +924,8 @@ def _emit_tanh_canonical(
         concave segment: lo >= 0
             slope_lo=secant(lo,hi)
             slope_hi=tanh'(lo)
-        point bounds   : |hi-lo| < eps (tanh nearly constant)
-            slope_lo=0, b_lo=tanh((lo+hi)/2) (forces z >= tanh-mid)
-            slope_hi=0, b_hi=tanh((lo+hi)/2) (forces z <= tanh-mid)
+        narrow interval outside the identity band: hi-lo <= eps
+            horizontal lower and upper rows enclose the two endpoint values
 
     All branches emit exactly 4 rows. Trivially-satisfied tangents are kept
     by intent (uniform structure across N).
@@ -943,9 +963,7 @@ def _emit_tanh_canonical(
         torch.maximum((f_lo - lo_s).abs(), (f_hi - hi_s).abs()),
         torch.full_like(lo_s, _TANH_BAND_TOL),
     )
-    # Point case: tanh-mid forces z to the (nearly) constant value.
-    mid = 0.5 * (lo_s + hi_s)
-    f_mid = torch.tanh(mid)
+    f_lo, f_hi = _narrow_scurve_bounds(lo_s, hi_s, f_lo, f_hi, point_bounds, tanh=True)
     # Compose per-case slope/intercept tensors.
     zero = torch.zeros_like(lo_s)
     one = torch.ones_like(lo_s)
@@ -963,7 +981,7 @@ def _emit_tanh_canonical(
     #                   flips role depending on |lo| vs hi. Fall back to
     #                   horizontal bounds (redundant with monotone rows 1/2
     #                   but preserves uniform 4-row structure).
-    #   point         : both envelopes horizontal at tanh(mid)
+    #   narrow        : horizontal rows use their respective endpoint bounds
     slope_lo = torch.where(
         identity_band, one,
         torch.where(
@@ -977,7 +995,7 @@ def _emit_tanh_canonical(
     b_lo = torch.where(
         identity_band, -delta_band,
         torch.where(
-            point_bounds, f_mid,
+            point_bounds, f_lo,
             torch.where(
                 convex_seg, tang_hi_intercept,
                 torch.where(concave_seg, secant_intercept, f_lo),
@@ -997,7 +1015,7 @@ def _emit_tanh_canonical(
     b_hi = torch.where(
         identity_band, delta_band,
         torch.where(
-            point_bounds, f_mid,
+            point_bounds, f_hi,
             torch.where(
                 convex_seg, secant_intercept,
                 torch.where(concave_seg, tang_lo_intercept, f_hi),
@@ -1025,6 +1043,29 @@ def _emit_sigmoid_canonical(
     )
 
 
+def _erf_lp_endpoints(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Enclose erf(x) and bound its derivative above, in binary64.
+
+    For t >= 0, erf(t) = t * erf'(t) * sum((2t²)^k / (2k+1)!!).
+    All terms are positive. Beyond 6 use monotonicity and the limit 1.
+    This avoids assuming a libm error bound on either CPU or CUDA.
+    """
+    t = x.abs().clamp_max(6.)
+    peak = Ball(torch.full_like(t, 2 / math.sqrt(math.pi)), 2.**-50)
+    derivative = peak * (-Ball(t).square()).exp()
+    twice_square = 2 * t.square()
+    series = torch.ones_like(t)
+    for k in range(128, 0, -1):
+        series = 1 + twice_square * series / (2 * k + 1)
+    # First omitted term <= 36^129 / 129! < 2^-56, ratio <= 36/130.
+    # Each term sees <= 4*128 binary64 roundings including t². A relative
+    # 2^-42 covers the tail, rounding and any underflow next to the unit term.
+    value = derivative * t * Ball(series, series * 2.**-42)
+    lower = value.lo.clamp_min(0.)
+    upper = torch.where(x.abs() > 6, 1., value.hi.clamp_max(1.))
+    return torch.where(x < 0, -upper, lower), torch.where(x < 0, -lower, upper), derivative.hi
+
+
 def _emit_erf_canonical(
     con: Any,
     le: _RowAcc,
@@ -1034,10 +1075,33 @@ def _emit_erf_canonical(
     device: torch.device,
     dtype: torch.dtype,
 ) -> None:
-    """Canonical 4-ineq ERF envelope, mirroring SIGMOID by curvature."""
-    _emit_scurve(
-        con, le, lb_global, ub_global, N, device, dtype,
-        torch.erf, lambda value: (2.0 / float(np.sqrt(np.pi))) * torch.exp(-value * value),
+    """Four enclosing rows, including both endpoints of narrow intervals."""
+    n = len(con.var_ids) // 2
+    z, y = list(con.var_ids[:n]), list(con.var_ids[n:])
+    lo, hi = lb_global[:, y].double(), ub_global[:, y].double()
+    valid = torch.isfinite(lo) & torch.isfinite(hi) & (lo <= hi)
+    x = torch.where(valid, torch.stack((lo, hi)), 0.)
+    lower, upper, derivative = _erf_lp_endpoints(x)
+    lower = torch.where(valid, lower, -1.)
+    upper = torch.where(valid, upper, 1.)
+    # On a convex interval a secant bounds from above. On a concave
+    # interval it bounds from below. Fit the intercept to BOTH endpoints
+    # after rounding the slope. On the other side use a tangent at the
+    # endpoint nearest zero, rounding its slope up so it rotates outward.
+    width = x[1] - x[0]
+    left, right = (width > 0) & (hi <= 0), (width > 0) & (lo >= 0)
+    secant = ((lower[1] - lower[0]) / torch.where(width > 0, width, 1.)).clamp(0., 2.)
+    tangent = torch.where(left, derivative[1], derivative[0])
+    tangent = outward(tangent, dtype, up=True)
+    slope_lo = torch.where(left, tangent, torch.where(right, secant.to(dtype), 0.))
+    slope_hi = torch.where(right, tangent, torch.where(left, secant.to(dtype), 0.))
+    # Crossing, singleton and unbounded intervals retain horizontal rows.
+    b_lo = (Ball(lower) - Ball(x) * slope_lo.double()).lo.amin(0)
+    b_hi = (Ball(upper) - Ball(x) * slope_hi.double()).hi.amax(0)
+    _emit_envelope_rows(
+        le, z, y, outward(lower[0], dtype, up=False), outward(upper[1], dtype, up=True),
+        slope_lo, outward(b_lo, dtype, up=False), slope_hi, outward(b_hi, dtype, up=True),
+        N, device, dtype,
     )
 
 
@@ -1076,15 +1140,14 @@ def _emit_scurve(
     point_bounds = gap <= _TANH_LIN_EPS
     convex_seg = ~point_bounds & (hi_s <= -_TANH_LIN_EPS)
     concave_seg = ~point_bounds & (lo_s >= _TANH_LIN_EPS)
-    mid = 0.5 * (lo_s + hi_s)
-    f_mid = fn(mid)
+    f_lo, f_hi = _narrow_scurve_bounds(lo_s, hi_s, f_lo, f_hi, point_bounds, tanh=False)
     zero = torch.zeros_like(lo_s)
     slope_lo = torch.where(
         point_bounds, zero,
         torch.where(convex_seg, df_hi, torch.where(concave_seg, secant_slope, zero)),
     )
     b_lo = torch.where(
-        point_bounds, f_mid,
+        point_bounds, f_lo,
         torch.where(convex_seg, tang_hi_intercept, torch.where(concave_seg, secant_intercept, f_lo)),
     )
     slope_hi = torch.where(
@@ -1092,7 +1155,7 @@ def _emit_scurve(
         torch.where(convex_seg, secant_slope, torch.where(concave_seg, df_lo, zero)),
     )
     b_hi = torch.where(
-        point_bounds, f_mid,
+        point_bounds, f_hi,
         torch.where(convex_seg, secant_intercept, torch.where(concave_seg, tang_lo_intercept, f_hi)),
     )
     _emit_envelope_rows(

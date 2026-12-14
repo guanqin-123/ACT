@@ -3,30 +3,37 @@ from __future__ import annotations
 
 from decimal import Decimal
 from functools import lru_cache
-from hashlib import sha256
 import logging
-from math import inf, isfinite, nextafter
+from math import inf, isfinite
 from pathlib import Path
 import re
 from time import monotonic
 
+import numpy as np
 import torch
 
 from act.back_end.solver.masked_mean import dense_parameters, excludes
+from act.front_end.vnnlib_loader.endpoints import outward, outward_endpoints
 from vnncomp.witness_check import NUMBER
+from vnncomp.graph_contract import Coefficients, identify
 from vnncomp.run_evidence import attempt
 
 log = logging.getLogger(__name__)
 
-# Bind the complete self-contained opset 10 model bytes, including all
-# weights, tensor layouts, Slice indices, reduction axes and masks.
-# Size only filters unrelated models before reading them. Never use it as
-# evidence that a graph implements these operations.
+# The original digests bypass structural parsing for large models. File
+# size is only an index for the reference data. Bind all masks, reductions,
+# layout and slice constants even when the learned parameters differ.
 _GRAPHS = {
     413963: (1, "3e04feaf5860e23f7a2a6dd2ce1bf481dd99b579b76aa48659ab7b60cf175b4c"),
     627564: (2, "e1a0417d395694a3e7a234af1dac9d4fdcaee4962ff5583548ae30c8be456736"),
     100937498: (1, "efb7059381f569287f8c37ff30fb505205effce21fc22f5c8c4e3ef308365f30"),
     151478151: (2, "a86f4357cc2e07df6739d8242076ec71cbbe56aa8b0a0e4beed0323193663436"),
+}
+_LAYOUTS = {
+    "189f0130d62bfa914e61a7e12732831af601d15cebb59f4d30f6540b678daa5a": _GRAPHS[413963][1],
+    "300206d78d50b2d3a5e81a6231871ec8ec619214c25fb62728ba05bce2761d04": _GRAPHS[627564][1],
+    "0ab070c3edf2e1a450409803f2a863bdefaae9fea04331a19797c9f7ef90c75c": _GRAPHS[100937498][1],
+    "524ae4e97f886f048437f8d68e671455ef3c53b20c9d1ffc2c4cdbab657e0866": _GRAPHS[151478151][1],
 }
 
 
@@ -37,7 +44,7 @@ def _layers(data, copies, device):
     params = {t.name: onnx.numpy_helper.to_array(t) for t in model.graph.initializer}
     names = [n.input[1] for n in model.graph.node if n.op_type == 'MatMul']
     if len(names) != 6 * copies or (copies == 2 and any(
-            not (params[x] == params[y]).all() for x, y in zip(names[:6], names[6:], strict=True))):
+            not np.array_equal(params[x], params[y]) for x, y in zip(names[:6], names[6:], strict=True))):
         raise ValueError("unexpected parallel weights")
 
     def tensor(key):
@@ -76,16 +83,31 @@ def _literal(word):
     return value
 
 
+def _coordinates(words):
+    """Reject inverted decimal pairs before either floating-point expansion."""
+    values = list(map(_literal, words))
+    for i in range(0, len(values), 2):
+        lo, hi = values[i], values[i+1]
+        # Binary64 conversion is monotone. Only distinct spellings that
+        # round to the same value need an exact decimal comparison.
+        if lo > hi or (lo == hi and words[i] != words[i+1]
+                       and Decimal(words[i]) > Decimal(words[i+1])):
+            raise ValueError("inverted input box")
+    return values
+
+
 def _batch_tensors(boxes, lower, limits, rows, device):
-    values = torch.tensor(boxes, device=device, dtype=torch.float64).reshape(-1, rows, 14, 2)
-    lo, hi = values.unbind(-1)
-    # Directed conversion includes the real decimal. Also enclose its
-    # nearest graph input. Structural bits must be written as exact 0 or 1.
+    values = np.asarray(boxes, dtype=np.float64).reshape(-1, rows, 14, 2)
+
     def expand(x, upper):
-        bound = torch.nextafter(x, torch.full_like(x, inf if upper else -inf))
-        result = torch.maximum(bound, x.float().double()) if upper else torch.minimum(bound, x.float().double())
-        return torch.where((x == 0) | (x == 1), x, result)
-    return (expand(lo, False), expand(hi, True), torch.tensor(lower, device=device, dtype=torch.bool),
+        widened = outward_endpoints(x, upper=upper)
+        # _literal checked that every coordinate rounding to a bit is exact.
+        # Changing a mask from a point into an interval invalidates pooling.
+        bound = np.where((x == 0) | (x == 1), x, widened)
+        return torch.from_numpy(bound).to(device)
+
+    return (expand(values[..., 0], False), expand(values[..., 1], True),
+            torch.tensor(lower, device=device, dtype=torch.bool),
             torch.tensor(limits, device=device, dtype=torch.float64))
 
 
@@ -120,9 +142,9 @@ def _batches(spec, copies, device, deadline, batch_size):
             if match is None:
                 raise ValueError("unexpected branch")
             *values, op, limit = match.groups()
-            boxes.append(list(map(_literal, values)))
+            boxes.append(_coordinates(values))
             lower.append(op == "<=")
-            limits.append(nextafter(_literal(limit), inf if lower[-1] else -inf))
+            limits.append(outward(_literal(limit), lower[-1], adjacent=False))
             seen = True
             if len(boxes) == batch_size:
                 yield _batch_tensors(boxes, lower, limits, rows, device)
@@ -158,17 +180,19 @@ def _prove_batch(batch, groups, layers, copies, deadline):
 def prove_cardinality(onnx_path, spec_path, device, deadline):
     try:
         path = Path(onnx_path)
-        expected = _GRAPHS.get(path.stat().st_size)
-        if expected is None or monotonic() >= deadline:
+        if path.stat().st_size > 160 * 2**20 or monotonic() >= deadline:
             return False
-        copies, digest = expected
         data = path.read_bytes()
-        if sha256(data).hexdigest() != digest or monotonic() >= deadline:
+        copies_by_digest = {digest: copies for copies, digest in _GRAPHS.values()}
+        key = identify(data, method="prove_cardinality", references=copies_by_digest,
+                       layouts=_LAYOUTS, policy=Coefficients.LEARNED)
+        copies = copies_by_digest[key]
+        if monotonic() >= deadline:
             return False
         groups, layers = _layers(data, copies, device)
         del data
         # Only the graph is known here. A streaming property must still reach EOF.
-        attempt("prove_cardinality", "recognition", "recognized", "fixed masked-mean graph")
+        attempt("prove_cardinality", "recognition", "recognized", "checked masked-mean towers")
         # Differences of two scores need substantially more subdivisions.
         # Leave room for the solver's bounded frontier in both cases.
         size = 256 if copies == 1 else 128

@@ -48,7 +48,9 @@ if TYPE_CHECKING:
 
 import torch
 Tensor = torch.Tensor
-COMPACT_ID_THRESHOLD = 1 << 16
+# Keep small operand lists cheap to index. Spatial activations usually
+# occupy a single consecutive run, including after pooling or striding.
+COMPACT_ID_THRESHOLD = 1 << 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,31 +227,16 @@ def validate_layer(layer: "Layer") -> None:
                     f"{kind}.params['labeled_input'] must be LabeledInputTensor, got {type(val)}. "
                     f"Use LabeledInputTensor(tensor=..., label=...) from spec_creator_base."
                 )
-            # Validate tensor component
-            try:
-                import torch  # noqa
-                if not isinstance(val.tensor, Tensor):  # type: ignore[arg-type]
-                    raise TypeError(
-                        f"{kind}.params['labeled_input'].tensor must be torch.Tensor, got {type(val.tensor)}."
-                    )
-            except ImportError as e:
-                # Intentional: torch is optional here; skip tensor-type check when torch is unavailable.
-                logger.debug("suppressed: %s", e)
-            # Validate label component (accepts int, list[int], or torch.Tensor)
+            if not isinstance(val.tensor, Tensor):
+                raise TypeError(
+                    f"{kind}.params['labeled_input'].tensor must be torch.Tensor, got {type(val.tensor)}."
+                )
             if val.label is not None:
-                try:
-                    import torch
-                    if not isinstance(val.label, (int, list, torch.Tensor)):
-                        raise TypeError(
-                            f"{kind}.params['labeled_input'].label must be int, list[int], or torch.Tensor, got {type(val.label)}."
-                        )
-                except ImportError:
-                    # If torch not available, only accept int or list
-                    if not isinstance(val.label, (int, list)):
-                        raise TypeError(
-                            f"{kind}.params['labeled_input'].label must be int or list[int], got {type(val.label)}."
-                        )
-                
+                if not isinstance(val.label, (int, list, Tensor)):
+                    raise TypeError(
+                        f"{kind}.params['labeled_input'].label must be int, list[int], or torch.Tensor, "
+                        f"got {type(val.label)}."
+                    )
                 # Additional validation for list types (ensure all elements are ints)
                 if isinstance(val.label, list) and not all(isinstance(x, int) for x in val.label):
                     raise TypeError(

@@ -1,7 +1,7 @@
 # ═══════════════════════════════════════════════════════════════════════════
 # ACT Back-End Configuration
 # ═══════════════════════════════════════════════════════════════════════════
-# Canonical source for ALL back-end settings (runtime, verification, generation).
+# Runtime and verification settings. Generation settings use gen_act_net.yaml.
 # CI (.github/workflows/act-bab.yml) relies on these defaults.
 #
 # Precedence:  CLI flag > env var > BaB preset > this file > code default
@@ -120,8 +120,8 @@ bab_presets:
     multi_split_levels: 1               # binary neuron splitting
     terminal_lp_enabled: true            # checked terminal LP fallback
     climb_terminal_cores: true           # checked root-domain terminal cores
-    frontier_mem_safety: 0.6             # opt into CUDA memory planning
-    intermediate_refine_max_tensor_mib: 1024.0 # cap optional refinement tensors
+    frontier_mem_safety: &split_frontier_fraction 0.6             # opt into CUDA memory planning
+    intermediate_refine_max_tensor_mib: &split_refinement_mib 1024.0 # cap optional refinement tensors
 
   climb_split_lin:
     ramp_split_levels: 3                 # widen a narrow convolutional frontier quickly
@@ -141,8 +141,8 @@ bab_presets:
     multi_split_levels: 1               # binary neuron splitting
     terminal_lp_enabled: true            # checked terminal LP fallback
     climb_terminal_cores: true           # checked root-domain terminal cores
-    frontier_mem_safety: 0.6             # opt into CUDA memory planning
-    intermediate_refine_max_tensor_mib: 1024.0 # cap optional refinement tensors
+    frontier_mem_safety: *split_frontier_fraction             # opt into CUDA memory planning
+    intermediate_refine_max_tensor_mib: *split_refinement_mib # cap optional refinement tensors
 
 backend:
 
@@ -179,9 +179,8 @@ backend:
   # Verification cascade  (single-shot → LP-batched → BaB)
   # ─────────────────────────────────────────────────────────────────────────
 
-  # Wall-clock budget in seconds. The LP-batched tier and each BaB run get the
-  # full budget; with solver hybridz it also bounds the single-shot solve unless
-  # hybridz.timeout is set.
+  # Shared wall-clock budget in seconds, including earlier tiers and lanes.
+  # hybridz.timeout can shorten the single-shot time limit.
   timeout: 60.0
 
   # Named bab_presets entry; null auto-selects "dual" when solver = "dual".
@@ -286,7 +285,7 @@ backend:
     # Max pending subproblems; above it the lowest-priority ones are evicted,
     # which also rules out CERTIFIED. 0 = no cap.
     frontier_cap: 0
-    frontier_mem_safety: 0.0       # CUDA planner fraction; 0 preserves the existing path
+    frontier_mem_safety: 0.0       # 0 disables planning here. The VNN-COMP runner resolves 0 when it installs a CUDA allocator limit.
     frontier_offload: true        # allow host storage only when CUDA planner is active
     frontier_lane_window: 0       # planner bytes-per-lane from the last N waves; 0 = all waves
     spec_row_lanes: false         # one BaB lane per spec row unproven at the root (CLIMB off)
@@ -309,8 +308,7 @@ backend:
     # "needs dual tier" = requires solver_tier dual_alpha or dual_alpha_eta;
     # otherwise the neuron scores (nu coefficients) are not produced and the
     # verifier falls back to input splitting.
-    # multi_split_levels below is ORTHOGONAL to this choice: it controls how
-    # many neurons are split at once, not which ones are picked.
+    # multi_split_levels controls joint splits. kFSB always splits one neuron.
     branching_method: "random"
     kfsb_candidates: 7                    # per primary/intercept shortlist
     kfsb_reduceop: "max"                   # reduce the two child bounds
@@ -373,13 +371,12 @@ backend:
     # max_batch_size="auto"; bab_max_batch_size accepts a positive integer or auto.
     auto_batch_safety: 0.55       # fraction of total GPU memory the sizer may target
     auto_batch_cap: 1024          # upper bound on the auto batch size (also the CPU fallback)
-    auto_batch_floor: 8           # lower bound on the auto batch size
+    auto_batch_floor: 8           # minimum auto batch size before any VNN-COMP allocator limit
 
     # Neurons split jointly per branching step; each lane fans out into all 2^k
     # sign combinations (verdict-boundary joint splitting). 1 = single split.
-    # Requires solver_tier dual_alpha or dual_alpha_eta and a neuron-branching
-    # method (babsr / fsb / gain). The k neurons are always
-    # chosen by the BaBSR heuristic (area x |nu|), whatever branching_method is.
+    # Requires solver_tier dual_alpha or dual_alpha_eta and eligible neuron
+    # branching. kFSB keeps its own single split.
     multi_split_levels: 1
     # Convolutional networks only: while fewer than ramp_split_lanes lanes branch,
     # split ramp_split_levels neurons jointly (a wave's cost barely depends on K there).

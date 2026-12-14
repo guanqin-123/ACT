@@ -15,11 +15,18 @@ from time import monotonic
 import torch
 import torch.nn.functional as F
 
+from act.back_end.bab.local_support import refine_local
+from act.back_end.bab.phase_cover import PhaseChoices
 from act.back_end.core import Bounds, get_topo_order
 from act.back_end.dual_tf.tf_forward import _conv_args, _convtranspose2d_shapes
 from act.back_end.layer_schema import LayerKind
 from act.back_end.replay_arithmetic import (
-    _allowance, _conv_rows, _direct_convolution, _lower_trial, _outward, residual_upper,
+    _allowance,
+    _conv_rows,
+    _direct_convolution,
+    _lower_trial,
+    _outward,
+    residual_upper,
 )
 from act.back_end.solver.solver_dual import DualSolver, certification_tolerance
 from act.back_end.utils import pair_2d
@@ -91,6 +98,7 @@ def _batchnorm_errors(net, order):
     endpoints and on every backward use of those coefficients.
     """
     errors = {}
+    checks = []
     if any("batchnorm_state" in layer.params and not layer.params.get("is_batchnorm_decomposition")
            for layer in net.layers):
         raise ValueError("missing BatchNorm decomposition flag")
@@ -120,25 +128,29 @@ def _batchnorm_errors(net, order):
         shape = p["input_shape"]
         if (not isfinite(eps) or eps <= 0 or len(shape) < 2 or shape[0] != 1
                 or any(t.shape != (shape[1],) for t in (gamma, beta, mean, var))
-                or not bool((var >= 0).all()) or a.shape != c.shape or a.numel() != prod(shape)):
+                or a.shape != c.shape or a.numel() != prod(shape)):
             raise ValueError("unsupported BatchNorm parameters")
         # Outward rounding after every elementary operation, including
         # the square root and division. Gamma and mean can have either sign.
         def step(x, direction):
             return torch.nextafter(x, torch.full_like(x, direction))
         d0, d1 = (step(step(var + eps, s).sqrt(), s) for s in (-inf, inf))
-        if not bool(((d0 > 0) & d1.isfinite()).all()):
-            raise ValueError("invalid BatchNorm denominator")
+        # No bound is consumed before the combined validity check below.
+        # Avoid a host round trip for every variance and denominator.
+        checks.append(((var >= 0) & (d0 > 0) & d1.isfinite() & gamma.isfinite()
+                       & beta.isfinite() & mean.isfinite()).all())
         lo = step(torch.minimum(gamma / d0, gamma / d1), -inf)
         hi = step(torch.maximum(gamma / d0, gamma / d1), inf)
         def distance(center, lower, upper):
-            spatial = prod(shape[2:])
-            return step(torch.maximum((center - lower.repeat_interleave(spatial)).abs(),
-                                      (center - upper.repeat_interleave(spatial)).abs()), inf)
+            field = center.reshape(shape[1], -1)
+            return step(torch.maximum((field - lower[:, None]).abs(),
+                                      (field - upper[:, None]).abs()), inf).flatten()
         errors[lid] = distance(a, lo, hi)
         errors[partner.id] = distance(c,
             step(beta - step(torch.maximum(lo * mean, hi * mean), inf), -inf),
             step(beta - step(torch.minimum(lo * mean, hi * mean), -inf), inf))
+    if checks and not bool(torch.stack(checks).all()):
+        raise ValueError("invalid BatchNorm state or denominator")
     return errors
 
 
@@ -191,6 +203,8 @@ def _affine(layer, args):
         if layer.kind == LayerKind.CONVTRANSPOSE2D:
             apply, fan_in, bias, sums = _transpose_operator(layer, box)
         elif layer.kind == LayerKind.CONV2D:
+            if p.get("padding_mode", "zeros") != "zeros":
+                raise ValueError("convolution replay requires zero padding")
             fan_in = weight[0].numel()
             def apply(x, w):
                 y = F.conv2d(x.reshape(len(x), *p["input_shape"][-3:]), w,
@@ -238,29 +252,40 @@ class PhaseBatch:
     """Local ReLU decisions for each row of a spatial lower-bound replay."""
 
     def __init__(self, slopes, paths):
-        self.signs = {k: torch.zeros_like(v, dtype=torch.int8) for k, v in slopes.items()}
+        if any(slope.ndim != 2 or slope.size(0) != len(paths) for slope in slopes.values()):
+            raise ValueError("expected one phase path per objective")
+        self.signs = {}
         self.prices = {k: torch.zeros_like(v) for k, v in slopes.items()}
         self.scores = {}
         entries = {}
         for lane, path in enumerate(paths):
+            assigned = set()
             for lid, index, sign in path:
-                if sign not in (-1, 1) or not 0 <= index < self.signs[lid].size(1):
+                if (lid not in slopes or sign not in (-1, 1) or not 0 <= index < slopes[lid].size(1)
+                        or (lid, index) in assigned):
                     raise ValueError("invalid phase literal")
+                assigned.add((lid, index))
                 entries.setdefault(lid, []).append((lane, index, sign))
         # Avoid submitting a device write per ancestor of every child.
         for lid, items in entries.items():
-            dest = self.signs[lid]
+            dest = self.signs[lid] = torch.zeros_like(slopes[lid], dtype=torch.int8)
             lanes, indices, signs = torch.tensor(items, device=dest.device, dtype=torch.long).T
             dest[lanes, indices] = signs.to(dest.dtype)
 
     def intercept(self, lid, nu, residual, rank):
         # A fixed phase has no intercept. Rank only undecided neurons.
-        open_coeff = torch.where(self.signs[lid] == 0, nu.clamp_max(0.), 0.)
+        open_coeff = nu.clamp_max(0.)
+        if lid in self.signs:
+            open_coeff = torch.where(self.signs[lid] == 0, open_coeff, 0.)
         if rank:
             self.scores[lid] = ((-open_coeff.detach()) * residual).max(1)
         return open_coeff @ residual
 
     def route(self, lid, nu, relaxed):
+        # A layer without any imposed literal is exactly the original
+        # relaxation, even if a warm start supplied nonzero prices.
+        if lid not in self.signs:
+            return relaxed
         # On z>=0 any coefficient <=nu gives a lower bound on nu*ReLU(z).
         # On z<=0 every coefficient >=0 works. Project after rounding so
         # the stored coefficient itself satisfies the required inequality.
@@ -269,14 +294,16 @@ class PhaseBatch:
         return torch.where(phase > 0, torch.minimum(nu - price, nu),
                            torch.where(phase < 0, price.clamp_min(0.), relaxed))
 
-    def choices(self):
+    def deferred_choices(self):
         layers = list(self.scores)
         values = torch.stack([self.scores[k].values for k in layers], 1)
         neurons = torch.stack([self.scores[k].indices for k in layers], 1)
         best, choice = values.max(1)
         selected = neurons.gather(1, choice[:, None]).flatten()
-        return [(layers[k], i) if value > 0 else None
-                for k, i, value in zip(choice.tolist(), selected.tolist(), best.tolist(), strict=True)]
+        return PhaseChoices(layers, choice, selected, best > 0)
+
+    def choices(self):
+        return [choice for _, choice in self.deferred_choices().collect()]
 
 
 class ReplayedRoot:
@@ -301,6 +328,9 @@ class ReplayedRoot:
                     or not torch.equal(b.ub.flatten(1), box.ub)):
                 raise ValueError("substitution cannot use a child box")
         self.boxes = {input_id: box, spec_id: box}
+        self._zero_relus: set[int] = set()
+        self._fixed_lower: torch.Tensor | None = None
+        self._live_filters = {}
         self._scales = {}
         self._floors = {}
         self._slopes = {}
@@ -327,15 +357,18 @@ class ReplayedRoot:
                 b = values[parent]
                 # On a single affine image of the input box, the endpoint
                 # computation already gives the full independent support.
-                if (net.preds[parent] != [spec_id] and parent != spec_id
+                ancestor = parent
+                while (net.by_id[ancestor].kind in (LayerKind.SCALE, LayerKind.BIAS)
+                       and len(net.preds[ancestor]) == 1):
+                    ancestor = net.preds[ancestor][0]
+                if (net.preds[ancestor] != [spec_id] and ancestor != spec_id
                         and (max_refine_width is None or b.lb.numel() <= max_refine_width)):
                     b = self._refine(parent, b, deadline)
                 lo, hi = b.lb, b.ub
                 scale = torch.maximum(lo.abs(), hi.abs())
-                unstable = (lo < 0) & (hi > 0)
-                s = torch.where(unstable, hi / (hi - lo), (lo >= 0).double())
-                self._slopes[lid] = s
-                self._residuals[lid] = torch.where(unstable, residual_upper(lo, hi, s), 0.).flatten()
+                if bool((hi <= 0).all()):
+                    self._zero_relus.add(lid)
+                self._set_chord(lid, lo, hi)
                 values[lid] = Bounds(lo.relu(), hi.relu())
             else:
                 b, scale = _affine(layer, [values[p] for p in preds])
@@ -371,19 +404,44 @@ class ReplayedRoot:
             self._floors[lid] = (1. + mass) * (8 * passes * torch.finfo(torch.float64).tiny)
         self._revision = self._signature()
 
+    def _set_chord(self, lid, lo, hi):
+        """Store the intercept bound for the actual rounded ReLU slope."""
+        unstable = (lo < 0) & (hi > 0)
+        s = torch.where(unstable, hi / (hi - lo), (lo >= 0).double())
+        self._slopes[lid] = s
+        self._residuals[lid] = torch.where(unstable, residual_upper(lo, hi, s), 0.).flatten()
+
     def _signature(self):
-        # No proof lives beyond a single invocation. Also detect accidental
-        # reuse after replacement or in-place edits to a model tensor.
-        def stamp(t):
-            return (id(t), None if t.is_inference() else t._version)
-        versions = tuple((layer.id, layer.kind, tuple(net.preds.get(layer.id, ())),
-                          tuple((k, stamp(v) if isinstance(v, torch.Tensor) else repr(v))
-                                for k, v in layer.params.items()))
+        """Track nested parameters without rendering or reading tensor data."""
+        from collections.abc import Mapping
+
+        trackable = True
+
+        def stamp(value):
+            nonlocal trackable
+            if isinstance(value, torch.Tensor):
+                # Inference tensors have no version counter. They can be
+                # replayed once, but cannot establish freshness on reuse.
+                if value.is_inference():
+                    trackable = False
+                    return None
+                return id(value), value._version
+            if isinstance(value, Mapping):
+                # BatchNorm stores its original tensors under batchnorm_state.
+                # repr would synchronize CUDA and can truncate changed entries.
+                return type(value), tuple((k, stamp(v)) for k, v in value.items())
+            if isinstance(value, (list, tuple)):
+                return type(value), tuple(stamp(v) for v in value)
+            return repr(value)
+
+        versions = tuple((layer.id, layer.kind, tuple(net.preds.get(layer.id, ())), stamp(layer.params))
                          for net in (self.source, self.net) for layer in net.layers)
-        return versions, tuple((lid, stamp(b.lb), stamp(b.ub)) for lid, b in self.boxes.items())
+        boxes = tuple((lid, stamp(b.lb), stamp(b.ub)) for lid, b in self.boxes.items())
+        return (versions, boxes) if trackable else None
 
     def check_scope(self, source, net, candidates):
-        if source is not self.source or net is not self.net or self._signature() != self._revision:
+        if (source is not self.source or net is not self.net or self._revision is None
+                or self._signature() != self._revision):
             raise ValueError("mismatched or changed proof root")
         for lid in self.order[:2]:
             b = candidates[lid]
@@ -395,9 +453,44 @@ class ReplayedRoot:
         """Bound local rounding on the current (already rounded) multipliers."""
         budget.add_(nu.abs() @ self._scales[lid]).add_(self._floors[lid])
 
-    def _conv_adjoint(self, layer, a, padding=(0, 0), size=None):
+    def _dense_adjoint(self, layer, a, padding=(0, 0), size=None):
         p = layer.params
         return _conv_rows(a, p["weight"], pair_2d(p["stride"]), padding, size)
+
+    def _conv_adjoint(self, layer, a, padding=(0, 0), size=None):
+        """Skip only identically zero ReLU images in this unconditional root.
+
+        A ReLU box stores preactivation endpoints. If every upper endpoint
+        in a channel is nonpositive, every contribution from that channel
+        vanishes. Restore the original layout before the next backward step.
+        The full, uncompressed scale still pays the rounding allowance.
+        """
+        p = layer.params
+        weight = p["weight"]
+        channels = weight.size(1)
+        stride = pair_2d(p["stride"])
+        if layer.id not in self._live_filters:
+            pred, = self.net.preds[layer.id]
+            entry = None
+            if (self.net.by_id[pred].kind == LayerKind.RELU
+                    and self.boxes[pred].ub.numel() == channels * prod(p["input_shape"][-2:])):
+                upper = self.boxes[pred].ub.reshape(channels, -1)
+                live = torch.where(~(upper <= 0.).all(1))[0]
+                # Smaller reductions rarely cover the cost of the scatter.
+                if len(live) <= channels * .75:
+                    entry = (live, weight.index_select(1, live))
+            self._live_filters[layer.id] = entry
+        entry = self._live_filters[layer.id]
+        if entry is None:
+            return self._dense_adjoint(layer, a, padding, size)
+        live, reduced = entry
+        if not len(live):
+            if size is None:
+                return self._dense_adjoint(layer, a, padding, size)
+            return a.new_zeros(len(a), channels, *size)
+        dense = _conv_rows(a, reduced, stride, padding, size)
+        route = a.new_zeros(len(a), channels, *dense.shape[-2:])
+        return route.index_copy_(1, live, dense)
 
     def affine_backward(self, layer, nu, preds):
         if layer.kind == LayerKind.AVGPOOL2D:
@@ -448,6 +541,11 @@ class ReplayedRoot:
         if not len(ids):
             return box
         lower, upper = box.lb.clone(), box.ub.clone()
+        local = refine_local(self, parent, ids, deadline)
+        if local is not None:
+            lower[0, ids] = torch.maximum(lower[0, ids], local.lb)
+            upper[0, ids] = torch.minimum(upper[0, ids], local.ub)
+            return Bounds(lower, upper)
         # Limit each temporary route matrix to 128 MiB.
         for slots in ids.split(self.chunk):
             if monotonic() >= deadline:
@@ -459,15 +557,56 @@ class ReplayedRoot:
             upper[0, slots] = torch.minimum(upper[0, slots], safe.ub)
         return Bounds(lower, upper)
 
-    def _support(self, parent, rows, alpha=None, *, phases=None, rank=False):
+    def _support(self, parent, rows, alpha=None, *, phases=None, rank=False, top1_dtype=None,
+                 on_input=None):
         """Enclose both signs for fixed chords or just the lower bound with alpha."""
+        # TOP1 closure is restricted to fixed-slope original objectives.
+        # Other callers may need both endpoints or per-row phase prices.
+        if top1_dtype is not None:
+            if alpha is not None or phases is not None:
+                raise ValueError("fixed TOP1 replay requires unconditional chords")
+            slots = torch.arange(len(rows), device=rows.device)
+            settled = rows.new_empty(len(rows))
+            widest = 0
+        both = not alpha and top1_dtype is None
         pending = {parent: rows}
+        cut_zero = False
         lo, hi, error = (rows.new_zeros(len(rows)) for _ in range(3))
         for lid in reversed(self.order[2:self.order.index(parent)+1]):
             nu = pending.pop(lid, None)
             if nu is None:
                 continue
+            # Consumers have paid for their bias and rounding. No input
+            # coefficient survives an identically zero activation. Phase
+            # multipliers can still inject terms on the preactivation side.
+            if phases is None and lid in self._zero_relus:
+                cut_zero = True
+                continue
             layer, preds = self.net.by_id[lid], self.net.preds[lid]
+            # At a complete graph cut the remaining objective depends on
+            # just this layer. Its unconditional output box is a valid domain
+            # for closing rows early. Never drop unresolved residual routes.
+            if (top1_dtype is not None and not pending and len(nu) > 4
+                    and ((layer.kind == LayerKind.ADD and nu.size(1) > widest)
+                         or (layer.kind == LayerKind.RELU and lid == self.order[-3]))):
+                box = self.boxes[lid]
+                l, u = box.lb[0], box.ub[0]
+                if layer.kind == LayerKind.RELU:
+                    l, u = l.relu(), u.relu()
+                else:
+                    widest = nu.size(1)
+                value = lo + (nu.clamp_min(0.) @ l + nu.clamp_max(0.) @ u)
+                scale = nu.abs() @ torch.maximum(l.abs(), u.abs())
+                guarded = _lower_trial(value, error + _allowance(scale, len(l) + len(self.order)))
+                band = certification_tolerance(guarded.to(top1_dtype)).double()
+                keep = torch.where(~(guarded.isfinite() & (guarded > band)))[0]
+                if len(keep) < len(nu):
+                    settled.index_copy_(0, slots, guarded)
+                    if not len(keep):
+                        return settled
+                    slots = slots.index_select(0, keep)
+                    nu = nu.index_select(0, keep)
+                    lo, error = lo.index_select(0, keep), error.index_select(0, keep)
             self.account(lid, nu, error)
             if layer.kind == LayerKind.RELU:
                 rho = self._residuals[lid]
@@ -477,7 +616,7 @@ class ReplayedRoot:
                     lo += phases.intercept(lid, nu, rho, rank)
                 else:
                     raise ValueError("phase replay requires lower-bound slopes")
-                if not alpha:
+                if both:
                     hi += nu.clamp_min(0.) @ rho
                 slope = self._slopes[lid]
                 if alpha and lid in alpha:
@@ -491,22 +630,32 @@ class ReplayedRoot:
             else:
                 routes, bias = self.affine_backward(layer, nu, preds)
                 lo += bias
-                if not alpha:
+                if both:
                     hi += bias
             for pred, route in zip(preds, routes, strict=True):
                 pending[pred] = pending[pred] + route if pred in pending else route
         seed = self.order[1]
-        coeff = pending.pop(seed)
+        coeff = pending.pop(seed, None)
+        if coeff is None:
+            if not cut_zero:
+                raise ValueError("missing input support")
+            coeff = rows.new_zeros(len(lo), self.boxes[seed].lb.numel())
         if pending:
             raise ValueError("incomplete root replay")
         x = self.boxes[seed]
         l, u = x.lb[0], x.ub[0]
+        if on_input is not None:
+            # Give candidate recovery a fresh vertex, never a view of proof
+            # coefficients or certified input endpoints.
+            on_input(torch.where(coeff.detach() > 0, l, u))
         pos, neg = coeff.clamp_min(0.), coeff.clamp_max(0.)
         lo += pos @ l + neg @ u
-        if not alpha:
+        if both:
             hi += pos @ u + neg @ l
         scale = coeff.abs() @ torch.maximum(l.abs(), u.abs())
         error += _allowance(scale, len(l) + len(self.order))
+        if top1_dtype is not None:
+            return settled.index_copy_(0, slots, _lower_trial(lo, error))
         if alpha:
             return _lower_trial(lo, error)
         return _outward(lo, hi, error)
@@ -538,12 +687,21 @@ class ReplayedRoot:
         parent, = self.net.preds[self.order[-1]]
         if rows.size(1) != len(self.net.by_id[parent].out_vars):
             raise ValueError("wrong number of logits")
-        fixed = []
-        for part in rows.split(self.chunk):
-            if monotonic() >= deadline:
-                raise TimeoutError
-            fixed.append(self._support(parent, part.double()).lb)
-        lower = torch.cat(fixed)
+        if monotonic() >= deadline:
+            raise TimeoutError
+        if self._fixed_lower is None:
+            fixed = []
+            for part in rows.split(self.chunk):
+                if monotonic() >= deadline:
+                    raise TimeoutError
+                fixed.append(self._support(parent, part.double(), top1_dtype=rows.dtype))
+            lower = torch.cat(fixed)
+        else:
+            # The second pass can reuse the first pass's unconditional
+            # enclosures. Optimized slopes and caller writes must not
+            # change that vector or authorize a different input box.
+            self.check_scope(self.source, self.net, self.boxes)
+            lower = self._fixed_lower.clone()
         # Already-screened rows can have zero-filled alpha. A separately
         # replayed chord pass remains valid on all of them.
         if presolve.alpha_state:
@@ -571,6 +729,8 @@ class ReplayedRoot:
             raise ValueError("nonfinite root proof")
         if monotonic() >= deadline:
             raise TimeoutError
+        if self._fixed_lower is None and not presolve.alpha_state and self._revision is not None:
+            self._fixed_lower = lower.clone()
         return lower
 
 

@@ -18,6 +18,7 @@ import math
 from typing import Any
 from collections.abc import Mapping
 from act.back_end.core import Bounds, Con, ConSet, Fact, Layer
+from act.back_end.interval_arithmetic import outward
 from act.back_end.layer_schema import step_function
 from act.back_end.utils import affine_bounds, four_corner_envelope, pwl_meta
 
@@ -457,16 +458,43 @@ def tf_bn(L: Layer, Bin: Bounds) -> Fact:
     return _fact(L, Bounds(lb,ub), "EQ", {"tag":f"bn:{L.id}","A":A,"c":c})
 
 # -------- Less-common MLP-ish --------
+def _widen_erf(x: torch.Tensor) -> bool:
+    # Some vectorized CPU float32 kernels return zero even for normal inputs
+    # such as 1e-13. This breaks both secants and interval images near zero.
+    return x.device.type == "cpu" and x.dtype == torch.float32
+
+
+def _erf_value(x: torch.Tensor) -> torch.Tensor:
+    if _widen_erf(x):
+        return torch.erf(x.double()).float()
+    return torch.erf(x)
+
+
+def _erf_outward(value: torch.Tensor, magnitude: torch.Tensor, *, up: bool) -> torch.Tensor:
+    """Allow for binary64 libm and residual evaluation before the directed cast."""
+    guard = (32 * torch.finfo(torch.float64).eps) * magnitude
+    return outward(value + guard if up else value - guard, torch.float32, up=up)
+
+
+def _erf_interval(l: torch.Tensor, u: torch.Tensor) -> Bounds:
+    """Use the same monotone interval image for interval and dual propagation."""
+    if _widen_erf(l) and _widen_erf(u):
+        lo, hi = torch.erf(l.double()), torch.erf(u.double())
+        return Bounds(_erf_outward(lo, lo.abs(), up=False),
+                      _erf_outward(hi, hi.abs(), up=True))
+    return Bounds(torch.erf(l), torch.erf(u))
+
+
 def _monotone_pwl(name: str, f):
     """Build a TF for an increasing activation f: endpoint bounds plus a 2-segment PWL INEQ."""
     def tf(L: Layer, Bin: Bounds) -> Fact:
-        B=Bounds(f(Bin.lb), f(Bin.ub))
+        B = _erf_interval(Bin.lb, Bin.ub) if f is _erf_value else Bounds(f(Bin.lb), f(Bin.ub))
         return _fact(L, B, "INEQ", {"tag":f"{name}:{L.id}","segs":pwl_meta(Bin.lb,Bin.ub,2)})
     return tf
 
 tf_sigmoid = _monotone_pwl("sigmoid", lambda x: 1/(1+torch.exp(-x)))
 tf_tanh = _monotone_pwl("tanh", torch.tanh)
-tf_erf = _monotone_pwl("erf", torch.erf)
+tf_erf = _monotone_pwl("erf", _erf_value)
 tf_softplus = _monotone_pwl("softplus", lambda x: torch.log1p(torch.exp(x)))
 
 def tf_sqrt(L: Layer, Bin: Bounds) -> Fact:

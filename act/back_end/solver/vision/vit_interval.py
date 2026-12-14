@@ -1,7 +1,17 @@
 """Interval zonotope operators shared by the ViT root and affine extensions."""
+import math
 import torch
 
 from act.back_end.interval_arithmetic import Ball, cat, fresh, where
+from .transformer import DEFAULT_SCORE_SCALE
+
+
+def half_scale(scale, like):
+    """Multiplier for the two Young terms bounding scale times a dot product."""
+    half = scale * .5
+    if 2 * half == scale:
+        return half
+    return Ball(like.mid.new_full((), scale)) * .5
 
 
 def _rad(x):
@@ -17,29 +27,32 @@ def _add(x,y):
     return cat((x+y[:len(x)],y[len(x):]))
 
 
-def _shape(x):
-    return x.reshape(len(x),-1,3,16).transpose(1,2)
-
-
 def _ellipsoid(x):
     g = x[1:].permute(1,2,0,3)
     w = Ball(g.mid.norm(dim=-1,keepdim=True).clamp_min(1e-12))
     return ((g.transpose(-1,-2) @ (g/w)) * w.sum(-2,True)).flatten(2)
 
 
-def _attention(q,k,v,short):
+def _attention(q, k, v, short, *, scale=DEFAULT_SCORE_SCALE):
+    """Independent enclosure of softmax(scale Q Kᵀ) V with shared symbols."""
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("expected a finite positive score multiplier")
+    if (any(len(x.shape) != 4 or min(x.shape) < 1 or x.device != q.device for x in (q,k,v))
+            or q.shape[:2] != k.shape[:2] or k.shape[:3] != v.shape[:3]
+            or q.shape[-1] != k.shape[-1]):
+        raise ValueError("incompatible interval attention axes")
     qc,kc,vc = q[0],k[0],v[0]
     rq,rk,rv = [Ball(_rad(x).hi) for x in (q,k,v)]
     kt = kc.transpose(-1,-2)
-    logits = (qc @ kt)*.25
+    logits = (qc @ kt)*scale
     scores = (logits - logits.mid.amax(-1,keepdim=True)).exp()
     p = scores/scores.sum(-1,True)
-    ds = (q[1:] @ kt + qc @ k[1:].transpose(-1,-2))*.25
+    ds = (q[1:] @ kt + qc @ k[1:].transpose(-1,-2))*scale
     dt = ds - (ds*p).sum(-1,True)
-    cross = (rq @ rk.transpose(-1,-2))*.25
+    cross = (rq @ rk.transpose(-1,-2))*scale
     if short:
         s = _ellipsoid(q) @ _ellipsoid(k).transpose(-1,-2)
-        cross = Ball(torch.minimum(cross.hi,(s.sqrt()*.25).hi))
+        cross = Ball(torch.minimum(cross.hi,(s.sqrt()*scale).hi))
     er = Ball(((1-2*p)*cross + (p*cross).sum(-1,True)).hi.clamp_min(0))
     a = Ball(dt.abs().sum(0).hi)
     rt = Ball((a+er).hi)
@@ -62,7 +75,7 @@ def _attention(q,k,v,short):
     base = p @ vc
     off = bias@vc-bias.sum(-1,True)*base
     z = cat(((base+off)[None],p @ v[1:] + dp@vc))
-    h,t,f = vc.shape
+    h,t,f = base.shape
     eye = torch.eye(h*t,dtype=q.mid.dtype,device=q.device).reshape(h,t,1,h,t,1)
     prob = ((e[...,None]*(vc[:,None]-base[:,:,None]))[:,:,:,None,None,:]*eye).reshape(-1,h,t,f)
     err = Ball((rp@rv).hi)

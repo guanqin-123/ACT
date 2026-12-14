@@ -1,4 +1,4 @@
-"""Enclose the correlated quadratic cut for the two-block PGD transformer.
+"""Enclose the correlated quadratic cut for short sequences.
 
 Numerical optimizers select free positive parameters and coordinate systems.
 Ball arithmetic then checks their effect, including nonorthogonality of the
@@ -6,7 +6,8 @@ spectral basis and the residual of each low-rank product.
 """
 import torch
 
-from .vit_interval import Ball, cat
+from .transformer import DEFAULT_SCORE_SCALE, VIT_GUARD
+from .vit_interval import Ball, cat, half_scale
 
 
 def _b(x):
@@ -102,7 +103,7 @@ def _balance(x, y):
     return (y.mid.norm(dim=0) / x.mid.norm(dim=0).clamp_min(1e-18)).clamp(.001, 1000.).sqrt()
 
 
-def _attention(t, direction, aggregate=False, recenter=True):
+def _attention(t, direction, aggregate=False, recenter=True, *, score_scale=DEFAULT_SCORE_SCALE):
     """Enclose a scalar attention residual as -offset minus squared forms."""
     p, v = _b(t["p"]), _b(t["v"])
     dt, er, cross = (_b(t[name]) for name in ("dt", "er", "cross"))
@@ -157,13 +158,16 @@ def _attention(t, direction, aggregate=False, recenter=True):
     q = u.transpose(-1, -2) @ _b(t["qgen"])
     key = vh @ _b(t["kgen"])
     a = _balance(q, key)
-    # The original query/key dot product has scale 1/4.
-    dot = (q * a - key / a) * sigma.sqrt()[..., None] * .25
+    # Each squared factor carries scale/4, so its multiplier must
+    # enclose sqrt(scale)/2. The quarter-scale case is exactly binary.
+    multiplier = (.25 if score_scale == .25
+                  else Ball(p.mid.new_full((), score_scale)).sqrt() * .5)
+    dot = (q * a - key / a) * sigma.sqrt()[..., None] * multiplier
     mats = [rem_factor.flatten(1),product.flatten(1),dot.flatten(1)]
     if aggregate:
         # Centered cross is c_j - E_p c. The nonnegative coefficient
         # penalty_j |c_j - E_p c| is bounded after collecting like terms.
-        # For each |Q_i K_j|/4, distribute the payment between the two
+        # For each scale * |Q_i K_j|, distribute the payment between the two
         # vector squares. All queries and projected terms share their basis.
         mass_c = (pair_weight + cubic + penalty*(1-2*p) + p*penalty.sum(-1,True))
         major = Ball(mass_c.hi.clamp_min(0.))
@@ -171,8 +175,9 @@ def _attention(t, direction, aggregate=False, recenter=True):
         qn = q0.mid.square().sum((0,3)).sqrt()
         kn = k0.mid.square().sum((0,3)).sqrt()
         balance = (kn[:,None,:]/qn[:,:,None].clamp_min(1e-12)).clamp(1.e-4,1.e4)
-        aq = (major*balance).sum(-1)*.125
-        ak = (major/balance).sum(-2)*.125
+        half = half_scale(score_scale, p)
+        aq = (major*balance).sum(-1)*half
+        ak = (major/balance).sum(-2)*half
         mats += [(q0*aq.sqrt()[...,None]).flatten(1),(k0*ak.sqrt()[...,None]).flatten(1)]
     return offset,mats
 
@@ -190,24 +195,25 @@ def quadratic(net, tape, weights, center, radius, width=.45, rounds=6, joint=Fal
               aggregate=False, positive=.45, proposal=None):
     """Return one scalar certified lower enclosure, with radius in patch order."""
     weights, center, radius = map(_b, (weights, center, radius))
-    if radius.shape == (1, 4, 768):
+    shape = net.params.patch_shape
+    if radius.shape == (1, *shape):
         radius = radius[0]
-    if (net.k != 16 or net.depth != 2 or len(tape) != 2 or
-            weights.mid.shape != (48,) or radius.mid.shape != (4, 768) or
-            center.mid.ndim != 0 or center.mid.dtype != torch.float64):
-        raise ValueError("expected a scalar margin of the PGD transformer")
+    if (not net.params.tight or len(tape) != net.depth
+            or weights.shape != (net.layout.width,) or radius.shape != shape
+            or center.mid.ndim != 0 or center.mid.dtype != torch.float64):
+        raise ValueError("expected one margin with a complete tight attention tape")
     val = center
-    ones = Ball(weights.mid.new_ones(5, 1))
-    a = (weights * net._scale("2.1.")) * ones / 5.
+    ones = Ball(weights.mid.new_ones(net.layout.tokens, 1))
+    a = (weights * net._scale(net.params.final_norm)) * ones / net.layout.tokens
     factors = []
     pending = []
     recenter = proposal is not None and 'shifts' in proposal
     if recenter and not joint:
         raise ValueError('affine corrections require the joint objective')
-    for i in (1, 0):
+    for i in reversed(range(net.depth)):
         state = tape[i]
-        m = net.mat[6*i:6*i+6]
-        b = a @ m[5].T
+        block = net.params.blocks[i]
+        b = a @ block.reduce.weight.T
         c, r = _b(state["fc"]), _b(state["fr"])
         active = (c - r).lo >= 0
         mixed = ~(active | ((c+r).hi <= 0))
@@ -251,27 +257,28 @@ def quadratic(net, tape, weights, center, radius, width=.45, rounds=6, joint=Fal
             adj = b*slope+delta
         else:
             adj = b*slope
-        a = a + ((adj) @ m[4].T) * net._scale(f"1.{i}.1.fn.0.norm.")
-        d = (a @ m[3].T).reshape(5, 3, 16).transpose(0, 1)
+        a = a + ((adj) @ block.expand.weight.T) * net._scale(block.mlp_norm)
+        d = net.layout.split(a @ block.output.weight.T)
         val = val - (Ball(d.rad) * _b(state["yr"])).sum()
         d = Ball(d.mid)
-        offset, mats = _attention(state, d, aggregate=aggregate and i==1, recenter=recenter)
+        offset, mats = _attention(state, d, aggregate=aggregate and i == net.depth-1,
+                                  recenter=recenter, score_scale=net.params.score_scale)
         val = val - offset
         factors.extend(mats)
         q, k, v, p = (_b(state[name]) for name in ("q", "k", "v", "p"))
         dv = d @ v.transpose(-1, -2)
-        ds = p * (dv - (dv*p).sum(-1, keepdim=True)) * .25
+        ds = p * (dv - (dv*p).sum(-1, keepdim=True)) * net.params.score_scale
         routes = (ds @ k, ds.transpose(-1, -2) @ q, p.transpose(-1, -2) @ d)
         h = []
-        for z, w, name in zip(routes, m[:3], ("rq", "rk", "rv")):
+        for z, projection, name in zip(routes, block.qkv, ("rq", "rk", "rv")):
             # The route multiplies a centered deviation, bounded by the
             # corresponding forward radius. Pay for the interval remainder
             # exactly once before backpropagating the nominal coefficient.
             val = val - (Ball(z.rad) * _b(state[name])).sum()
-            h.append(Ball(z.mid).transpose(0, 1).reshape(5, 48) @ w.T)
-        a = a + (h[0]+h[1]+h[2]) * net._scale(f"1.{i}.0.fn.0.norm.")
+            h.append(net.layout.join(Ball(z.mid)) @ projection.weight.T)
+        a = a + (h[0]+h[1]+h[2]) * net._scale(block.attention_norm)
 
-    dx = (a[1:] @ net.w["0.projection.weight"].flatten(1)) * radius
+    dx = (a[1:] @ net.params.patch_weight.flatten(1)) * radius
     n = max(len(x) for x in factors)
     if joint:
         g = cat([_pad(x,n).T for x in factors],0)
@@ -296,10 +303,10 @@ def tighten_last(net,tape,weights,deadline):
     """
     import time
     t = dict(tape[-1])
-    m = net.mat[6:]
-    scale = net._scale('1.1.1.fn.0.norm.')
-    aw = (m[3] @ (scale[:,None]*m[4])).reshape(3,16,-1)
-    b = ((weights*net._scale('2.1.'))/5) @ m[5].T
+    block = net.params.blocks[-1]
+    scale = net._scale(block.mlp_norm)
+    aw = (block.output.weight @ (scale[:,None]*block.expand.weight)).reshape(net.layout.heads, net.layout.head_dim, -1)
+    b = ((weights*net._scale(net.params.final_norm))/net.layout.tokens) @ block.reduce.weight.T
     mixed = ((t['fc']-t['fr']).lo<0)&((t['fc']+t['fr']).hi>0)
     n = len(t['qgen'])
     linear = t['fg'][:n]
@@ -309,7 +316,7 @@ def tighten_last(net,tape,weights,deadline):
     for idx in priority.flatten().argsort(descending=True)[:int((priority>0).sum())].tolist():
         if time.monotonic()+2.>=deadline:
             break
-        token,channel = divmod(idx,96)
+        token,channel = divmod(idx, net.params.gate_shape[-1])
         sel = slice(token,token+1)
         part = {k:t[k][:,sel] for k in ('p','bias','cross','rt','er')}
         part.update(qgen=t['qgen'][:,:,sel], dt=t['dt'][:,:,sel],
@@ -317,7 +324,7 @@ def tighten_last(net,tape,weights,deadline):
         direction = aw[:,None,:,channel]
         highs = []
         for d in (direction,-direction):
-            offset,factors = _attention(part,d,recenter=False)
+            offset,factors = _attention(part, d, recenter=False, score_scale=net.params.score_scale)
             highs.append((offset+_energy(cat([x.T for x in factors]),5)).hi)
         new = torch.maximum(*highs)
         if bool(torch.isfinite(new)&(new>=0)&(new<eps[token,channel])):
@@ -326,7 +333,7 @@ def tighten_last(net,tape,weights,deadline):
     from .vit_interval import fresh
     t['fg'] = cat((linear,fresh(eps)))
     t['fr'] = Ball((linear.abs().sum(0)+eps).hi)
-    return [tape[0],t],count
+    return [*tape[:-1], t], count
 
 
 @torch.no_grad()
@@ -341,7 +348,7 @@ def optimize_cut(net,tape,weights,center,radius,deadline,steps=8,*,recenter=Fals
         v = quadratic(net,tape,weights,center,radius,width=.38,joint=True,
                       aggregate=True,positive=.06,proposal=proposal)
         verified.append(float(v))
-        if float(v)>1e-5:
+        if float(v)>VIT_GUARD:
             break
         x = proposal['x']
         rate = min(.6,2./(j+2))

@@ -77,6 +77,20 @@ class VNNLibSpecCreator(BaseSpecCreator):
     """
     
     DEFAULT_CONFIG = "vnnlib_default"
+
+    @override
+    def _get_model_io_shapes(self, model: nn.Module, sample_input: torch.Tensor):
+        """Validate against the importer's checked geometry when available.
+
+        A lifted output, packed input or other wrapper changes the contract
+        and must use the general shape probe. Neither path supplies bounds.
+        """
+        if isinstance(model, torch.fx.GraphModule) and not model.training:
+            from .onnx_conv import ConvShapes
+            shapes = model.meta.get("act_io")
+            if isinstance(shapes, ConvShapes) and sample_input.shape == shapes.input:
+                return shapes.input, shapes.output
+        return super()._get_model_io_shapes(model, sample_input)
     
     @override
     def create_specs_for_data_model_pairs(

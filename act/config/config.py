@@ -5,9 +5,23 @@ from dataclasses import dataclass, field, fields, replace
 from importlib import import_module
 import math
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, get_args, get_type_hints
 
 import yaml
+
+from act.config.bab_options import (
+    CAPPED_AUTO_BATCH_FLOOR,
+    CAPPED_FRONTIER_MEM_SAFETY,
+    NO_REFINEMENT_MODE,
+    BaBSections,
+    BatchOptions,
+    ClimbOptions,
+    FrontierOptions,
+    ProbeOptions,
+    RefinementOptions,
+    SearchOptions,
+    TerminalOptions,
+)
 
 _BACKEND_YAML = Path(__file__).parent / "backend.yaml"
 _NETGEN_YAML = Path(__file__).parent / "gen_act_net.yaml"
@@ -26,7 +40,8 @@ _VALID_REGISTRY_MODES = {"intersection", "union"}
 _VALID_COVERAGE_MODES = {"basic", "full"}
 VALID_SOLVER_TIERS: Final[tuple[str, ...]] = ("lp", "dual", "dual_alpha", "dual_alpha_eta")
 CLIMB_SOLVER_TIER: Final[str] = VALID_SOLVER_TIERS[-1]
-NO_REFINEMENT_MODE: Final[str] = "none"
+_CHILD_POLICIES: Final = get_args(get_type_hints(SearchOptions)["child_policy"])
+_KFSB_REDUCTIONS: Final = get_args(get_type_hints(FrontierOptions)["kfsb_reduceop"])
 # Descendant reuse of the root box's forward bounds (``bab.root_bounds_reuse``).
 #
 #   value          | root dict passed to children | split-derived refresh
@@ -35,6 +50,7 @@ NO_REFINEMENT_MODE: Final[str] = "none"
 #   plain          | yes, untouched               | no
 #   split_refresh  | yes                          | tf_forward.refresh_bounds +
 #                  |                              | per_subproblem_refine
+#   split_refresh_linear adds affine halfspaces when supported.
 VALID_ROOT_BOUNDS_REUSE: Final[tuple[str, ...]] = (
     "none", "plain", "split_refresh", "split_refresh_linear",
 )
@@ -74,13 +90,6 @@ NEURON_BRANCHING_METHODS: Final[tuple[str, ...]] = (
     "witness_residual",
 )
 TOP_K_INCOMPATIBLE_BOUNDINGS: Final[tuple[str, ...]] = VALID_BOUNDINGS[4:]
-VALID_BERT_METHODS: Final[tuple[str, ...]] = (
-    "planar",
-    "rule",
-    "alpha",
-    "ibp",
-    "discrete",
-)
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -114,6 +123,7 @@ BERT_METHOD_TIERS: Final[dict[str, str]] = {
     "ibp": "dual",
     "discrete": "dual",
 }
+VALID_BERT_METHODS: Final[tuple[str, ...]] = tuple(BERT_METHOD_TIERS)
 
 
 def normalize_bert_method(method: str) -> str:
@@ -152,310 +162,57 @@ SEARCH_DEPENDENCIES: Final = {
 
 
 @dataclass
-class BaBConfig:
-    """Configuration for Branch-and-Bound verification algorithm.
+class BaBConfig(
+    SearchOptions, ProbeOptions, BatchOptions, RefinementOptions,
+    ClimbOptions, TerminalOptions, FrontierOptions,
+):
+    """Flat runtime and serialization API for the typed BaB sections.
 
-    Construction::
-
-        BaBConfig()                     # programmatic defaults
+    Dataclasses collect fields in reverse base-class order. This keeps the
+    original constructor, field order, CLI metadata and pickle path intact.
+    New profiles can use BaBSections and validate once after combining them.
     """
 
-    max_depth: int = 20
-    max_nodes: int = 2000
-    frontier_cap: int = 0
-    frontier_mem_safety: float = 0.0
-    """CUDA managed-memory fraction; zero preserves the existing unplanned path."""
-    frontier_offload: bool = True
-    """Allow host frontier storage when the CUDA memory planner is enabled."""
-    frontier_lane_window: int = 0
-    """Recent waves whose measured bytes per lane set the planner's lane estimate;
-    zero keeps the maximum over every wave of the run."""
-    spec_row_lanes: bool = False
-    """Give each spec row left unproven by the root presolve its own BaB lane, so
-    every row gets its own split tree instead of one tree shared by all rows
-    (properties whose rows must all hold; UNSAFE_LINEAR has no presolve and keeps
-    one lane). Requires CLIMB off: a core proved for one row does not hold for
-    another."""
-    top_k: int = 0
-    """Cap on how many pooled subproblems a single BaB wave may pop, independently
-    of the batch size. 0 = unbounded. Honoured by the TopKBounding family
-    (depth_bound_blend / greedy / annealed / diverse_split_signs); raises
-    ValueError with random / mcts, which do not rank the pool by an order
-    function. Unlike frontier_cap this never discards work: the remainder stays
-    pooled, so a smaller top_k only re-sorts priorities more often."""
+    @classmethod
+    def from_sections(cls, sections: BaBSections) -> BaBConfig:
+        """Combine independent sets of options and validate their dependencies."""
+        values = {}
+        for group in fields(BaBSections):
+            section = getattr(sections, group.name)
+            if type(section) is not group.default_factory:
+                raise ConfigError(f"Invalid BaB section {group.name!r}")
+            declared = {item.name for item in fields(section)}
+            extra = vars(section).keys() - declared
+            if extra:
+                names = ", ".join(sorted(extra))
+                raise ConfigError(f"Unknown option(s) in BaB section {group.name!r}: {names}")
+            values.update(vars(section))
+        return cls(**values)
 
-    input_split_fanout: int = 2
+    def to_sections(self) -> BaBSections:
+        """Return a detached profile for editing without changing an active run."""
+        sections = BaBSections()
+        for group in fields(sections):
+            section = getattr(sections, group.name)
+            for option in fields(section):
+                setattr(section, option.name, getattr(self, option.name))
+        return sections
 
-    branching_method: str = "random"
-    kfsb_candidates: int = 7
-    kfsb_reduceop: Literal["max", "min"] = "max"
-    bounding: str = "random"
-    bounding_depth_weight: float = 0.5
-    bounding_bound_weight: float = 0.5
-    sa_cooling_rate: float = 0.99
-    mcts_exploration: float = 1.0
-    mcts_lambda: float = 0.5
-    mcts_virtual_loss: float = 1.0
+    def apply_allocator_limit(self, allocator_bytes: int | None) -> None:
+        """Adapt this run's wave and refinement budgets to an installed CUDA ceiling.
 
-    # Dual-tier solver knobs — support solver_tier="dual_alpha_eta" with
-    # Iterative slope + Lagrange-multiplier optimization for the dual backward pass.
-    solver_tier: str = "lp"
-    """Solver tier for BaB bound computation.
-    Valid: 'lp', 'dual', 'dual_alpha', 'dual_alpha_eta'."""
-
-    terminal_lp_enabled: bool = False
-    """Solve candidate-less lanes with independently checked terminal LP evidence."""
-    climb_terminal_cores: bool = True
-    """Publish root-box terminal LP cores; theta-budget subsets need their own LP proof."""
-    milp_escalation: bool = False
-    """Try a bounded exact ReLU MILP after unresolved root tiers, before BaB."""
-    milp_max_variables: int = 2000
-    """Maximum variables, including ReLU binaries, in the optional MILP."""
-    milp_max_constraints: int = 2000
-    """Maximum linear constraints in the optional MILP."""
-    milp_timeout: float = 60.0
-    """MILP seconds, additionally capped by the shared remaining deadline."""
-
-    climb_enabled: bool = False
-    """Enable query-local CLIMB certificate replay and core propagation."""
-    climb_tensor_frontier: bool = False
-    """Store plain CLIMB frontier rows in a compact activation-column slab."""
-    climb_tensor_lift: bool = False
-    """Match learned cores directly on activation columns; requires the tensor frontier."""
-    climb_core_source: str = "replay"
-    """Core evidence: 'replay' re-runs certified rows; 'mask' reads the plain-mode branching
-    pass's zero-cost literals; 'mask+check' computes both and asserts they agree.
-    Both mask modes require root_bounds_reuse='plain', climb_theta=0 and climb_recheck_k=0."""
-    climb_relations: str = "off"
-    """Root relations r_j <= r_i of ReLU pairs with lb(z_i - z_j) > 0: 'cores' inserts each
-    empty sign pair {z_j >= 0, z_i <= 0} as a core before the search; 'cores+bound' also adds
-    lambda * (r_j - r_i), lambda >= 0 optimized with eta per row, to every bound.
-    Requires CLIMB with root_bounds_reuse='plain'. Independent replay currently
-    admits plain CPU float32/float64 Dense/ReLU chains on explicit input boxes."""
-    climb_relation_pairs_cap: int = 64
-    """Maximum sample-ordered candidates replayed per ReLU layer."""
-    climb_tensor_merge: bool = False
-    """Merge complementary rows directly on the tensor frontier's columns; requires
-    climb_tensor_frontier. Whether to merge at all stays with climb_merge_enabled."""
-    climb_merge_guard: str = "undo"
-    """Pairs allowed to merge: 'undo' refuses a union that rebuilds a bounded unresolved row
-    unless propagation restricted a side since; 'revision' requires that the core revision
-    grew since either row last changed (requires climb_tensor_merge)."""
-    climb_fold: str = "off"
-    """'columns': at each wave start, columns on which every live row has the same nonzero
-    sign join the plan row m; the root bounds of those neurons are clamped once, Lift ignores
-    them, and a core read afterwards is stored as c plus m. Requires climb_tensor_frontier and
-    no climb_complement_bounding."""
-    climb_wave_blocks: int = 1
-    """Bound each popped wave in this many blocks, in pop order. Block b is lifted against the
-    cores as they stood after block b - 2 (rows it removes are never bounded); its unresolved
-    rows branch into the frontier for the next wave. Values above 1 require climb_tensor_lift."""
-    climb_wave_overlap: bool = False
-    """Run the wave blocks' Lift on a second CUDA stream, overlapping the bound of the block
-    before; same rows and results as without it. Requires climb_wave_blocks > 1."""
-    climb_profile_syncs: bool = False
-    """Count the host synchronizations of every CLIMB wave on CUDA (climb_host_syncs in the
-    metadata and trace) through CUDA sync debug mode, which warns on each one; a profiling
-    switch that slows the run. Off, climb_host_syncs reads 0."""
-    climb_coarsening_enabled: bool = True
-    """Apply literal-budget coarsening before admitting replay-certified cores."""
-    climb_propagation_enabled: bool = True
-    """Apply learned cores to pending and active subproblems; false also disables merging."""
-    climb_merge_enabled: bool = False
-    climb_merge_min_proof_rate: float = 0.05
-    """Merge complementary root-domain rows to a fixed point on an unseen core, then rebound."""
-    climb_complement_bounding: bool = False
-    """Bound each new core's deepest-decision complement once on the root domain."""
-    climb_steer: bool = False
-    """Bias finite BranchingScores by core frequency without changing conditions."""
-    climb_presplit_propagation_enabled: bool = True
-    """Run propagation and merge before splitting; false defers both to the next pre-bound step."""
-    climb_theta: float = 0.0
-    """Fraction of slack available to the vector deletion budget; exact zero costs need none."""
-    climb_delta_abs: float = 1e-9
-    """Absolute deletion-budget margin: delta = climb_delta_abs + climb_delta_rel * |slack|."""
-    climb_delta_rel: float = 1e-7
-    """Relative deletion-budget margin: delta = climb_delta_abs + climb_delta_rel * |slack|."""
-    climb_recheck_k: int = 0
-    """Maximum dual lanes given one extra direct replay after budget coarsening."""
-    climb_max_cores: int = 1024
-    """Maximum retained cores after subsumption and deterministic eviction."""
-    climb_propagate_core_chunk: int = 4096
-    """Cores per propagate matmul chunk (memory only; the fixpoint is chunk-independent)."""
-
-    provenance_enabled: bool = False
-    """Track logical BaB node ids and parent ids in TopKBounding."""
-
-    eta_only_children: bool = False
-    """Freeze alpha in child subproblems (depth > 0): children inherit the
-    parent's optimized alpha and refine only the split multipliers (eta).
-    Cuts the per-node Adam graph and, combined with root_bounds_reuse,
-    removes the per-iteration forward pass entirely."""
-
-    presplit_levels: int = 0
-    """Pre-split the root's top-k scored unstable neurons into all 2^k sign
-    combinations before the main loop (LEAPS-style leap: descendants are
-    materialized directly, intermediate tree levels are never bounded). The
-    combinations exactly partition the root region, so soundness is
-    unaffected. Requires a dual tier with neuron branching state."""
-
-    intermediate_refine: str = NO_REFINEMENT_MODE
-    """Backward refinement of intermediate pre-activation bounds at the root:
-    'none' (off), 'auto' (refine activation layers whose mean width exceeds
-    intermediate_refine_ratio x the median - targets wide fan-in
-    concretization loss), 'all' (every unstable activation layer)."""
-
-    intermediate_refine_ratio: float = 10.0
-    """Width-blowup threshold multiplier for intermediate_refine='auto'."""
-    intermediate_refine_max_tensor_mib: float = 0.0
-    """Extra refinement tensor budget in MiB; zero leaves existing chunks unchanged."""
-    intermediate_refine_iters: int = 20
-    """Adam iterations per root refinement chunk; 0 = one fixed-slope backward pass."""
-
-    root_bounds_reuse: str = "none"
-    """Reuse of the root box's forward bounds by descendants (dual tiers).
-    Valid: 'none', 'plain', 'split_refresh', 'split_refresh_linear'.
-
-    Sound by monotonicity: a child box is contained in the root box, so the
-    root's per-layer bounds remain valid over-approximations. Children only
-    override the INPUT/INPUT_SPEC bounds with their own sub-box; intermediate
-    ReLU relaxations stay at root tightness, with branching gains recovered by
-    the input-term concretization and the eta split multipliers. Eliminates
-    the per-node forward pass (the dominant time and memory cost).
-
-    'none' re-propagates per node. Both reuse modes override the INPUT and
-    INPUT_SPEC entries of the reused dict with each lane's own sub-box;
-    'plain' stops there, while 'split_refresh' additionally hardens the dict
-    with the split-derived interval refresh plus per_subproblem_refine. So
-    'plain' is the split-independent reference: it skips only the
-    split-derived tightening, not the per-lane input override.
-    'split_refresh_linear' additionally uses affine/ReLU-chain halfspaces;
-    unsupported graphs retain the conservative interval refresh."""
-
-    climb_lin_support_refinement: bool = True
-    """Keep only sufficient winning halfspace supports in linear refresh.
-    False retains all same-frame halfspace dependencies conservatively."""
-
-    per_subproblem_refine: str = NO_REFINEMENT_MODE
-    """Per-subproblem sparse backward refinement of intermediate bounds in the
-    BaB loop (requires root_bounds_reuse != 'none'): 'none' (off), 'tail' (last two
-    unstable activation layers), 'all' (every unstable activation layer). For
-    each child batch, the split-hardened bounds are re-tightened by a K-lane
-    backward pass over the unstable-neuron union only (stable phases are
-    exact, so refining them gains nothing), so splits propagate relationally
-    downstream instead of only through the interval refresh."""
-
-    per_subproblem_refine_iters: int = 0
-    """Adam iterations for per-subproblem refine rows (0 = single fixed-slope
-    backward, cheapest)."""
-
-    per_subproblem_refine_rows_cap: int = 64
-    """Max refined neurons per layer per batch (top-cap by interval width);
-    bounds the K x 2*cap backward cost."""
-
-    presolve_time_fraction: float = 0.0
-    """Root work window as a fraction of the BaB timeout, measured from BaB
-    entry. 0.0 means the root may use the remaining total timeout."""
-
-    child_n_iters: int = 0
-    """Alpha/eta iterations for optimized all-child batches. 0 uses
-    ``DualConfig.n_iters`` on every batch."""
-
-    root_warm_n_iters: int = 0
-    """Alpha/eta iterations for a root batch warm-started from the root presolve.
-    0 uses ``DualConfig.n_iters``."""
-
-    auto_batch_safety: float = 0.55
-    """Fraction of GPU memory the auto batch sizer (max_batch_size='auto') may
-    target; lowered on a shared GPU. The sizer also never exceeds 90% of the
-    currently-reclaimable memory (free + this process's reserved cache)."""
-
-    auto_batch_cap: int = 1024
-    """Hard upper bound on the auto-sized batch (also the CPU fallback)."""
-
-    auto_batch_floor: int = 8
-    """Lower bound on the auto-sized batch."""
-
-    multi_split_levels: int = 1
-    """Simultaneous neuron splits per branching step (gain branching only).
-    Each lane splits its top-k scored neurons jointly into all 2^k sign
-    combinations. Joint splits are super-additive: the bound gain of
-    constraining k neurons together exceeds the sum of the k individual
-    split gains, because the split multipliers are optimized jointly
-    against all constraints.     1 = single-split behavior."""
-
-    ramp_split_levels: int = 1
-    """Joint splits per step while a convolutional frontier is narrow. A wave's
-    cost there barely depends on K, so widening early spends fewer waves."""
-
-    ramp_split_lanes: int = 0
-    """Branching lanes below which ``ramp_split_levels`` applies; 0 disables it."""
-
-    llm_probe_enabled: bool = False
-    llm_probe_backend: str = "mock"
-    llm_probe_model: str = ""
-    llm_probe_base_url: str = ""
-    llm_probe_api_key_env: str = ""
-    llm_probe_temperature: float = 0.0
-    llm_probe_timeout: float = 30.0
-    llm_probe_max_candidates: int = 8
-    llm_probe_max_candidates_total: int = 1024
-    llm_probe_neuron_topk: int = 512
-    llm_probe_cadence: int = 1
-    llm_probe_history: int = 8
-    llm_probe_max_failures: int = 3
-    llm_probe_decisions: str = "split,frontier,refine"
-    """Comma-separated decision types the LLM may steer: 'split' (joint neuron
-    split depth), 'frontier' (wave width), 'refine' (per-subproblem refinement),
-    'neuron' (joint neuron-group selection), 'input_split' (which input
-    dimension to bisect and its fanout, input-domain-splitting BaB only)."""
-    llm_probe_log: bool = False
-
-    method: str | None = None
-    # Optional search and bound refinement strategies.
-    kfsb_top2: bool = field(default=False, metadata={"vnncomp": "probe two distinct candidates"})
-    kfsb_compact: bool = field(default=False, metadata={"vnncomp": "reuse shared intervals during probes"})
-    phase_cuts: bool = field(
-        default=False, metadata={"vnncomp": "propagate certified two- and three-neuron implications"})
-    multi_bounds: bool = field(
-        default=False, metadata={"vnncomp": "project cached joint supports onto child intervals"})
-    multi_dual: bool = field(default=False, metadata={"vnncomp": "add sparse joint ReLU cuts to the optimized dual"})
-    recover_witness: bool = field(default=False, metadata={"vnncomp": "recover feasible witnesses from dual iterates"})
-    phase_lp: bool = field(
-        default=False, metadata={"vnncomp": "recover primal candidates from fixed ReLU patterns before root refinement"})
-    interval_root: bool = field(
-        default=False, metadata={"vnncomp": "seed backward refinement from cheap interval bounds"})
-    root_screen_only: bool = False
-    column_cuts: bool = field(
-        default=False, metadata={"vnncomp": "allocate objective slack to correlated residual bounds"})
-    shifted_cuts: bool = field(default=False, metadata={"vnncomp": "share dual slack with unbranched preactivations"})
-    expand_cuts: bool = field(
-        default=False, metadata={"vnncomp": "widen the residual basis when a short first pass cannot close a row"})
-    reuse_dual: bool = field(
-        default=False, metadata={"vnncomp": "start from projected sign tables and replay inherited column prices"})
-    replay_prices: bool = field(
-        default=False, metadata={"vnncomp": "inherit column price proposals with fresh child support checks"})
-    bias_columns: bool = field(
-        default=False, metadata={"vnncomp": "prioritize negative residual coefficients when expanding column cuts"})
-    full_columns: bool = field(
-        default=False, metadata={"vnncomp": "expand replay to all residual columns within the matrix budget"})
-    lane_columns: bool = field(
-        default=False, metadata={"vnncomp": "split and replay residual columns independently in each live domain"})
-    climb_lift_rows: bool = field(
-        default=False, metadata={"vnncomp": "replay partial activation proofs before bounding new children"})
-    pattern_pivot: bool = field(
-        default=False, metadata={"vnncomp": "try nearby activation patterns after a near-tie in the root LP"})
-    screen_rows: bool = field(
-        default=False, metadata={"vnncomp": "optimize only rows unresolved by the initial fixed dual pass"})
-    substitute: bool = field(default=False, metadata={"vnncomp": "try affine residual substitution for open root rows"})
-    substitution_candidates: int = field(
-        default=128, metadata={"vnncomp": "maximum number of preactivation rows in the substitution basis"})
-    climb_probes: bool = field(
-        default=False, metadata={"vnncomp": "apply certified phase exclusions from kFSB to the same parent's children"})
-    climb_by_row: bool = field(default=False, metadata={"vnncomp": "isolate CLIMB libraries by original output row"})
-    child_policy: Literal["full", "shared", "adaptive"] = field(
-        default="full", metadata={"vnncomp": "choose a child relaxation policy"})
-    profile_search: bool = field(default=False, metadata={"vnncomp": "emit component timings and root rows"})
+        This applies equally to a user ceiling and an automatic shared-memory
+        ceiling. Reserve at most one sixty-fourth for each refinement tensor
+        with a one-MiB minimum chunk. Retain any smaller explicit chunk size.
+        """
+        if allocator_bytes is None:
+            return
+        self.auto_batch_floor = CAPPED_AUTO_BATCH_FLOOR
+        if self.frontier_mem_safety == 0:
+            self.frontier_mem_safety = CAPPED_FRONTIER_MEM_SAFETY
+        refine_cap = max(1, allocator_bytes // (64 * 2**20))
+        self.intermediate_refine_max_tensor_mib = min(
+            self.intermediate_refine_max_tensor_mib or refine_cap, refine_cap)
 
     def __post_init__(self) -> None:
         self.validate()
@@ -464,22 +221,27 @@ class BaBConfig:
             if self.solver_tier == "lp":
                 self.solver_tier = solver_tier
 
-    def requires_optimized_search(self) -> bool:
-        """These searches need root reuse and an optimized ReLU relaxation."""
-        return (self.substitute or self.screen_rows or self.phase_cuts or self.multi_bounds
-                or self.multi_dual or self.climb_probes or self.climb_by_row or self.child_policy != "full")
-
     def validate(self) -> None:
-        """Raise ConfigError for an invalid or unsound combination of fields.
+        """Recheck mutable options before search, preserving the first error reported."""
+        self._validate_search_dependencies()
+        self._validate_solver_and_branching()
+        self._validate_climb_modes()
+        self._validate_resource_limits()
+        self._validate_climb_budgets()
+        self._validate_iteration_budgets()
+        if self.top_k > 0 and self.bounding in TOP_K_INCOMPATIBLE_BOUNDINGS:
+            raise ConfigError(
+                f"top_k={self.top_k} is not supported by bounding={self.bounding!r}; "
+                f"it applies only to the order-ranked pools {TOP_K_BOUNDINGS}"
+            )
 
-        The dataclass is mutable, so verify_bab_batched calls this again before it runs.
-        """
-        if self.child_policy not in ("full", "shared", "adaptive"):
+    def _validate_search_dependencies(self) -> None:
+        if self.child_policy not in _CHILD_POLICIES:
             raise ConfigError("unknown child policy")
         if type(self.substitution_candidates) is not int or self.substitution_candidates < 1:
             raise ConfigError("substitution_candidates must be a positive integer")
         if self.requires_optimized_search():
-            if (self.solver_tier != "dual_alpha_eta" or self.root_bounds_reuse == "none"
+            if (self.solver_tier != CLIMB_SOLVER_TIER or self.root_bounds_reuse == "none"
                     or self.climb_enabled or self.climb_tensor_frontier):
                 raise ConfigError("experimental search requires dual_alpha_eta, root reuse and no global CLIMB")
         if (self.kfsb_top2 or self.kfsb_compact or self.climb_probes) and self.branching_method != "kfsb":
@@ -495,10 +257,12 @@ class BaBConfig:
                 for parent in required:
                     if not getattr(self, parent):
                         raise ConfigError(f"{option} requires {parent}")
+
+    def _validate_solver_and_branching(self) -> None:
         if (isinstance(self.kfsb_candidates, bool)
                 or not isinstance(self.kfsb_candidates, int) or self.kfsb_candidates < 1):
             raise ConfigError("kfsb_candidates must be a positive integer")
-        if self.kfsb_reduceop not in ("max", "min"):
+        if self.kfsb_reduceop not in _KFSB_REDUCTIONS:
             raise ConfigError("kfsb_reduceop must be max or min")
         if self.solver_tier not in VALID_SOLVER_TIERS:
             raise ConfigError(
@@ -513,6 +277,8 @@ class BaBConfig:
                 f"Invalid root_bounds_reuse {self.root_bounds_reuse!r}; "
                 f"expected {VALID_ROOT_BOUNDS_REUSE}"
             )
+
+    def _validate_climb_modes(self) -> None:
         if self.climb_core_source not in VALID_CLIMB_CORE_SOURCES:
             raise ConfigError(
                 f"Invalid climb_core_source {self.climb_core_source!r}; "
@@ -539,6 +305,8 @@ class BaBConfig:
         if (isinstance(self.climb_wave_blocks, bool) or not isinstance(self.climb_wave_blocks, int)
                 or self.climb_wave_blocks < 1):
             raise ConfigError("climb_wave_blocks must be a positive integer")
+
+    def _validate_resource_limits(self) -> None:
         if self.top_k < 0:
             raise ConfigError(f"top_k must be non-negative, got {self.top_k}")
         if not math.isfinite(self.frontier_mem_safety) or not 0.0 <= self.frontier_mem_safety <= 1.0:
@@ -561,6 +329,8 @@ class BaBConfig:
                 raise ConfigError(f"{name} must be a positive integer")
         if not math.isfinite(self.milp_timeout) or self.milp_timeout <= 0.0:
             raise ConfigError("milp_timeout must be finite and positive")
+
+    def _validate_climb_budgets(self) -> None:
         if not math.isfinite(self.climb_theta) or not 0.0 <= self.climb_theta <= 1.0:
             raise ConfigError("climb_theta must be finite and in [0, 1]")
         if not math.isfinite(self.climb_delta_abs) or self.climb_delta_abs < 0.0:
@@ -575,6 +345,8 @@ class BaBConfig:
             raise ConfigError("climb_max_cores must be positive")
         if self.climb_propagate_core_chunk < 1:
             raise ConfigError("climb_propagate_core_chunk must be positive")
+
+    def _validate_iteration_budgets(self) -> None:
         if (
             not math.isfinite(self.presolve_time_fraction)
             or not 0.0 <= self.presolve_time_fraction <= 1.0
@@ -594,11 +366,6 @@ class BaBConfig:
         if self.intermediate_refine_iters < 0:
             raise ConfigError(
                 f"intermediate_refine_iters must be non-negative, got {self.intermediate_refine_iters}"
-            )
-        if self.top_k > 0 and self.bounding in TOP_K_INCOMPATIBLE_BOUNDINGS:
-            raise ConfigError(
-                f"top_k={self.top_k} is not supported by bounding={self.bounding!r}; "
-                f"it applies only to the order-ranked pools {TOP_K_BOUNDINGS}"
             )
 
 
@@ -736,8 +503,9 @@ class DualConfig:
     """Minimum bound improvement that resets the stagnation counter."""
 
     stop_when_verified: bool = False
+    """Stop once every lane is certified."""
     cuda_graph: bool = False
-    """Stop once every lane is certified; disabled by default."""
+    """Allow CUDA graph replay during dual iterations."""
 
     max_time: float = 0.0
     """Optimization time limit in seconds; zero disables the limit."""
@@ -801,6 +569,23 @@ _BACKEND_SUBCONFIGS: Final[dict[str, tuple[type[Any], str]]] = {
 _BACKEND_SUBCONFIG_PREFIX: Final[dict[str, str]] = {
     name: prefix for name, (_, prefix) in _BACKEND_SUBCONFIGS.items()
 }
+
+
+def generation_overrides(path: str | Path) -> dict[str, Any]:
+    """Load generation YAML below CLI and environment overrides."""
+    try:
+        values = _load_yaml(Path(path))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigError(f"Cannot load generation config {path}: {exc}") from exc
+    names = {f.name for f in fields(GenerationConfig)}
+    if not isinstance(values, dict) or values.keys() - names:
+        raise ConfigError(f"Expected gen_act_net.yaml fields in {path}")
+    if "net_factory" in values:
+        factory = values["net_factory"]
+        if not isinstance(factory, dict) or not isinstance(factory.get("common"), dict):
+            raise ConfigError(f"Expected a net_factory.common mapping in {path}")
+    prefix = _BACKEND_SUBCONFIG_PREFIX["generation"]
+    return {prefix + name: value for name, value in values.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -934,66 +719,33 @@ class BackendConfig:
           - ``bab_enabled`` → top-level ``bab_enabled``
         """
         raw = _read_config_yaml(config_path, _BACKEND_YAML, "Backend config not found: {path}")
-        bab_presets = load_bab_presets()
-
-        backend_raw: dict[str, Any] = raw.get("backend", {})
-        subconfig_raw = {
-            name: (
-                _load_yaml(_NETGEN_YAML) if _NETGEN_YAML.exists() else {}
-            ) if name == "generation" else backend_raw.pop(name, {})
-            for name in _BACKEND_SUBCONFIGS
-        }
-        bab_enabled = subconfig_raw["bab"].pop("enabled", None)
-        subconfig_fields = {
-            name: {fld.name for fld in fields(subconfig_type)}
-            for name, (subconfig_type, _) in _BACKEND_SUBCONFIGS.items()
-        }
-        subconfig_overrides = {
-            name: {} for name in _BACKEND_SUBCONFIGS
-        }
-        top_overrides: dict[str, Any] = {}
-        for k, v in overrides.items():
-            for name, (_, prefix) in _BACKEND_SUBCONFIGS.items():
-                field_name = k.removeprefix(prefix)
-                if k.startswith(prefix) and field_name in subconfig_fields[name]:
-                    subconfig_overrides[name][field_name] = v
-                    break
+        # Named presets always come from the canonical file, even when a run
+        # supplies its own backend settings. Reuse the document on the common path.
+        bab_presets = (
+            load_bab_presets() if config_path
+            else _validate_bab_presets(raw.get("bab_presets"), _BACKEND_YAML)
+        )
+        top = raw.get("backend", {})
+        sections = {}
+        for name in _BACKEND_SUBCONFIGS:
+            if name == "generation":
+                sections[name] = _load_yaml(_NETGEN_YAML) if _NETGEN_YAML.exists() else {}
             else:
-                top_overrides[k] = v
+                sections[name] = top.pop(name, {})
+        enabled = sections["bab"].pop("enabled", None)
+        if enabled is not None:
+            top["bab_enabled"] = enabled
 
         subconfigs = {}
-        for name, (subconfig_type, _) in _BACKEND_SUBCONFIGS.items():
-            merged = {
-                key: value
-                for key, value in subconfig_raw[name].items()
-                if key in subconfig_fields[name]
-            }
-            merged.update(subconfig_overrides[name])
-            subconfigs[name] = subconfig_type(**merged)
+        for name, (kind, prefix) in _BACKEND_SUBCONFIGS.items():
+            explicit = _strip_prefixed_overrides(overrides, prefix, include_none=True)
+            subconfigs[name] = kind(**_merge_dataclass_fields(kind, sections[name], explicit))
 
-        # Build top-level config
-        top_fields = {fld.name for fld in fields(cls)} - {
-            "bab",
-            "generation",
-            "hybridz",
-            "gurobi",
-            "torchlp",
-            "dual",
-        }
-        top_merged: dict[str, Any] = {}
-        for k, v in backend_raw.items():
-            if k in top_fields:
-                top_merged[k] = v
-
-        if bab_enabled is not None:
-            top_merged["bab_enabled"] = bab_enabled
-
-        top_merged.update({k: v for k, v in top_overrides.items() if k in top_fields})
-
-        config = cls(
-            **subconfigs,
-            **top_merged,
-        )
+        # Keep top-level names such as bab_enabled and bab_max_batch_size.
+        # A caller cannot bypass validation by supplying an entire subsection.
+        values = _merge_dataclass_fields(cls, top, overrides)
+        values.update(subconfigs)
+        config = cls(**values)
         if config.bab_preset is not None:
             _select_bab_preset(config.bab_preset, bab_presets)
         return config
@@ -1001,6 +753,7 @@ class BackendConfig:
     def bab_preset_values(self, name: str) -> dict[str, Any]:
         """Return a validated named preset from the canonical backend YAML."""
         return load_bab_preset(name)
+
 
 def build_vnncomp_bab_config(
     config_label: str,
@@ -1026,18 +779,17 @@ def build_vnncomp_bab_config(
         "babsr" if config_label in VNNCOMP_CLIMB_PRESETS
         else config_label if config_label in ("fsb", "babsr") else "gain"
     )
-    common: dict[str, Any] = dict(
-        solver_tier=solver_tier,
-        branching_method=branching_method,
-        bounding="depth_bound_blend",
-        frontier_cap=25000,
-        max_depth=max_depth,
-        max_nodes=max_nodes,
-        root_bounds_reuse="split_refresh",
-        intermediate_refine="all",
-        presplit_levels=0,
-        eta_only_children=False,
-        multi_split_levels=max(1, int(multi_split_levels)),
+    profile = BaBSections(
+        frontier=FrontierOptions(
+            branching_method=branching_method,
+            bounding="depth_bound_blend",
+            frontier_cap=25000,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        ),
+        terminal=TerminalOptions(solver_tier=solver_tier),
+        refinement=RefinementOptions(root_bounds_reuse="split_refresh", intermediate_refine="all"),
+        batch=BatchOptions(multi_split_levels=max(1, int(multi_split_levels))),
     )
     dual_cfg = DualConfig(
         n_iters=dual_n_iters,
@@ -1047,24 +799,24 @@ def build_vnncomp_bab_config(
         incremental_start_enabled=True,
         per_class_alpha=True,
     )
+    if config_label == "gain+llm":
+        profile.probe = ProbeOptions(
+            llm_probe_enabled=True,
+            llm_probe_backend=llm_backend,
+            llm_probe_decisions=llm_decisions,
+            llm_probe_timeout=llm_timeout,
+            llm_probe_cadence=llm_cadence,
+            llm_probe_neuron_topk=llm_neuron_topk,
+            llm_probe_log=llm_log,
+        )
+        if llm_model:
+            profile.probe.llm_probe_model = llm_model
+
+    cfg = BaBConfig.from_sections(profile)
     if config_label in VNNCOMP_CLIMB_PRESETS:
         preset = load_bab_preset(config_label)
         preset.pop("solver_tier", None)
-        return replace(BaBConfig(**common), **preset), dual_cfg
-    if config_label != "gain+llm":
-        return BaBConfig(**common), dual_cfg
-    cfg = BaBConfig(
-        llm_probe_enabled=True,
-        llm_probe_backend=llm_backend,
-        llm_probe_decisions=llm_decisions,
-        llm_probe_timeout=llm_timeout,
-        llm_probe_cadence=llm_cadence,
-        llm_probe_neuron_topk=llm_neuron_topk,
-        llm_probe_log=llm_log,
-        **common,
-    )
-    if llm_model:
-        cfg.llm_probe_model = llm_model
+        cfg = replace(cfg, **preset)
     return cfg, dual_cfg
 
 
@@ -1123,11 +875,14 @@ class PipelineConfig:
         return cls(fuzzing=fuzzing, bab=bab, dual=dual, validation=validation)
 
 
-def _strip_prefixed_overrides(overrides: dict[str, Any], prefix: str) -> dict[str, Any]:
+def _strip_prefixed_overrides(
+    overrides: dict[str, Any], prefix: str, *, include_none: bool = False,
+) -> dict[str, Any]:
+    """Pipeline treats None as unspecified. Backend callers may explicitly clear values."""
     return {
-        key[len(prefix) :]: value
+        key[len(prefix):]: value
         for key, value in overrides.items()
-        if key.startswith(prefix) and value is not None
+        if key.startswith(prefix) and (include_none or value is not None)
     }
 
 

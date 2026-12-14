@@ -26,8 +26,19 @@ def activation_vertices(model, wrapped, deadline, *, max_patterns=16):
         logits = model(center)
         if logits.ndim != 2 or not 0 <= label < logits.shape[1] or not 2 <= logits.shape[1] <= 64:
             return
-        classes = torch.arange(logits.shape[1], device=lo.device)
-        rivals = classes[classes != label]
+    yield from piece_vertices(model, lo, hi, label, logits.shape[1], deadline, max_patterns=max_patterns)
+
+
+def piece_vertices(model, lo, hi, label, classes, deadline, *, max_patterns):
+    """Use a checked classifier and input box to propose vertices for replay.
+
+    Callers own the property and choose the pattern budget. A changed phase
+    can invalidate the affine optimum, so score it on the nonlinear model.
+    """
+    with torch.no_grad():
+        indices = torch.arange(classes, device=lo.device)
+        rivals = indices[indices != label]
+        center = (lo + hi) * .5
         x = center.expand(len(rivals), *center.shape[1:]).contiguous()
     previous = None
     for step in range(max_patterns):
@@ -49,7 +60,7 @@ def activation_vertices(model, wrapped, deadline, *, max_patterns=16):
         with torch.no_grad():
             scores = gaps.detach().index_select(1, rivals).amax(1)
             best = int(scores.argmax())
-        if scores[best] >= 0:
+        if scores[best] >= 0 and monotonic() < deadline:
             yield x[best:best+1].detach()
         with torch.no_grad():
             vertex = torch.where(coeff > 0, hi, lo)

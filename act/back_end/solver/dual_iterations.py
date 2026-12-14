@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import torch
+from torch.optim.adam import adam
 
 if TYPE_CHECKING:
     from act.back_end.solver.solver_dual import DualResult
@@ -18,6 +19,44 @@ log = logging.getLogger(__name__)
 StopReason = Literal["n_iters", "verified", "stagnation", "time", "fixed", "nonfinite"]
 StopCriterion = Callable[[torch.Tensor], bool | torch.Tensor]
 AdamGroup = tuple[list[torch.nn.Parameter], float]
+
+
+class _DualAdam:
+    """One short-lived parameter group using PyTorch's functional Adam.
+
+    A fresh verifier often runs only one short solve. The general optimizer
+    wrapper loads the compiler stack on first use, even in eager mode. Keep
+    the moments local to this solve and use the same eager or fused kernel.
+    """
+
+    def __init__(self, group: AdamGroup, capture: bool) -> None:
+        self.params, rate = group
+        if not rate >= 0:
+            raise ValueError("invalid Adam learning rate")
+        self.capture = capture
+        self.rate: float | torch.Tensor = (
+            torch.tensor(rate, device=self.params[0].device, dtype=torch.float32) if capture else rate
+        )
+        self.state: dict[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    @torch.no_grad()
+    def step(self, decay: float) -> None:
+        # A skipped gradient must leave both the moments and the step count
+        # unchanged. The group learning rate still advances once per iteration.
+        params = [p for p in self.params if p.grad is not None]
+        for p in params:
+            if p not in self.state:
+                counter = (torch.zeros((), device=p.device, dtype=torch.float32) if self.capture
+                           else torch.zeros((), device="cpu"))
+                self.state[p] = torch.zeros_like(p), torch.zeros_like(p), counter
+        if params:
+            means, squares, steps = zip(*(self.state[p] for p in params), strict=True)
+            adam(params, [p.grad for p in params], list(means), list(squares), [], list(steps),
+                 capturable=self.capture, fused=True if self.capture else None,
+                 amsgrad=False, beta1=0.9, beta2=0.999, lr=self.rate, weight_decay=0.,
+                 eps=1e-8, maximize=False)
+        if decay < 1.0:
+            self.rate *= decay
 
 
 class BestDualIterate:
@@ -132,32 +171,19 @@ def run_dual_iterations(
     if graph_requested and fallback is not None:
         log.debug("CUDA graph unavailable; using eager dual iterations: %s", fallback)
 
-    groups = []
-    rates: list[torch.Tensor] = []
-    for params, rate in (alpha_group, eta_group):
-        if params:
-            lr: torch.Tensor | float = rate
-            if use_graph:
-                # Fused CUDA Adam reads its tensor learning rate as float32.
-                lr = torch.tensor(rate, device=device, dtype=torch.float32)
-                rates.append(lr)
-            groups.append({"params": params, "lr": lr})
-    optimizer = torch.optim.Adam(groups, capturable=use_graph, fused=True if use_graph else None)
-    scheduler = (
-        torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
-        if not use_graph and lr_decay < 1.0 else None
-    )
+    groups = [_DualAdam(g, use_graph) for g in (alpha_group, eta_group) if g[0]]
+
+    def zero_grad() -> None:
+        for group in groups:
+            for param in group.params:
+                param.grad = None
 
     def step(result: DualResult) -> None:
         """Differentiate and project the current iterate; advance the next step's rate."""
         assert result.dual_margins is not None
         (-result.dual_margins.sum()).backward()
-        optimizer.step()
-        if scheduler is not None:
-            scheduler.step()
-        elif lr_decay < 1.0:
-            for rate in rates:
-                rate.mul_(lr_decay)
+        for group in groups:
+            group.step(lr_decay)
         with torch.no_grad():
             for value in alpha_group[0]:
                 value.clamp_(0.0, 1.0)
@@ -166,7 +192,7 @@ def run_dual_iterations(
 
     def capture(stream: torch.cuda.Stream) -> _CapturedIteration | None:
         """Record after warmup, without taking a step until the first replay."""
-        optimizer.zero_grad(set_to_none=True)
+        zero_grad()
         graph = torch.cuda.CUDAGraph()
         try:
             with torch.cuda.graph(graph, stream=stream):
@@ -233,7 +259,7 @@ def run_dual_iterations(
                 if reason is not None:
                     return iteration, reason
             else:
-                optimizer.zero_grad(set_to_none=True)
+                zero_grad()
                 result = evaluate()
                 assert result.dual_margins is not None
                 reason = stop(best.update(result), result.dual_margins.requires_grad)

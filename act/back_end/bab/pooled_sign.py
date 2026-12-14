@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from time import monotonic
 import logging
+import math
 
 import torch
 import torch.nn.functional as F
@@ -34,14 +35,16 @@ def _rivals(logits, target):
     return order[order != target][:8].tolist()
 
 
-def _phase_inputs(x, lo, hi, weight, offset, active, positions, *, factor=1.):
+def _phase_inputs(x, lo, hi, weight, offset, active, positions, *, factor=1., pooled=None):
     """Solve the single-row box LP for each adjacent first-layer sign.
 
     For a fixed max-pool winner, the best displacement for a given infinity
     radius saturates each coordinate in the beneficial direction. Bisection
     finds the smallest feasible radius. A new winner is allowed on replay.
     """
-    pre, pool_ids = F.max_pool2d(F.conv2d(x, weight), 2, return_indices=True)
+    if pooled is None:
+        pooled = F.max_pool2d(F.conv2d(x, weight), 2, return_indices=True)
+    pre, pool_ids = pooled
     current = (pre - offset)[active][:, None]
     rows = positions[pool_ids[active]]
     filt = weight.flatten(1)[active[1]]
@@ -65,8 +68,17 @@ def _phase_inputs(x, lo, hi, weight, offset, active, positions, *, factor=1.):
     return proposals.reshape(len(rows), *x.shape[1:]).clamp(lo, hi)
 
 
+def _nearby_moves(x, lo, hi, f, u, active, positions, ranks, factor):
+    # The LP needs the same winners used to order adjacent sign phases.
+    pooled = F.max_pool2d(F.conv2d(x, f), 2, return_indices=True)
+    distance = (pooled[0] - u)[active].abs()
+    nearest = distance.argsort()[ranks]
+    subset = tuple(index[nearest] for index in active)
+    return _phase_inputs(x, lo, hi, f, u, subset, positions, factor=factor, pooled=pooled)
+
+
 @torch.no_grad()
-def recover_pooled(net, box, target, deadline):
+def recover_pooled(net, box, target, deadline, *, accept=None):
     if monotonic() >= deadline:
         return None
     # Only a sequential chain with two pooled convolutional sign stages,
@@ -130,13 +142,20 @@ def recover_pooled(net, box, target, deadline):
                 return None
             trial = _wide_phases(net, box, target, rival, x, lo, hi, f, u, uncertain,
                                  positions, z[target] - z[rival], forward, deadline,
-                                 broaden=rank > 0, seeds=seeds)
+                                 broaden=rank > 0, seeds=seeds, accept=accept)
             if trial is not None:
                 return trial
+            if rank == 0 and seeds:
+                trial = _paired_frontier(
+                    seeds[0], lo, hi, f, u, uncertain, positions, z, target, forward,
+                    lambda points, gap: _validated(net, box, points, gap, accept=accept),
+                    deadline)
+                if trial is not None:
+                    return trial
         if not seeds or monotonic() >= deadline:
             return None
         return _phase_frontier(net, box, target, seeds, lo, hi, f, u, uncertain,
-                               positions, z, forward, deadline)
+                               positions, z, forward, deadline, accept=accept)
     rival = rivals[0]
     diff = z[target] - z[rival]
     best = float("inf")
@@ -165,7 +184,7 @@ def recover_pooled(net, box, target, deadline):
                 log.info("[pooled-sign] pivot=%d rival=%d gap=%g", step, rival, best)
             all_gaps = _class_gap(pred, target)
             if (all_gaps <= 0).any():
-                trial = _validated(net, box, candidates, all_gaps)
+                trial = _validated(net, box, candidates, all_gaps, accept=accept)
                 if trial is not None:
                     return trial
             if previous:
@@ -189,7 +208,7 @@ def recover_pooled(net, box, target, deadline):
                 out, hidden = forward(joint)
                 joint_gap = _class_gap(out, target)
                 if (joint_gap <= 0).any():
-                    trial = _validated(net, box, joint, joint_gap)
+                    trial = _validated(net, box, joint, joint_gap, accept=accept)
                     if trial is not None:
                         return trial
                 costs = out[:, target] - out[:, rival] + scale * ((hidden / 60.).clamp(-1., 1.) @ diff)
@@ -199,7 +218,7 @@ def recover_pooled(net, box, target, deadline):
     return None
 
 
-def _validated(net, box, candidates, gap):
+def _validated(net, box, candidates, gap, *, accept=None):
     # Keep an interior point where possible. Rounding a box endpoint for
     # serialization can otherwise change a discontinuous sign decision.
     lo = torch.nextafter(box.lb, box.ub)
@@ -210,15 +229,20 @@ def _validated(net, box, candidates, gap):
         if gap[idx] > 0:
             break
         row = candidates[idx][None].permute(0, 2, 3, 1).contiguous()
-        trial = row.clamp(lo, hi)
-        if bool(validate_counterexamples(net, trial, box=box, tolerance=0.).all()):
-            return trial
+        # An inward ULP can flip a sign too. A failed replay rejects this
+        # proposal only, leaving the rest of the phase search available.
+        interior = row.clamp(lo, hi)
+        trials = (interior, row) if accept is not None and not torch.equal(interior, row) else (interior,)
+        for trial in trials:
+            if (bool(validate_counterexamples(net, trial, box=box, tolerance=0.).all())
+                    and (accept is None or accept(trial))):
+                return trial
     return None
 
 
 @torch.no_grad()
 def _wide_phases(net, box, target, rival, center, lo, hi, f, u, uncertain,
-                 positions, diff, forward, deadline, *, broaden=False, seeds=None):
+                 positions, diff, forward, deadline, *, broaden=False, seeds=None, accept=None):
     """Use bounded batches when enumerating every uncertain sign is too large.
 
     First solve linear objectives on the box for several clipped phase scales.
@@ -248,7 +272,7 @@ def _wide_phases(net, box, target, rival, center, lo, hi, f, u, uncertain,
             best, incumbent = float(value), x[index][None].clone()
         all_gaps = _class_gap(exact, target)
         if (all_gaps <= 0).any():
-            trial = _validated(net, box, x, all_gaps)
+            trial = _validated(net, box, x, all_gaps, accept=accept)
             if trial is not None:
                 return trial
     log.info("[pooled-sign] box LP gap=%g, rival=%d, device=%s", best, rival, center.device)
@@ -262,17 +286,15 @@ def _wide_phases(net, box, target, rival, center, lo, hi, f, u, uncertain,
     for step in range(110):
         if monotonic() >= deadline:
             return strongest
-        distance = (F.max_pool2d(F.conv2d(x, f), 2) - u)[active].abs()
         # Keep the first pass near the closest thresholds. Subsequent passes
         # alternate those and a sweep through the rest at the same batch size.
         if broaden and step % 2:
-            indices = (offsets + 128 * (step // 2)) % len(distance)
+            indices = (offsets + 128 * (step // 2)) % len(active[0])
         else:
-            indices = (offsets + 43 * step) % min(len(distance), 800)
-        nearest = distance.argsort()[indices]
-        subset = tuple(index[nearest] for index in active)
-        candidates = _phase_inputs(x, lo, hi, f, u, subset, positions,
-                                    factor=(None, 1., 2., 4.)[step % 4])
+            indices = (offsets + 43 * step) % min(len(active[0]), 800)
+        candidates = _nearby_moves(x, lo, hi, f, u, active, positions, indices,
+                                   (None, 1., 2., 4.)[step % 4])
+
         def evaluate(points):
             scores, hidden = forward(points)
             cost = scores[:, target] - scores[:, rival] + .4 * ((hidden / 60.).clamp(-1., 1.) @ diff)
@@ -295,7 +317,7 @@ def _wide_phases(net, box, target, rival, center, lo, hi, f, u, uncertain,
             best = gap_min
             seeds[-1] = candidates[gap.argmin()][None].clone()
         if gap_min <= 0 and (strongest is None or gap_min < best):
-            trial = _validated(net, box, candidates, gap)
+            trial = _validated(net, box, candidates, gap, accept=accept)
             if trial is not None:
                 best, strongest = gap_min, trial
                 log.info("[pooled-sign] pivot=%d gap=%g rival=%d", step, best, rival)
@@ -318,7 +340,7 @@ def _distinct_costs(scores, limit):
 
 @torch.no_grad()
 def _phase_frontier(net, box, target, seeds, lo, hi, f, u, uncertain,
-                    positions, z, forward, deadline):
+                    positions, z, forward, deadline, *, accept=None):
     """Explore neighboring pooled phases, changing rivals as the logits change.
 
     The linear subproblems constrain one first-layer sign at a time. Their
@@ -335,17 +357,11 @@ def _phase_frontier(net, box, target, seeds, lo, hi, f, u, uncertain,
 
     def evaluate(points, width=48.):
         logits, hidden = forward(points)
-        gap = _class_gap(logits, target)
-        # Use support of the last dense layer under a clipped approximation
-        # only to break ties between discrete rival margins.
-        logits[:, target] = -torch.inf
-        rival = logits.argmax(1)
-        tie = ((hidden / width).clamp(-1., 1.) * (z[target] - z[rival])).sum(1)
-        return gap, gap + tie.clamp(-512., 512.) / 1024.
+        return _phase_cost(logits, hidden, target, z, width)
 
     frontier = torch.cat(seeds)
     gap, cost = evaluate(frontier)
-    best = float(gap.min())
+    best = initial_gap = float(gap.min())
     incumbent = frontier[gap.argmin()][None].clone()
     frontier = frontier[_distinct_costs(cost, 3)]
     history = []
@@ -363,14 +379,11 @@ def _phase_frontier(net, box, target, seeds, lo, hi, f, u, uncertain,
         for i, parent in enumerate(frontier.split(1)):
             if monotonic() >= deadline:
                 return None
-            dist = (F.max_pool2d(F.conv2d(parent, f), 2) - u)[active].abs()
-            order = dist.argsort()
             # Alternate close thresholds with a complete cyclic sweep.
             offset = step * size // 2 if (step + i) % 2 else phase * 41
-            indices = order[(offsets + offset) % len(order)]
-            chosen = tuple(col[indices] for col in active)
-            moves = _phase_inputs(parent, lo, hi, f, u, chosen, positions,
-                                  factor=(1., None, 2., 4.)[(step + i) % 4])
+            indices = (offsets + offset) % len(active[0])
+            moves = _nearby_moves(parent, lo, hi, f, u, active, positions, indices,
+                                  (1., None, 2., 4.)[(step + i) % 4])
             candidates.append(moves)
         points = torch.cat(candidates)
         gap, cost = evaluate(points, widths[phase])
@@ -380,7 +393,7 @@ def _phase_frontier(net, box, target, seeds, lo, hi, f, u, uncertain,
             incumbent = points[gap.argmin()][None].clone()
             log.info("[pooled-sign] frontier step=%d gap=%g", step, best)
         if reduced <= 0.:
-            witness = _validated(net, box, points, gap)
+            witness = _validated(net, box, points, gap, accept=accept)
             if witness is not None:
                 return witness
         if history:
@@ -393,4 +406,166 @@ def _phase_frontier(net, box, target, seeds, lo, hi, f, u, uncertain,
         frontier = points[selected]
         history = history[-24:] + [cost[selected]]
     log.info("[pooled-sign] frontier ended, best discrete gap=%g", best)
+    if not 0. < best < initial_gap:
+        return None
+    # The best late pattern may be much closer than the first rival seed.
+    return _paired_frontier(
+        incumbent, lo, hi, f, u, uncertain, positions, z, target, forward,
+        lambda points, gap: _validated(net, box, points, gap, accept=accept),
+        deadline)
+
+
+def _phase_cost(logits, hidden, target, z, width):
+    """Use a clipped dense relaxation only to break ties in discrete gaps."""
+    gap = _class_gap(logits, target)
+    logits[:, target] = -torch.inf
+    rival = logits.argmax(1)
+    tie = ((hidden / width).clamp(-1., 1.) * (z[target] - z[rival])).sum(1)
+    return gap, gap + tie.clamp(-512., 512.) / 1024.
+
+
+def _pair_candidates(points, parent, lo, hi, hidden, base, cost, estimate, limit):
+    """Rank pairs by adding their effects on the last hidden preactivation.
+
+    This addition need not be exact when receptive fields overlap. Only use it
+    to shortlist joint box solutions, then recompute the entire sign chain.
+    """
+    leaders = _distinct_costs(cost, 24)
+    if not len(leaders):
+        return points[:0]
+    joint = hidden[leaders, None] + hidden[None] - base[:, None]
+    scores = estimate(joint.flatten(0, 1)).view(len(leaders), len(points))
+    scores[torch.arange(len(leaders), device=points.device), leaders] = torch.inf
+    best = _distinct_costs(scores.flatten(), limit)
+    left, right = leaders[best // len(points)], best % len(points)
+    return (points[left] + (points[right] - parent)).clamp(lo, hi)
+
+
+def _suffix_penalty(base, diff, attempt, single):
+    """Push one unfavorable sign across zero while keeping favorable signs.
+
+    This is a feasibility objective, with a larger penalty for undoing signs
+    that already reduce the selected margin. It cannot certify any margin.
+    """
+    signed = _sign(base[0]) * diff
+    preserve, = (signed < 0).nonzero(as_tuple=True)
+    order = (base[0] * diff).masked_fill(signed <= 0, torch.inf).argsort()
+    rank = attempt % min(8, max(1, int((signed > 0).sum())))
+    wanted = order[rank:rank + 1]
+    weights = (.85, 1.5, .5, 2.) if single else (2., .8, 3., 1.)
+    margins = (.25, .5, .01, .125) if single else (.5, 1., .5, 1.5)
+    weight, margin = weights[attempt % 4], margins[attempt % 4]
+
+    def penalty(hidden):
+        loss = (hidden * diff + margin).relu()
+        old = loss.index_select(1, preserve)
+        selected = loss.index_select(1, wanted).flatten()
+        return selected + weight * old.sum(1) + .05 * old.square().sum(1)
+
+    return penalty
+
+
+@torch.no_grad()
+def _paired_frontier(seed, lo, hi, f, u, uncertain, positions, z, target,
+                     forward, validate, deadline):
+    """Try paired phase LP solutions and repair the last few dense signs."""
+    if monotonic() >= deadline or not 0 < z.size(1) <= 2048:
+        return None
+    logits, _ = forward(seed)
+    best = float(_class_gap(logits, target)[0])
+    rival = _rivals(logits, target)[0]
+    delta = (z[target] - z[rival]).abs()
+    # A binary sign flip changes the target margin by twice its coefficient.
+    # Use this only to schedule work, never to rule out other feasible inputs.
+    unit = 2. * float(delta.masked_fill(delta == 0, torch.inf).min())
+    if not 0. < best <= 8. * unit or not math.isfinite(unit):
+        return None
+    active = uncertain.nonzero(as_tuple=True)
+    if not len(active[0]):
+        return None
+    incumbent = seed
+    widths = (48., 12., 32., 8., 80.)
+    sweep = 0
+    attempt = 0
+    for _ in range(len(widths) + 16):
+        if monotonic() >= deadline:
+            break
+        x = incumbent
+        focused = best <= 2. * unit or sweep == len(widths)
+        single = best <= unit
+        current, base = forward(x)
+        if focused:
+            rival = _rivals(current, target)[0]
+            penalty = _suffix_penalty(base, .5 * (z[target] - z[rival]), attempt, single)
+            steps, size = (144, 80) if single else (80, 112)
+        else:
+            width = widths[sweep]
+            steps, size = 64, 144
+        offsets = torch.arange(min(size, len(active[0])), device=lo.device)
+        history = []
+        improved = False
+        for step in range(steps):
+            if monotonic() >= deadline:
+                return None
+            # Alternate close constraints with a cyclic sweep of the others.
+            if focused:
+                offset = (step * size // 2 + attempt * 31 if step % 2
+                          else (step // 2 * 23 + attempt * 57) % 750)
+            else:
+                offset = (sweep * steps + step) * size // 2 if step % 2 else sweep * 41
+            ranks = (offsets + offset) % len(active[0])
+            points = _nearby_moves(x, lo, hi, f, u, active, positions, ranks,
+                                  (1., None, 2., 4.)[step % 4])
+            logits, hidden = forward(points)
+            if focused:
+                gap, cost = _class_gap(logits, target), penalty(hidden)
+                estimate = penalty
+            else:
+                gap, cost = _phase_cost(logits, hidden, target, z, width)
+                current[:, target] = -torch.inf
+                diff = z[target] - z.index_select(0, current.argmax(1))[0]
+
+                def estimate(h):
+                    return _sign(h) @ diff + ((h / width).clamp(-1., 1.) @ diff) / 1024.
+
+            joint = _pair_candidates(points, x, lo, hi, hidden, base, cost,
+                                     estimate, 14 if focused else 24)
+            if len(joint):
+                extra, extra_hidden = forward(joint)
+                if focused:
+                    g, t = _class_gap(extra, target), penalty(extra_hidden)
+                else:
+                    g, t = _phase_cost(extra, extra_hidden, target, z, width)
+                points = torch.cat((points, joint))
+                logits = torch.cat((logits, extra))
+                hidden = torch.cat((hidden, extra_hidden))
+                gap, cost = torch.cat((gap, g)), torch.cat((cost, t))
+            reduced = float(gap.min())
+            if reduced <= 0.:
+                witness = validate(points, gap)
+                if witness is not None:
+                    return witness
+                # An unreplayable sign pattern must not displace the incumbent.
+                gap = gap.masked_fill(gap <= 0., torch.inf)
+                reduced = float(gap.min())
+            if reduced < best:
+                best, improved = reduced, True
+                incumbent = points[gap.argmin()][None].clone()
+                log.info("[pooled-sign] paired pivot=%d focused=%s gap=%g", step, focused, best)
+                if focused or best <= 2. * unit:
+                    break
+            if history:
+                repeats = (cost[:, None] - torch.stack(history)[None]).abs().amin(1) < 1.e-5
+                cost[repeats] = torch.inf
+            if not bool(cost.isfinite().any()):
+                history.clear()
+                continue
+            # The retained parent already has a full discrete forward pass.
+            minimum, index = cost.min(0)
+            x, current, base = (t.index_select(0, index.view(1)) for t in (points, logits, hidden))
+            history = history[-24:] + [minimum]
+        if focused:
+            attempt = 0 if improved else attempt + 1
+        else:
+            sweep += 1
     return None

@@ -7,12 +7,13 @@ pass uses a one-sided ReLU support for a selected score difference.
 from __future__ import annotations
 
 import logging
+import math
 from time import monotonic
 
 import torch
 
 from act.back_end.interval_arithmetic import Ball, _next
-from act.back_end.solver.paired_zonotope import _inflate, _PAD, _TINY, _split_axis
+from act.back_end.solver.paired_zonotope import _inflate, _PAD, _TINY, _split_axis, _split_weights
 
 log = logging.getLogger(__name__)
 
@@ -20,11 +21,13 @@ log = logging.getLogger(__name__)
 def _affine(parameters, lower, upper):
     """Propagate c + G ξ ± error with independently bounded generators.
 
-    The dense reader fixes six hidden layers, width 50 and five inputs.
-    Consequently the same reduction and local-rounding guards as for the
-    paired zonotope apply (at most 306 symbols per contraction).
+    DenseNetwork.validate limits the affine form to 306 rows and the
+    contraction width to 50, as required by the paired zonotope guards.
     """
     mean, layers = parameters
+    if (lower.ndim != 2 or lower.shape != upper.shape or lower.shape[1] != len(mean)
+            or lower.dtype != torch.float64 or upper.dtype != torch.float64):
+        raise ValueError("expected one binary64 interval per input coordinate")
     center = (lower + upper)*.5
     radius = _next(torch.maximum(center-lower, upper-center), 1)
     source = center - mean
@@ -48,7 +51,7 @@ def _affine(parameters, lower, upper):
         # For each binary64 slope upper-bound the secant's intercept
         # at both endpoints. ReLU - slope*z lies in [0,2*h].
         h = torch.where(crossing, _inflate(.5*torch.maximum(-slope*lo, (1.-slope)*hi)), 0.)
-        sensitivity = form[:, 1:6].abs() * (slope*(1.-slope))[:, None]
+        sensitivity = form[:, 1:1 + len(mean)].abs() * (slope*(1.-slope))[:, None]
         regions.append((lo, hi, slope, h, sensitivity))
         if layer == len(layers)-2:
             # Used only to rank the competitors. No certification decision
@@ -64,6 +67,9 @@ def _affine(parameters, lower, upper):
             extra = form.new_zeros((len(form), n, w.shape[1]))
             extra.scatter_(1, (slots-1).clamp_min_(0)[:, None], h[:, None])
             form = torch.cat((form, extra), dim=1)
+    if not regions:
+        # Direct affine output. As above, this estimate only ranks comparisons.
+        estimate = source @ layers[-1][0] + layers[-1][1]
     if not bool(valid):
         raise ArithmeticError("nonfinite preactivation bound")
     return inputs, estimate, regions
@@ -112,9 +118,18 @@ def certify_advisory(network, lower, upper, comparisons, device, deadline, *, ba
 
     if not monotonic() < deadline:
         return False
+    network.validate()
+    if (len(lower) != network.inputs or len(upper) != network.inputs
+            or not all(math.isfinite(l) and math.isfinite(h) and l <= h
+                       for l, h in zip(lower, upper, strict=True))):
+        return False
+    if (not comparisons or any(
+            len(pair) != 2 or any(type(i) is not int or not 0 <= i < network.outputs for i in pair)
+            for pair in comparisons)):
+        return False
     pairs = torch.tensor(comparisons, dtype=torch.long, device=device)
-    lo, hi = tensor(lower).reshape(1,5), tensor(upper).reshape(1,5)
-    weights = lo.new_tensor([.5, 1., 1., .3, .3])
+    lo, hi = tensor(lower).unsqueeze(0), tensor(upper).unsqueeze(0)
+    weights = _split_weights(lo)
     layers = [(tensor(w), tensor(b), tensor(w).abs()) for w,b in network.layers]
     parameters = tensor(network.mean), layers
     if batch is None:

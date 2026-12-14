@@ -44,6 +44,10 @@ class Property:
     ub: tuple[Decimal, ...]
     assertions: tuple[Expr, ...]
 
+    def matches(self, inputs, outputs) -> bool:
+        """Check the non-box assertions, including mixed input/output terms."""
+        return _satisfies(self.assertions, inputs, outputs)
+
 
 def forms(text: str) -> list[tuple[Expr, int, int]]:
     """Top-level s-expressions with their source spans."""
@@ -240,11 +244,10 @@ def check_witness(path: Path, vnnlib: Path, in_decl: Decl, out_decl: Decl,
         # Lifted verification terms may follow the original model outputs.
         if require_output_match and claimed != [Decimal.from_float(v) for v in y]:
             return False, "serialized output does not match ONNX replay"
-        if not _satisfies(prop.assertions, x, claimed):
+        if not prop.matches(x, claimed):
             return False, "serialized assignment violates original assertions"
         y = y[:len(claimed)]
-        if not _satisfies(prop.assertions, actual, y) or (
-                actual != x and not _satisfies(prop.assertions, x, y)):
+        if not prop.matches(actual, y) or (actual != x and not prop.matches(x, y)):
             return False, "original assertions do not all hold"
         return True, "all original assertions hold on serialized and float32 inputs"
     except (PropertyError, OSError, ValueError, ArithmeticError, IndexError) as error:

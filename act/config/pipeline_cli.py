@@ -18,6 +18,7 @@ License: AGPLv3+
 import argparse
 from contextlib import contextmanager
 import logging
+import math
 from pathlib import Path
 from typing import Any
 import sys
@@ -25,10 +26,13 @@ import torch
 
 from act.util.cli_utils import add_device_args, initialize_from_args
 from act.util.format_utils import rule
-from act.config.config import VALID_BOUNDINGS, VALID_SOLVER_TIERS
-from act.config.backend_cli import _add_dataclass_config_args
+from act.config.bab_options import FRONTIER_MEM_HELP
+from act.config.config import (
+    BackendConfig, ConfigError, HybridZConfig, NEURON_BRANCHING_METHODS, PipelineConfig,
+    VALID_BOUNDINGS, VALID_SOLVER_TIERS,
+)
+from act.config.backend_flags import _add_dataclass_config_args
 
-logger = logging.getLogger(__name__)
 from act.front_end.vnnlib_loader.create_specs import VNNLibSpecCreator
 from act.front_end.vnnlib_loader.vnnlib_parser import UnsupportedSpecError
 from act.front_end.vnnlib_loader import data_model_loader as vnnlib_loader
@@ -40,9 +44,10 @@ from act.config.frontend_cli import (
     print_unified_list, print_unified_search, print_unified_info,
     handle_unified_download, print_list_downloads,
 )
-from act.pipeline.fuzzing.actfuzzer import ACTFuzzer, FuzzingConfig
+from act.pipeline.fuzzing.actfuzzer import ACTFuzzer
 from act.pipeline.verification.per_neuron_bounds import PerNeuronCheckConfig
-from act.config.config import BackendConfig, PipelineConfig
+
+logger = logging.getLogger(__name__)
 
 
 _FUZZ_MUTATION_WEIGHT_KEYS = frozenset(
@@ -115,13 +120,13 @@ def _add_fuzz_config_args(parser: argparse.ArgumentParser) -> None:
         "--coverage-strategy",
         type=str,
         default=None,
-        help="Coverage strategy (default: from config.yaml)",
+        help="Coverage strategy (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--activation-threshold",
         type=float,
         default=None,
-        help="Neuron activation threshold for coverage (default: from config.yaml)",
+        help="Neuron activation threshold for coverage (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--mutation-weights",
@@ -134,43 +139,44 @@ def _add_fuzz_config_args(parser: argparse.ArgumentParser) -> None:
         "--perturb-mode",
         type=str,
         default=None,
-        help="Perturbation sizing mode (default: from config.yaml)",
+        help="Perturbation sizing mode (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--perturb-scale",
         type=float,
         default=None,
-        help="Fraction of feasible range per mutation (default: from config.yaml)",
+        help="Fraction of feasible range per mutation (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--seed-selection",
+        dest="seed_selection_strategy",
         type=str,
         default=None,
-        help="Seed selection strategy (default: from config.yaml)",
+        help="Seed selection strategy (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--fuzz-verbose",
         type=int,
         default=None,
-        help="Fuzzing verbosity: 0=silent, 1=progress violations, 2=each violation (default: from config.yaml)",
+        help="Fuzzing verbosity: 0=silent, 1=progress violations, 2=each violation (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--stop-on-first-violation",
         action="store_true",
         default=None,
-        help="Stop after the first counterexample (default: from config.yaml/FuzzingConfig default)",
+        help="Stop after the first counterexample (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--pgd-restarts",
         type=int,
         default=None,
-        help="PGD random starts per mutation (default: from config.yaml)",
+        help="PGD random starts per mutation (default: from pipeline.yaml)",
     )
     group.add_argument(
         "--pgd-restarts-binarized",
         type=int,
         default=None,
-        help="PGD random starts per mutation on binarized networks (default: from config.yaml)",
+        help="PGD random starts per mutation on binarized networks (default: from pipeline.yaml)",
     )
 
 
@@ -195,49 +201,30 @@ def _collect_fuzzing_overrides(args: Any) -> dict[str, Any]:
 
 
 _PIPELINE_BAB_ATTR_MAP: dict[str, str] = {
-    "solver_tier": "bab_solver_tier",
-    "max_depth": "bab_max_depth",
-    "max_nodes": "bab_max_nodes",
-    "branching_method": "bab_branching_method",
-    "bounding": "bab_bounding",
-    "sa_cooling_rate": "bab_sa_cooling_rate",
-    "frontier_cap": "bab_frontier_cap",
-    "top_k": "bab_top_k",
-    "input_split_fanout": "bab_input_split_fanout",
-    "multi_split_levels": "bab_multi_split_levels",
-    "ramp_split_levels": "bab_ramp_split_levels",
-    "ramp_split_lanes": "bab_ramp_split_lanes",
-    "provenance_enabled": "bab_provenance",
+    name: f"bab_{name}" for name in (
+        "solver_tier", "max_depth", "max_nodes", "branching_method", "bounding", "sa_cooling_rate",
+        "frontier_cap", "top_k", "input_split_fanout", "multi_split_levels", "ramp_split_levels",
+        "ramp_split_lanes", "frontier_mem_safety",
+    )
 }
+_PIPELINE_BAB_ATTR_MAP["provenance_enabled"] = "bab_provenance"
 _PIPELINE_VAL_ATTR_MAP: dict[str, str] = {
-    "solvers": "solvers",
-    "tf_modes": "tf_modes",
-    "samples": "samples",
-    "per_neuron_topk": "per_neuron_topk",
-    "bounds_tolerance": "bounds_tolerance",
-    "batch_sizes": "batch_sizes",
+    name: name for name in (
+        "solvers", "tf_modes", "samples", "per_neuron_topk", "bounds_tolerance", "batch_sizes",
+    )
 }
-# BaBConfig fields the pipeline CLI can override: the attr-map keys plus the two
-# special-cased flags (--bab-per-class-alpha, --bab-no-incremental-start). Kept
-# module-level so the CLI<->YAML parity checker can introspect the surface.
+# Two historical --bab-* switches configure DualConfig. Keep the registry
+# separate so the parity checker can validate their actual destinations.
 _PIPELINE_BAB_OVERRIDE_FIELDS: tuple[str, ...] = tuple(_PIPELINE_BAB_ATTR_MAP)
-_PIPELINE_DUAL_OVERRIDE_FIELDS: tuple[str, ...] = (
-    "per_class_alpha",
-    "incremental_start_enabled",
-)
+_PIPELINE_DUAL_ATTR_MAP = {
+    "per_class_alpha": "bab_per_class_alpha",
+    "incremental_start_enabled": "bab_no_incremental_start",
+}
+_PIPELINE_DUAL_OVERRIDE_FIELDS: tuple[str, ...] = tuple(_PIPELINE_DUAL_ATTR_MAP)
 
 
 def _collect_pipeline_config_overrides(args: Any) -> dict[str, Any]:
-    overrides: dict[str, Any] = {}
-    for key, _flag, attr, _cast_fn in _FUZZ_OVERRIDE_SPEC:
-        value = getattr(args, attr, None)
-        if value is None:
-            continue
-        if key == "save_counterexamples":
-            value = False
-        elif key == "mutation_weights":
-            value = _parse_mutation_weights(value)
-        overrides[f"fuzz_{key}"] = value
+    overrides = {f"fuzz_{name}": value for name, value in _collect_fuzzing_overrides(args).items()}
 
     for key, attr in _PIPELINE_BAB_ATTR_MAP.items():
         value = getattr(args, attr, None)
@@ -258,36 +245,21 @@ def _collect_pipeline_config_overrides(args: Any) -> dict[str, Any]:
 def _apply_pipeline_config_defaults(args: Any) -> PipelineConfig:
     config = PipelineConfig.from_yaml(**_collect_pipeline_config_overrides(args))
     if getattr(args, "dtype", None) is None:
-        args.dtype = FuzzingConfig.from_yaml().dtype
-    args.bab_solver_tier = config.bab.solver_tier
-    args.bab_max_depth = config.bab.max_depth
-    args.bab_max_nodes = config.bab.max_nodes
-    args.bab_branching_method = config.bab.branching_method
-    args.bab_bounding = config.bab.bounding
-    args.bab_sa_cooling_rate = config.bab.sa_cooling_rate
-    args.bab_frontier_cap = config.bab.frontier_cap
-    args.bab_top_k = config.bab.top_k
-    args.bab_input_split_fanout = config.bab.input_split_fanout
-    args.bab_multi_split_levels = config.bab.multi_split_levels
-    args.bab_ramp_split_levels = config.bab.ramp_split_levels
-    args.bab_ramp_split_lanes = config.bab.ramp_split_lanes
+        args.dtype = config.fuzzing.dtype
+    for key, attr in _PIPELINE_BAB_ATTR_MAP.items():
+        setattr(args, attr, getattr(config.bab, key))
     args.bab_per_class_alpha = "true" if config.dual.per_class_alpha else "false"
     args.bab_no_incremental_start = not config.dual.incremental_start_enabled
-    args.bab_provenance = config.bab.provenance_enabled
-    args.solvers = config.validation.solvers
-    args.tf_modes = config.validation.tf_modes
-    args.samples = config.validation.samples
-    args.per_neuron_topk = config.validation.per_neuron_topk
-    args.bounds_tolerance = config.validation.bounds_tolerance
-    args.batch_sizes = config.validation.batch_sizes
+    for key, attr in _PIPELINE_VAL_ATTR_MAP.items():
+        setattr(args, attr, getattr(config.validation, key))
     return config
 
 
 def print_header():
     """Print simple header."""
     print(f"\n{rule()}")
-    print(f"ACT: Abstract Constraint Transformer")
-    print(f"Inference-based whitebox fuzzing for neural network verification")
+    print("ACT: Abstract Constraint Transformer")
+    print("Inference-based whitebox fuzzing for neural network verification")
     print(f"{rule()}\n")
 
 
@@ -304,18 +276,18 @@ def cmd_fuzz(args) -> int:
     creator = args.creator
     print(f"📦 Using spec creator: {creator.upper()}")
     if args.strict_mode:
-        print(f"⚠️  Strict mode enabled: Errors will be raised on constraint violations")
+        print("⚠️  Strict mode enabled: Errors will be raised on constraint violations")
     print()
 
     # Load configuration from YAML with CLI overrides. Unset CLI options remain
-    # None sentinels and therefore do not clobber config.yaml values.
+    # None sentinels and therefore do not clobber pipeline.yaml values.
     overrides = _collect_fuzzing_overrides(args)
     pipeline_overrides = {f"fuzz_{key}": value for key, value in overrides.items()}
     config = PipelineConfig.from_yaml(**pipeline_overrides).fuzzing
 
     # Create spec creator and load data-model pairs
     print(f"{rule()}")
-    print(f"STEP 1: Loading Data-Model Pairs")
+    print("STEP 1: Loading Data-Model Pairs")
     print(f"{rule()}\n")
 
     spec_results: list[SpecTuple] = []
@@ -420,7 +392,7 @@ def cmd_fuzz(args) -> int:
 
     # Synthesize models
     print(f"{rule()}")
-    print(f"STEP 2: Model Synthesis")
+    print("STEP 2: Model Synthesis")
     print(f"{rule()}\n")
 
     # Set strict mode for all VerifiableModel instances
@@ -447,7 +419,7 @@ def cmd_fuzz(args) -> int:
 
     # Extract initial seeds
     print(f"{rule()}")
-    print(f"STEP 3: Seed Extraction")
+    print("STEP 3: Seed Extraction")
     print(f"{rule()}\n")
 
     model_id = list(wrapped_models.keys())[0]
@@ -461,7 +433,7 @@ def cmd_fuzz(args) -> int:
 
     # Run fuzzing on first model
     print(f"{rule()}")
-    print(f"STEP 4: Fuzzing")
+    print("STEP 4: Fuzzing")
     print(f"{rule()}\n")
 
     wrapped_model = wrapped_models[model_id]
@@ -477,7 +449,7 @@ def cmd_fuzz(args) -> int:
 
         # Print final results
         print(f"\n{rule()}")
-        print(f"FUZZING COMPLETE")
+        print("FUZZING COMPLETE")
         print(f"{rule()}")
         print(f"Iterations: {report.total_iterations}")
         print(f"Time: {report.total_time:.1f}s")
@@ -544,6 +516,8 @@ def _per_neuron_config(args) -> PerNeuronCheckConfig:
         tol_abs = tol_rel = floor
     else:
         parts = [float(x) for x in args.bounds_tolerance.split(",")]
+        if not 1 <= len(parts) <= 2 or any(not math.isfinite(x) or x < 0 for x in parts):
+            raise ConfigError("bounds tolerance requires one or two finite non-negative values")
         tol_abs = parts[0]
         tol_rel = parts[1] if len(parts) > 1 else 0.0
     return PerNeuronCheckConfig(
@@ -573,25 +547,13 @@ def _verify_and_validate_cell(
     """
     from act.back_end.verifier import verify_once
 
+    options = {}
+    if solver == "hybridz":
+        options.update(timelimit=getattr(args, "timeout", None), hybridz_tolerance=HybridZConfig.tolerance)
     if args.validate_soundness:
-        if solver == "hybridz":
-            results, facts = verify_once(
-                net,
-                collect_facts=True,
-                timelimit=getattr(args, "timeout", None),
-                hybridz_tolerance=1e-7,
-            )
-        else:
-            results, facts = verify_once(net, collect_facts=True)
+        results, facts = verify_once(net, collect_facts=True, **options)
     else:
-        if solver == "hybridz":
-            results = verify_once(
-                net,
-                timelimit=getattr(args, "timeout", None),
-                hybridz_tolerance=1e-7,
-            )
-        else:
-            results = verify_once(net)
+        results = verify_once(net, **options)
         facts = None
     statuses = [r.status.name for r in results]
     print(f"  {cell_label if cell_label is not None else tag}: {statuses}")
@@ -695,8 +657,6 @@ def _run_vnnlib_verify(args) -> bool:
     contract. Multi-mode sweeps are the caller's job. Dual ignores
     ``--tf-modes``; the standalone HybridZ solver selects HybridzTF.
     """
-    from act.front_end.vnnlib_loader.create_specs import VNNLibSpecCreator
-
     if not args.category:
         raise ValueError("--verify vnnlib requires --category (e.g. --category acasxu_2023)")
 
@@ -717,8 +677,9 @@ def _run_vnnlib_verify(args) -> bool:
             merged_model, n_merged = merge_split_relus(sr[2])
             if n_merged:
                 print(f"[merge] fused {n_merged} split-ReLU neurons in {sr[1]}")
-                sr = (sr[0], sr[1], merged_model, sr[3], sr[4])
-            merged_results.append(sr)
+                merged_results.append((sr[0], sr[1], merged_model, sr[3], sr[4]))
+            else:
+                merged_results.append(sr)
         spec_results = merged_results
 
     return _verify_wrapped(
@@ -808,7 +769,6 @@ def _run_torchvision_verify(args) -> bool:
     dim exceeds ``_DENSE_LIN_BOUND_MAX_DIM`` (see ``tf_forward.py``) to
     avoid materializing the dense linear-bound matrix at high dims.
     """
-    from act.front_end.torchvision_loader.create_specs import TorchVisionSpecCreator
     from act.pipeline.verification.torch2act import TorchToACT
 
     if not args.dataset:
@@ -935,7 +895,7 @@ def cmd_verify(target: str, args):
     for test_name in tests_to_run:
         print(f"\n{rule()}")
         if test_name == "act2torch":
-            print(f"VERIFICATION TEST: ACT→PyTorch Conversion")
+            print("VERIFICATION TEST: ACT→PyTorch Conversion")
             print(f"{rule()}\n")
             try:
                 model_factory.main()
@@ -948,7 +908,7 @@ def cmd_verify(target: str, args):
                 results[test_name] = "FAILED"
 
         elif test_name == "torch2act":
-            print(f"VERIFICATION TEST: PyTorch→ACT Conversion")
+            print("VERIFICATION TEST: PyTorch→ACT Conversion")
             print(f"{rule()}\n")
             try:
                 torch2act.main()
@@ -961,7 +921,7 @@ def cmd_verify(target: str, args):
                 results[test_name] = "FAILED"
 
         elif test_name == "netfactory":
-            print(f"VERIFICATION TEST: ModelFactory → verify_once")
+            print("VERIFICATION TEST: ModelFactory → verify_once")
             print(f"{rule()}\n")
             try:
                 validation_failed = _run_netfactory_verify(args)
@@ -974,7 +934,7 @@ def cmd_verify(target: str, args):
                 results[test_name] = "FAILED"
 
         elif test_name == "vnnlib":
-            print(f"VERIFICATION TEST: VNNLIB → VerifiableModel → verify_once")
+            print("VERIFICATION TEST: VNNLIB → VerifiableModel → verify_once")
             print(f"{rule()}\n")
             try:
                 soundness_failed = _run_vnnlib_verify(args)
@@ -989,7 +949,7 @@ def cmd_verify(target: str, args):
                 results[test_name] = "FAILED"
 
         elif test_name == "torchvision":
-            print(f"VERIFICATION TEST: TorchVision → VerifiableModel → verify_once")
+            print("VERIFICATION TEST: TorchVision → VerifiableModel → verify_once")
             print(f"{rule()}\n")
             try:
                 soundness_failed = _run_torchvision_verify(args)
@@ -1003,7 +963,7 @@ def cmd_verify(target: str, args):
 
     # Print summary
     print(f"\n{rule()}")
-    print(f"VERIFICATION TEST SUMMARY")
+    print("VERIFICATION TEST SUMMARY")
     print(f"{rule()}")
     for test_name, result in results.items():
         status = "✅" if result == "PASSED" else "❌"
@@ -1024,7 +984,6 @@ def _resolve_batch_sizes(cli_value):
     if cli_value:
         return cli_value
     try:
-        from act.config.config import BackendConfig
         net_factory = BackendConfig.from_yaml().generation.net_factory
         yaml_val = (net_factory.get("validate") or {}).get("batch_sizes")
         if yaml_val:
@@ -1035,8 +994,8 @@ def _resolve_batch_sizes(cli_value):
     return [None]
 
 
-def main():
-    """Main CLI entry point."""
+def _build_parser() -> argparse.ArgumentParser:
+    """Construct the parser independently of runtime initialization."""
     parser = argparse.ArgumentParser(
         prog="python -m act.pipeline",
         description="ACT Pipeline: Inference-based whitebox fuzzing for neural networks",
@@ -1183,7 +1142,7 @@ Exit statuses:
         default=None,
         choices=list(VALID_SOLVER_TIERS),
         help=(
-            "BaB solver tier when --bab is set (default: from config.yaml). "
+            "BaB solver tier when --bab is set (default: from pipeline.yaml). "
             "'lp' uses the existing LP/MILP backend; 'dual' uses DualSolver "
             "single-pass; 'dual_alpha' adds Lagrange-relaxed lower-slope "
             "optimization; 'dual_alpha_eta' adds joint slope + split-constraint "
@@ -1192,27 +1151,26 @@ Exit statuses:
     )
     # Typed --bab-* flags shared with the back-end CLI (BaBConfig field -> help).
     _add_dataclass_config_args(parser, bab_group, {
-        "max_depth": "Maximum BaB tree depth (default: from config.yaml)",
+        "max_depth": "Maximum BaB tree depth (default: from pipeline.yaml)",
     })
     bab_group.add_argument(
         "--bab-max-nodes",
         "--bab-max-subproblems",
         type=int,
         default=None,
-        help="Maximum BaB nodes to expand (default: from config.yaml)",
+        help="Maximum BaB nodes to expand (default: from pipeline.yaml)",
     )
     bab_group.add_argument(
         "--bab-branching-method",
         "--bab-branching",
         type=str,
         default=None,
-        choices=["random", "babsr", "fsb", "gain", "width"],
+        choices=("random", *NEURON_BRANCHING_METHODS, "width"),
         help=(
             "BaB branching strategy when --bab is set: which neuron or input "
-            "axis to split. Neuron branching (babsr/fsb/gain) "
+            "axis to split. Neuron branching "
             "requires --bab-solver-tier dual_alpha or dual_alpha_eta. "
-            "--bab-multi-split-levels is orthogonal to this choice. "
-            "Default: from config.yaml."
+            "Default: from pipeline.yaml."
         ),
     )
     bab_group.add_argument(
@@ -1229,7 +1187,7 @@ Exit statuses:
             "'diverse_split_signs' = top-k then split-sign diversity repulsion; "
             "'random' = uniform sampling; 'mcts' = N/Q side tables over the BaB "
             "tree. The first four honour --bab-top-k; random and mcts reject it. "
-            "Default: from config.yaml."
+            "Default: from pipeline.yaml."
         ),
     )
     _add_dataclass_config_args(parser, bab_group, {
@@ -1237,17 +1195,17 @@ Exit statuses:
             "Cap on subproblems popped per BaB wave, independent of the batch "
             "size; 0 = unbounded. Honoured by --bab-bounding "
             "depth_bound_blend/greedy/annealed/diverse_split_signs; rejected "
-            "for random/mcts (default: from config.yaml)"
+            "for random/mcts (default: from pipeline.yaml)"
         ),
         "multi_split_levels": (
             "Neurons split jointly per branching step; each lane fans out into "
             "all 2^k sign combinations (verdict-boundary joint splitting). "
-            "1 = single split. With --bab-multi-split-levels > 1 the k neurons "
+            "1 = single split. kFSB always uses one split. For other eligible branches the k neurons "
             "are chosen by the BaBSR heuristic (area x |nu|) regardless of "
             "--bab-branching-method. Requires --bab-solver-tier dual_alpha or "
-            "dual_alpha_eta (default: from config.yaml)"
+            "dual_alpha_eta (default: from pipeline.yaml)"
         ),
-        "sa_cooling_rate": "Cooling rate for --bab-bounding annealed (default: from config.yaml)",
+        "sa_cooling_rate": "Cooling rate for --bab-bounding annealed (default: from pipeline.yaml)",
     })
     bab_group.add_argument(
         "--bab-per-class-alpha",
@@ -1256,7 +1214,7 @@ Exit statuses:
         choices=["true", "false"],
         help=(
             "Per-spec α tensor (True; tighter bounds, M× memory) vs shared α "
-            "across specs (False; looser, 1× memory). Default: from config.yaml."
+            "across specs (False; looser, 1× memory). Default: from pipeline.yaml."
         ),
     )
     bab_group.add_argument(
@@ -1266,8 +1224,11 @@ Exit statuses:
         help="Disable parent→child α/η incremental-start propagation (debugging / ablation).",
     )
     _add_dataclass_config_args(parser, bab_group, {
-        "frontier_cap": "Maximum pending BaB frontier leaves to retain; 0 disables eviction (default: from config.yaml)",
-        "input_split_fanout": "Uniform fanout for input splits; 2 preserves binary splitting (default: from config.yaml)",
+        "ramp_split_levels": "Joint split width while a convolutional frontier is narrow",
+        "ramp_split_lanes": "Use ramp splitting below this lane count. Zero disables it",
+        "frontier_mem_safety": FRONTIER_MEM_HELP,
+        "frontier_cap": "Maximum pending BaB frontier leaves to retain; 0 disables eviction (default: from pipeline.yaml)",
+        "input_split_fanout": "Uniform fanout for input splits; 2 preserves binary splitting (default: from pipeline.yaml)",
     })
     bab_group.add_argument(
         "--bab-provenance",
@@ -1282,7 +1243,7 @@ Exit statuses:
         "--iterations",
         type=int,
         default=None,
-        help="Max fuzzing iterations (default: from config.yaml)",
+        help="Max fuzzing iterations (default: from pipeline.yaml)",
     )
     fuzz_group.add_argument(
         "--timeout",
@@ -1297,7 +1258,7 @@ Exit statuses:
         "--output",
         type=str,
         default=None,
-        help="Output directory (default: from config.yaml)",
+        help="Output directory (default: from pipeline.yaml)",
     )
     fuzz_group.add_argument(
         "--no-save",
@@ -1310,7 +1271,7 @@ Exit statuses:
         "--report-interval",
         type=int,
         default=None,
-        help="Report progress every N iterations (default: from config.yaml)",
+        help="Report progress every N iterations (default: from pipeline.yaml)",
     )
     fuzz_group.add_argument(
         "--strict-mode",
@@ -1341,7 +1302,7 @@ Exit statuses:
         type=str,
         choices=["hdf5", "json"],
         default=None,
-        help="Storage backend: json=text/readable, hdf5=binary/compressed (default: from config.yaml)",
+        help="Storage backend: json=text/readable, hdf5=binary/compressed (default: from pipeline.yaml)",
     )
     trace_group.add_argument(
         "--trace-output",
@@ -1367,7 +1328,7 @@ Exit statuses:
         default=None,
         help=(
             "Verification solvers: gurobi, torchlp, hybridz, or dual "
-            "(default: from config.yaml)"
+            "(default: from pipeline.yaml)"
         ),
     )
     validation_group.add_argument(
@@ -1376,7 +1337,7 @@ Exit statuses:
         default=None,
         help=(
             "Transfer function modes for bounds propagation: interval or "
-            "hybridz (default: from config.yaml); standalone hybridz selects "
+            "hybridz (default: from pipeline.yaml); standalone hybridz selects "
             "HybridzTF and dual ignores this option"
         ),
     )
@@ -1385,16 +1346,14 @@ Exit statuses:
         type=int,
         default=None,
         dest="samples",
-        help="Number of input samples for Level 2 bounds validation (default: from config.yaml)",
+        help="Number of input samples for Level 2 bounds validation (default: from pipeline.yaml)",
     )
     validation_group.add_argument(
         "--per-neuron-topk",
         type=int,
         default=None,
         metavar="K",
-        help="Number of worst per-neuron violations to report (default: 10). "
-        "The bounds check itself is zero-tolerance by default — any deviation "
-        "outside [lb, ub] is flagged as unsound (see --bounds-tolerance).",
+        help="Number of worst per-neuron violations to report. See --bounds-tolerance for the check threshold.",
     )
     validation_group.add_argument(
         "--bounds-tolerance",
@@ -1403,9 +1362,8 @@ Exit statuses:
         metavar="ABS[,REL]|auto",
         help="FP-noise floor for the per-neuron bounds check: violation iff "
         "gap > ABS + REL*max(|lb|,|ub|). Default 'auto' = 100 ulp of --dtype "
-        "(~1.2e-5 float32, ~2.2e-14 float64) — the arithmetic noise floor "
-        "between abstract and concrete kernels, far below any genuine "
-        "unsoundness. Pass '0,0' for strict zero tolerance.",
+        "(~1.2e-5 float32, ~2.2e-14 float64). This diagnostic does not certify a bound. "
+        "Pass '0,0' for strict zero tolerance.",
     )
     validation_group.add_argument(
         "--batch-sizes",
@@ -1438,10 +1396,19 @@ Exit statuses:
 
     _add_fuzz_config_args(parser)
 
+    return parser
+
+
+def main():
+    """Run the pipeline after resolving the same options checked in CI."""
+    parser = _build_parser()
     args = parser.parse_args()
     requested_tf_modes = args.tf_modes
 
-    _apply_pipeline_config_defaults(args)
+    try:
+        _apply_pipeline_config_defaults(args)
+    except (ConfigError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
     if (
         requested_tf_modes is not None
         and "hybridz" in args.solvers

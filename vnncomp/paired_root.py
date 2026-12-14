@@ -22,6 +22,7 @@ def prove_paired(encoded_onnx, vnnlib_path, device, deadline, *, on_candidate=No
             return False
         query = read_query(vnnlib_path)
         networks = read_pair(encoded_onnx)
+        query.check_network(networks[0])
         attempt("prove_paired", "recognition", "recognized", "two dense networks with shared input")
         if on_candidate is not None:
             candidate = paired_candidate(networks, query, device, min(deadline, time.monotonic()+2.))
@@ -45,34 +46,30 @@ def prove_coordinate(onnx_path, spec_path, device, deadline):
     from pathlib import Path
     from google.protobuf.message import DecodeError
     import onnx
-    import numpy as np
+    from vnncomp.box_formula import input_box, outward
     from act.back_end.solver.paired_zonotope import certify_coordinate
     from act.front_end.vnnlib_loader.paired import PairedQuery, read_dense_network
     from vnncomp.witness_check import original_property, NUMBER
 
-    def endpoint(exact, direction):
-        x = float(exact)
-        if not math.isfinite(x) or abs(x) > 10000:
-            raise ValueError("invalid endpoint")
-        outer = min if direction < 0 else max
-        return outer(math.nextafter(x, direction), float(np.float32(x)))
-
     try:
-        prop = original_property(Path(spec_path).read_text(), ("X", "float32", (1, 1, 1, 5)),
-                                 ("Y", "float32", (1, 5)))
+        if not time.monotonic() < deadline:
+            return False
+        network = read_dense_network(onnx_path)
+        prop = original_property(Path(spec_path).read_text(), ("X", "float32", (1, 1, 1, network.inputs)),
+                                 ("Y", "float32", (1, network.outputs)))
         (term,) = prop.assertions
         if not isinstance(term, tuple) or len(term) != 3:
             return False
         op, out, threshold = term
-        if (op != ">=" or out not in {f"Y_{n}" for n in range(5)}
+        if (op != ">=" or out not in {f"Y_{n}" for n in range(network.outputs)}
                 or not isinstance(threshold, str) or not NUMBER.fullmatch(threshold)):
             return False
-        safe = math.nextafter(endpoint(Decimal(threshold), -math.inf), -math.inf)
+        if abs(Decimal(threshold)) > 10000:
+            return False
+        safe = math.nextafter(outward(threshold, False, adjacent=False), -math.inf)
         if not safe < Decimal(threshold):
             return False
-        query = PairedQuery(tuple(endpoint(x, -math.inf) for x in prop.lb),
-                            tuple(endpoint(x, math.inf) for x in prop.ub), safe)
-        network = read_dense_network(onnx_path)
+        query = PairedQuery(*input_box(prop, limit=10000), safe, network.outputs)
         attempt("prove_coordinate", "recognition", "recognized", "dense network and one output threshold")
         return certify_coordinate(network, query, int(out[2:]), device, deadline)
     except (ArithmeticError, OSError, TypeError, ValueError, RuntimeError, LookupError,

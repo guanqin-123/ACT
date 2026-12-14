@@ -6,12 +6,13 @@ from dataclasses import dataclass
 import torch
 
 from act.back_end.bab.affine_basis import AffineBasis
-from act.back_end.bab.affine_prefix import Prefix
+from act.back_end.bab.affine_prefix import FreeBox, Prefix
 from act.back_end.bab.endpoint_prices import endpoint_prices, residual_prices
 
 
 def bound(problem: Prefix, phases: torch.Tensor, q: torch.Tensor):
     """Evaluate the dual for ANY q. Unsplit neurons retain both nonzero endpoints."""
+    problem.validate_rows(phases, q, partial=True)
     n = phases.shape[1]
     w = problem.selected[0] + q @ problem.selected[1:]
     reduced = problem.matrix[0] + q @ problem.matrix[1:]
@@ -32,6 +33,7 @@ def trial(problem: Prefix, phases: torch.Tensor, warm: torch.Tensor, iterations:
     The split columns of warm carry beta, the reserve columns carry alpha minus
     the original slopes. Only bound() determines which domains are certified.
     """
+    problem.validate_rows(phases, warm, partial=True)
     n = phases.shape[1]
     h, cross = problem.selected[0], problem.selected[1:]
     lo, hi = problem.lo, problem.hi
@@ -120,37 +122,37 @@ class ColumnCut:
     @classmethod
     def make(cls, basis: AffineBasis, depth: int, count: int = 160):
         """Use the same selected columns and free-box normalization as Prefix."""
+        return cls.from_box(FreeBox(basis, depth), count)
+
+    @classmethod
+    def from_box(cls, box: FreeBox, count: int = 160):
+        basis, depth = box.basis, len(box.selected)
         if basis.coeff.dtype != torch.float64:
             raise ValueError("ColumnCut requires an FP64 basis")
-        if not 0 <= depth <= len(basis.columns) or count < 0:
-            raise ValueError("invalid prefix depth or reserve count")
+        if count < 0:
+            raise ValueError("invalid reserve count")
         candidates = basis.columns[depth:]
         score = -basis.coeff[0, candidates] * basis.upper[candidates]
         idx = depth + score.argsort(descending=True, stable=True)[:count]
         columns = basis.columns[idx]
-        selected = basis.columns[:depth]
-        free = torch.ones_like(basis.lower, dtype=torch.bool)
-        free[selected] = False
-        target = free.long().cumsum(0)[columns] - 1
-        low, high = basis.lower[free], basis.upper[free]
-        center = (low + high) * .5
-        radius = torch.maximum(center - low, high - center)
+        target = torch.searchsorted(box.free, columns)
         rows = basis.coeff[idx + 1]
-        coeff = rows[:, free]
-        bias = basis.bias[idx + 1] + coeff @ center
-        matrix = coeff * radius
+        coeff = rows.index_select(1, box.free)
+        bias = basis.bias[idx + 1] + coeff @ box.center
+        matrix = coeff * box.radius
         width = matrix.abs().sum(1)
         # Include target coordinates in the original widths, but never
         # use their slack to tighten the bounds on any other coordinate.
         extra = matrix[:, target]
         matrix[:, target] = 0.
-        scale = rows.abs() @ torch.maximum(basis.lower.abs(), basis.upper.abs())
+        scale = rows.abs() @ box.magnitude
         scale += basis.bias[idx + 1].abs() + basis.upper[columns]
-        guard = scale * (32 * torch.finfo(rows.dtype).eps * (len(free) + depth + 8))
+        guard = scale * (32 * torch.finfo(rows.dtype).eps * (len(basis.lower) + depth + 8))
         if basis.roundoff is not None:
             guard += basis.roundoff[idx + 1]
-        return cls(target, basis.slope[idx], basis.upper[columns], radius[target],
-                   bias, width, matrix, matrix.abs(), rows[:, selected], guard, extra, basis.lo[idx], basis.hi[idx])
+        return cls(target, basis.slope[idx], basis.upper[columns], box.radius[target],
+                   bias, width, matrix, matrix.abs(), rows.index_select(1, box.selected),
+                   guard, extra, basis.lo[idx], basis.hi[idx])
 
     def improvement(self, problem: Prefix, phases: torch.Tensor, reduced: torch.Tensor):
         """Return additional slack using exactly the row that supplied the bound."""
@@ -179,12 +181,10 @@ class ColumnCut:
 
     def bound(self, problem: Prefix, phases: torch.Tensor, q: torch.Tensor, *, rounds=0):
         """Recompute both terms together, including the guard on the split dual."""
-        if phases.shape[1] < len(problem.lo):
-            value, reduced, _ = bound(problem, phases, q)
-        elif phases.shape[1] == len(problem.lo):
+        if phases.shape == q.shape:
             value, reduced = problem.bound(phases, q)
         else:
-            raise ValueError("phase count exceeds selected columns")
+            value, reduced, _ = bound(problem, phases, q)
         if rounds:
             return value + self.rebalance(problem, phases, reduced, rounds)
         return value + self.improvement(problem, phases, reduced)
@@ -224,7 +224,7 @@ class ColumnCut:
         return (1 - pad) * (w * gains).sum(1)
 
     def shifted(self, problem, phases, q, steps=1, damping=.5, rounds=0, beta=True, positive=0.):
-        assert phases.shape[1] == len(problem.lo)
+        problem.validate_rows(phases, q)
         a = phases.to(q.dtype) - problem.slope
         end = torch.where(phases, problem.hi, problem.lo)
         rmax = a*end
@@ -348,8 +348,7 @@ class ReserveCut:
               steps: int = 5, rounds: int = 1, rate: float = 4.,
               seed=None, mix: float = 1., return_prices=False, secant=False):
         """Replay each proposal, retaining the best bound for each lane."""
-        if phases.shape != q.shape or q.shape[1] != len(problem.lo):
-            raise ValueError("expected one sign and one multiplier per split")
+        problem.validate_rows(phases, q)
         if steps < 0 or rounds < 0:
             raise ValueError("negative iteration count")
         c = self.cut

@@ -1,7 +1,8 @@
 """Interval certificates for AC line limits and nodal power balance.
 
 Each supported export has a fixed ordering of coefficient tensors and head
-operations. The calling adapter binds those layouts to exact model bytes.
+operations. The adapter binds that layout and the physical constants.
+The learned affine layers are read from the model being certified.
 """
 from fractions import Fraction
 import time
