@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 
 from act.back_end.bab.affine_basis import AffineBasis
-from act.back_end.bab.substitution import Prefix
+from act.back_end.bab.affine_prefix import Prefix
 from act.back_end.bab.tight_dual import ColumnCut, ReserveCut
 
 

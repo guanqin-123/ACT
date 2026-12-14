@@ -82,7 +82,7 @@ from typing import Dict, Any, Optional, List, Tuple, Union
 from act.front_end.specs import InputGeometry, InputSpec, OutputSpec, InKind, OutKind
 from act.front_end.spec_creator_base import LabeledInputTensor
 from act.back_end.layer_schema import LayerKind, REGISTRY
-from act.back_end.layer_util import create_layer
+from act.back_end.layer_util import create_layer, VariableIds, VarIds
 from act.util.counterexample import input_constraint_satisfied, output_violations
 
 
@@ -338,7 +338,7 @@ class InputLayer(nn.Module):
             if key not in allowed_params:
                 raise ValueError(f"InputLayer has unknown param: {key}")
 
-    def to_act_layers(self, layer_id_start: int, in_vars: List[int]) -> Tuple[List, List[int]]:
+    def to_act_layers(self, layer_id_start: int, in_vars: VariableIds) -> Tuple[List, VariableIds]:
         """Convert to ACT Layer(s) and return (layers, out_vars)
         
         For batched inputs (shape[0] > 1), allocates batch_size * per_sample_vars.
@@ -346,7 +346,7 @@ class InputLayer(nn.Module):
         batch_size = self.shape[0]
         per_sample = math.prod(self.shape[1:])
         N = batch_size * per_sample  # Total vars for all samples in batch
-        out_vars = list(range(len(in_vars), len(in_vars) + N))
+        out_vars = VarIds.join(range(len(in_vars), len(in_vars) + N))
         
         layer = create_layer(
             id=layer_id_start,
@@ -489,9 +489,9 @@ class InputSpecLayer(nn.Module):
     def to_act_layers(
         self,
         layer_id_start: int,
-        in_vars: List[int],
+        in_vars: VariableIds,
         B: int = 1,
-    ) -> Tuple[List, List[int]]:
+    ) -> Tuple[List, VariableIds]:
         """Convert to ACT Layer(s) - INPUT_SPEC doesn't create new vars.
 
         ``B`` is accepted for signature parity with ``OutputSpecLayer`` so
@@ -693,9 +693,9 @@ class OutputSpecLayer(nn.Module):
     def to_act_layers(
         self,
         layer_id_start: int,
-        in_vars: List[int],
+        in_vars: VariableIds,
         B: int = 1,
-    ) -> Tuple[List, List[int]]:
+    ) -> Tuple[List, VariableIds]:
         """Build the ACT ASSERT Layer for this output spec.
 
         Encodes the spec via ``OutputSpec.encode_linear``, producing a

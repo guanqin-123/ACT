@@ -11,8 +11,10 @@ import torch.nn.functional as F
 
 from act.back_end.core import Bounds, Layer
 from act.back_end.layer_schema import LayerKind
+from act.back_end.interval_arithmetic import Ball, guarded_coefficients, outward, reduction_error
+from act.back_end.interval_tf.tf_cnn import spatial_pair, spatial_parameters
 from .tf_forward import (
-    Frame, LinearBound, _compose_forward, _lin_bound_lane_chunk, _run_lanes,
+    Frame, LinearBound, _box_result, _INTERVAL_SEED, _lin_bound_lane_chunk, _run_lanes,
 )
 
 
@@ -66,33 +68,79 @@ def _geometry(layer: Layer) -> _Geometry:
     return _Geometry(x[1:], y[1:], stride, padding, dilation, groups, tuple(remainder))
 
 
-def _image(
-    layer: Layer, g: _Geometry, lo: torch.Tensor, hi: torch.Tensor, *, coefficients: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compose the two tracks as W times centre ± |W| times half-difference.
-
-    For symbolic columns, the pair is a lower and an upper affine expression.
-    Their individual coefficients need not be ordered. Apply the bias only
-    to the intercepts, never to the coefficients of the input coordinates.
-    """
-    if lo.shape != hi.shape or lo.ndim != 2 or lo.shape[1] != prod(g.source):
+def spatial_image(
+    layer: Layer, source: tuple[int, ...], target: tuple[int, ...],
+    lo: torch.Tensor, hi: torch.Tensor, lin: LinearBound | None, frame: Frame | None,
+    conv, **kw,
+) -> tuple[torch.Tensor, torch.Tensor, LinearBound | None]:
+    """Propagate endpoints, then optionally a signed affine relation."""
+    if lo.shape != hi.shape or lo.ndim != 2 or lo.shape[1] != prod(source):
         raise ValueError(f"{layer.kind} input width differs from declared shape")
-    conv = F.conv1d if len(g.stride) == 1 else F.conv3d
-    weight = layer.params["weight"]
-    bias = None if coefficients else layer.params.get("bias")
-    options = (g.stride, g.padding, g.dilation, g.groups)
-    centre = ((lo + hi) * 0.5).reshape(len(lo), *g.source)
-    radius = ((hi - lo) * 0.5).reshape(len(lo), *g.source)
-    mid = conv(centre, weight, bias, *options)
-    # As for Conv2d, keep the nonnegative interval radius away from
-    # subtractive Winograd transforms.
-    with torch.backends.cudnn.flags(enabled=False):
-        spread = conv(radius, weight.abs(), None, *options)
-    return (mid - spread).flatten(1), (mid + spread).flatten(1)
+    weight, bias = spatial_parameters(layer, lo)
+
+    def image(x: torch.Tensor, y: torch.Tensor, b: torch.Tensor | None) -> tuple[Ball, Ball]:
+        a, c = spatial_pair(conv, x.reshape(-1, *source), y.reshape(-1, *source), weight, b, **kw)
+        return a.flatten(1), c.flatten(1)
+
+    lower, upper = image(lo, hi, bias)
+    lb, ub = outward(lower.lo, lo.dtype, up=False), outward(upper.hi, lo.dtype, up=True)
+    if (_INTERVAL_SEED.get() or lin is None or frame is None
+            or lin.A_lb is None or lin.A_ub is None):
+        return lb, ub, None
+
+    # Never materialize an identity on a video or audio frame. Include
+    # double-precision absolute products and error buffers in the budget.
+    n = lin.A_lb.shape[-1]
+    chunk = _lin_bound_lane_chunk(
+        len(lo), max(prod(source), prod(target)), n, lo, 16, layer.id, layer.kind.lower())
+    if chunk is None:
+        return lb, ub, None
+
+    def compose(start: int, end: int) -> LinearBound | None:
+        def pack(a: torch.Tensor) -> torch.Tensor:
+            return a[start:end].transpose(1, 2).reshape(-1, prod(source))
+
+        def unpack(a: Ball) -> tuple[torch.Tensor, torch.Tensor]:
+            signed = a.reshape(end - start, n, -1).transpose(1, 2)
+            return guarded_coefficients(
+                signed, frame.box.lb[start:end, None], frame.box.ub[start:end, None], lo.dtype)
+
+        a, b = image(pack(lin.A_lb), pack(lin.A_ub), None)
+        c, d = image(lin.b_lb[start:end], lin.b_ub[start:end], bias)
+        a_lo, guard_lo = unpack(a)
+        a_hi, guard_hi = unpack(b)
+        b_lo = outward((c - guard_lo).lo, lo.dtype, up=False)
+        b_hi = outward((d + guard_hi).hi, lo.dtype, up=True)
+        if not bool((b_lo.isfinite() & b_hi.isfinite()).all()):
+            return None
+        return LinearBound(a_lo, b_lo, a_hi, b_hi)
+
+    return lb, ub, _run_lanes(len(lo), chunk, compose)
+
+
+def _image(layer: Layer, box: Bounds, lin=None, frame=None):
+    g = _geometry(layer)
+    return spatial_image(
+        layer, g.source, g.target, box.lb.flatten(1), box.ub.flatten(1), lin, frame,
+        F.conv1d if len(g.stride) == 1 else F.conv3d,
+        stride=g.stride, padding=g.padding, dilation=g.dilation, groups=g.groups)
 
 
 def interval_spatial(layer: Layer, box: Bounds) -> tuple[torch.Tensor, torch.Tensor]:
-    return _image(layer, _geometry(layer), box.lb.flatten(1), box.ub.flatten(1))
+    lo, hi, _ = _image(layer, box)
+    return lo, hi
+
+
+def spatial_result(lo, hi, propagated, frame, device, dtype):
+    """Only the guarded endpoint image may decide a downstream phase.
+
+    Keep the signed relation for objective evaluation, without intersecting
+    the endpoints with an unguarded symbolic dot product.
+    """
+    if propagated is None:
+        return _box_result(lo, hi, device, dtype)
+    box = Bounds(lo, hi)
+    return box, box, propagated, frame
 
 
 def forward_spatial(
@@ -100,51 +148,61 @@ def forward_spatial(
     parent_frames: list[Frame], preds: list[int], post_activation: bool,
     device: torch.device, dtype: torch.dtype,
 ) -> tuple[Bounds, Bounds, LinearBound, Frame]:
-    """Propagate a small explicit relation or reset on the interval image."""
     if len(preds) != 1 or len(parent_boxes) != 1:
         raise ValueError(f"{L.kind} expects one predecessor")
-    g = _geometry(L)
-    parent, lin, frame = parent_boxes[0], parent_lins[0], parent_frames[0]
-    lo, hi = _image(L, g, parent.lb.flatten(1), parent.ub.flatten(1))
-    # Never materialize identity on an audio or video frame. Bound the
-    # coefficient buffers before any transpose or contiguous allocation.
-    propagated = None
-    if lin.A_lb is not None and lin.A_ub is not None:
-        n = lin.A_lb.shape[-1]
-        chunk = _lin_bound_lane_chunk(
-            len(lo), max(prod(g.source), prod(g.target)), n, lo, 5, L.id, L.kind.lower())
+    result = _image(L, parent_boxes[0], parent_lins[0], parent_frames[0])
+    return spatial_result(*result, parent_frames[0], device, dtype)
 
-        def compose(start: int, end: int) -> LinearBound:
-            def pack(a: torch.Tensor) -> torch.Tensor:
-                return a[start:end].transpose(1, 2).reshape(-1, prod(g.source))
 
-            def unpack(a: torch.Tensor) -> torch.Tensor:
-                return a.reshape(end - start, n, -1).transpose(1, 2).contiguous()
+def spatial_adjoint(
+    layer: Layer, v: torch.Tensor, parent: Bounds | None, M: int, adjoint, *, fused=None,
+) -> tuple[list[torch.Tensor], torch.Tensor]:
+    """Apply a spatial transpose and charge roundoff against the input box.
 
-            a, b = _image(L, g, pack(lin.A_lb), pack(lin.A_ub), coefficients=True)
-            c, d = _image(L, g, lin.b_lb[start:end], lin.b_ub[start:end])
-            return LinearBound(unpack(a), c, unpack(b), d)
-
-        if chunk is not None:
-            propagated = _run_lanes(len(lo), chunk, compose)
-    return _compose_forward(propagated, lo, hi, frame, None, post_activation, device, dtype)
+    Standalone Jacobian/gradient callers can omit bounds. The dual solver
+    supplies post-activation bounds so coefficient errors can be priced.
+    """
+    weight, bias = spatial_parameters(layer, v)
+    x, w = v.double(), weight.double()
+    pair = fused(x, w, parent is not None) if fused is not None else None
+    if pair is None:
+        with torch.backends.cudnn.flags(enabled=False), torch.backends.mkldnn.flags(enabled=False):
+            coeff = adjoint(x, w).flatten(1)
+            if parent is not None:
+                magnitude = adjoint(x.abs(), w.abs()).flatten(1)
+    else:
+        coeff = pair[0].flatten(1)
+        if parent is not None:
+            magnitude = pair[1].flatten(1)
+    if bias is None:
+        intercept = Ball(x.new_zeros(len(v)))
+    else:
+        terms = x.flatten(2) * bias.double()[None, :, None]
+        intercept = Ball(terms.sum((1, 2)), reduction_error(terms.abs().sum((1, 2)), terms[0].numel()))
+    if parent is None:
+        return [coeff.to(v)], -intercept.mid.to(v)
+    if M < 1 or len(v) % M or len(parent.lb) not in (1, len(v) // M):
+        raise ValueError(f"{layer.kind} objective and input lanes must align")
+    taps = v.shape[1] // layer.params.get("groups", 1) * prod(weight.shape[2:])
+    a = Ball(coeff, reduction_error(magnitude, taps)).reshape(len(v) // M, M, -1)
+    rounded, guard = guarded_coefficients(
+        a, parent.lb.flatten(1)[:, None], parent.ub.flatten(1)[:, None], v.dtype)
+    lower = outward((intercept - guard.flatten()).lo, v.dtype, up=False)
+    # DualSolver subtracts the returned contribution for affine kinds.
+    return [rounded.flatten(0, 1)], -lower
 
 
 def backward_spatial(
     L: Layer, nu: torch.Tensor, bounds_dict: dict[int, Bounds],
     preds: list[int], M: int = 1, alpha=None,
 ) -> tuple[list[torch.Tensor], torch.Tensor]:
-    """Apply the exact affine transpose to each row in a [B*M, output] tensor."""
+    """Apply the affine transpose to each row in a [B*M, output] tensor."""
     g = _geometry(L)
     if len(preds) != 1 or nu.ndim < 2 or nu.flatten(1).shape[1] != prod(g.target):
         raise ValueError(f"{L.kind} expects one predecessor and the full objective width")
-    v = nu.reshape(len(nu), *g.target)
     transpose = F.conv_transpose1d if len(g.stride) == 1 else F.conv_transpose3d
-    # The unused tail in each strided forward dimension determines precisely
-    # the output padding of its adjoint, including when dilation > 1.
-    out = transpose(v, L.params["weight"], None, g.stride, g.padding,
-                    g.remainder, g.groups, g.dilation)
-    bias = L.params.get("bias")
-    # DualSolver subtracts the returned contribution for all affine kinds.
-    term = nu.new_zeros(len(nu)) if bias is None else -(v.flatten(2).sum(2) @ bias)
-    return [out.flatten(1)], term
+
+    def adjoint(x, w):
+        return transpose(x, w, None, g.stride, g.padding, g.remainder, g.groups, g.dilation)
+
+    return spatial_adjoint(L, nu.reshape(len(nu), *g.target), bounds_dict.get(preds[0]), M, adjoint)

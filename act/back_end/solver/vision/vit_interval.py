@@ -1,188 +1,87 @@
-"""Outward enclosures for the real-arithmetic ViT proof replay.
-
-Assumptions: finite IEEE binary64 arithmetic with gradual underflow. Matrix
-products and reductions use ordinary sums of products (FMA allowed). No TF32
-or reduced-precision kernels. All denominators must exclude zero. The checker
-rejects nonfinite endpoints. Exponentials use a range-reduced Taylor enclosure.
-"""
-import math
+"""Interval zonotope operators shared by the ViT root and affine extensions."""
 import torch
 
-
-# More than 30 binary64 unit roundoffs. A further factor proportional to
-# reduction length dominates gamma_(2n) for all lengths used by these graphs.
-_EPS = 2.**-48
-_TINY = 1.e-280
+from act.back_end.interval_arithmetic import Ball, cat, fresh, where
 
 
-def _out(v, n=1):
-    return v*(1. + (n+1)*_EPS) + _TINY
+def _rad(x):
+    return x[1:].abs().sum(0)
 
 
-def _next(x, sign):
-    return torch.nextafter(x, x.new_tensor(sign*math.inf))
+def _aff(x,w,b):
+    z = x @ w
+    return cat((z[:1]+b,z[1:]))
 
 
-class Ball:
-    """A tensor of simultaneous closed intervals mid ± rad."""
-    __slots__ = ('mid','rad')
-
-    def __init__(self, mid, rad=0.):
-        if mid.dtype != torch.float64:
-            raise TypeError('enclosures require float64')
-        self.mid = mid
-        self.rad = (rad if isinstance(rad,torch.Tensor) else mid.new_tensor(rad)).expand_as(mid)
-
-    @classmethod
-    def endpoints(cls, lo, hi):
-        mid = torch.where(lo==hi,lo,.5*lo + .5*hi)
-        r = torch.maximum(mid-lo,hi-mid)
-        return cls(mid, torch.where(lo==hi,0.,_out(r)))
-
-    @property
-    def lo(self):
-        return torch.where(self.rad==0, self.mid, _next(self.mid-self.rad,-1))
-
-    @property
-    def hi(self):
-        return torch.where(self.rad==0, self.mid, _next(self.mid+self.rad,1))
-
-    @property
-    def T(self):
-        return Ball(self.mid.T,self.rad.T)
-
-    @property
-    def shape(self):
-        return self.mid.shape
-
-    @property
-    def device(self):
-        return self.mid.device
-
-    def __len__(self):
-        return len(self.mid)
-
-    def __getitem__(self,key):
-        return Ball(self.mid[key], self.rad[key])
-
-    def _as(self, x):
-        if isinstance(x, Ball):
-            return x
-        return Ball(x if isinstance(x,torch.Tensor) else self.mid.new_tensor(x))
-
-    def __neg__(self):
-        return Ball(-self.mid,self.rad)
-
-    def __add__(self, other):
-        b = self._as(other)
-        y = self.mid+b.mid
-        return Ball(y,_out(self.rad + b.rad + _EPS*y.abs()))
-
-    __radd__ = __add__
-
-    def __sub__(self, other):
-        return self+(-other)
-
-    def __rsub__(self, other):
-        return (-self)+other
-
-    def __mul__(self, other):
-        b = self._as(other)
-        y = self.mid*b.mid
-        return Ball(y,_out(self.rad*(b.mid.abs()+b.rad)+self.mid.abs()*b.rad+_EPS*y.abs()))
-
-    __rmul__ = __mul__
-
-    def reciprocal(self):
-        m = self.mid.abs()
-        y = self.mid.reciprocal()
-        gap = torch.where(m>self.rad, m-self.rad, torch.nan)
-        return Ball(y,_out(y.abs()*(self.rad/gap + _EPS)))
-
-    def __truediv__(self, other):
-        return self*self._as(other).reciprocal()
-
-    def __rtruediv__(self, other):
-        return self.reciprocal()*other
-
-    def __matmul__(self, other):
-        b = self._as(other)
-        n = self.shape[-1]
-        mid = self.mid @ b.mid
-        # Center's product error is bounded by gamma_(2n) |A| |B|.
-        rad = (self.rad + self.mid.abs()*((n+1)*_EPS) + _TINY) @ (b.mid.abs()+b.rad)
-        rad = rad + self.mid.abs() @ b.rad
-        return Ball(mid, _out(rad,n+1))
-
-    def __rmatmul__(self, other):
-        return self._as(other) @ self
-
-    def sum(self, axis=None, keepdim=False):
-        mid = self.mid.sum(dim=axis,keepdim=keepdim)
-        n = self.mid.numel()//max(mid.numel(),1)
-        r = (self.rad + self.mid.abs()*((n+1)*_EPS)).sum(dim=axis,keepdim=keepdim)
-        return Ball(mid,_out(r,n+1))
-
-    def abs(self):
-        return Ball(self.mid.abs(), self.rad)
-
-    def reshape(self,*shape):
-        return Ball(self.mid.reshape(*shape),self.rad.reshape(*shape))
-
-    view = reshape
-
-    def flatten(self,start_dim=0,end_dim=-1):
-        return Ball(self.mid.flatten(start_dim,end_dim),self.rad.flatten(start_dim,end_dim))
-
-    def transpose(self,i,j):
-        return Ball(self.mid.transpose(i,j),self.rad.transpose(i,j))
-
-    def permute(self,*dims):
-        return Ball(self.mid.permute(*dims),self.rad.permute(*dims))
-
-    def clamp_min(self,v):
-        return Ball.endpoints(self.lo.clamp_min(v),self.hi.clamp_min(v))
-
-    def clamp_max(self,v):
-        return Ball.endpoints(self.lo.clamp_max(v),self.hi.clamp_max(v))
-
-    def square(self):
-        return self*self
-
-    def sqrt(self):
-        # IEEE binary64 sqrt of nonnegative endpoints, expanded by one ULP.
-        lo, hi = self.lo, self.hi
-        return Ball.endpoints(_next(lo.clamp_min(0).sqrt(),-1).clamp_min(0),_next(hi.sqrt(),1))
-
-    def exp(self):
-        # exp(z) for |z|<=1/2, Taylor through degree 18 with remainder
-        # <= 2*(1/2)^19 / 19! < 4e-23. Then square eight times.
-        x = self/256
-        if not bool((x.abs().hi<=.5).all()):
-            raise ArithmeticError('exponential outside certified range')
-        y = Ball(torch.ones_like(x.mid))
-        for j in range(18,0,-1):
-            y = 1 + x*y/j
-        y = Ball(y.mid,_out(y.rad + 4e-23))
-        for _ in range(8):
-            y = y.square()
-        return y
+def _add(x,y):
+    return cat((x+y[:len(x)],y[len(x):]))
 
 
-def cat(items,dim=0):
-    return Ball(torch.cat([a.mid for a in items],dim),torch.cat([a.rad for a in items],dim))
+def _shape(x):
+    return x.reshape(len(x),-1,3,16).transpose(1,2)
 
 
-def fresh(radius):
-    """Append one independent noise symbol per nonzero radius."""
-    i = torch.nonzero(radius.flatten()).flatten()
-    z = radius.new_zeros(len(i), radius.numel())
-    z[torch.arange(len(i),device=i.device),i] = radius.flatten()[i]
-    return Ball(z.view(len(i),*radius.shape))
+def _ellipsoid(x):
+    g = x[1:].permute(1,2,0,3)
+    w = Ball(g.mid.norm(dim=-1,keepdim=True).clamp_min(1e-12))
+    return ((g.transpose(-1,-2) @ (g/w)) * w.sum(-2,True)).flatten(2)
 
 
-def where(mask,x,y):
-    if not isinstance(x,Ball):
-        x = y._as(x)
-    y = x._as(y)
-    return Ball(torch.where(mask,x.mid,y.mid),torch.where(mask,x.rad,y.rad))
+def _attention(q,k,v,short):
+    qc,kc,vc = q[0],k[0],v[0]
+    rq,rk,rv = [Ball(_rad(x).hi) for x in (q,k,v)]
+    kt = kc.transpose(-1,-2)
+    logits = (qc @ kt)*.25
+    scores = (logits - logits.mid.amax(-1,keepdim=True)).exp()
+    p = scores/scores.sum(-1,True)
+    ds = (q[1:] @ kt + qc @ k[1:].transpose(-1,-2))*.25
+    dt = ds - (ds*p).sum(-1,True)
+    cross = (rq @ rk.transpose(-1,-2))*.25
+    if short:
+        s = _ellipsoid(q) @ _ellipsoid(k).transpose(-1,-2)
+        cross = Ball(torch.minimum(cross.hi,(s.sqrt()*.25).hi))
+    er = Ball(((1-2*p)*cross + (p*cross).sum(-1,True)).hi.clamp_min(0))
+    a = Ball(dt.abs().sum(0).hi)
+    rt = Ball((a+er).hi)
+    rem = Ball((rt.exp()-1-rt).hi.clamp_min(0))
+    d = Ball((p*rem).sum(-1,True).hi)
+    e1 = p*(er + torch.maximum((rem+(rt-1).clamp_min(0)*d).hi,((1+rt)*d).hi))
+    dp = p*dt
+    rp = Ball(torch.minimum((dp.abs().sum(0)+e1).hi,
+                torch.maximum((p-p*(-rt).exp()/(1+d)).hi,(p*rt.exp()-p).hi)))
+    e = Ball(e1.hi)
+    bias = Ball(torch.zeros_like(p.mid))
+    if short:
+        hi = cross+rem
+        up = Ball(torch.maximum(hi.hi,((hi+a*d)/(1+d)).hi))
+        dn = Ball(torch.maximum(cross.hi,((cross+a*d)/(1+d)).hi))
+        e2 = p*(up+dn)*.5
+        use2 = (e2.hi < e.hi).all(-1,keepdim=True)
+        bias = where(use2,p*(up-dn)*.5,0.)
+        e = where(use2,Ball(e2.hi),e)
+    base = p @ vc
+    off = bias@vc-bias.sum(-1,True)*base
+    z = cat(((base+off)[None],p @ v[1:] + dp@vc))
+    h,t,f = vc.shape
+    eye = torch.eye(h*t,dtype=q.mid.dtype,device=q.device).reshape(h,t,1,h,t,1)
+    prob = ((e[...,None]*(vc[:,None]-base[:,:,None]))[:,:,:,None,None,:]*eye).reshape(-1,h,t,f)
+    err = Ball((rp@rv).hi)
+    yr = Ball((_rad(z)+prob.abs().sum(0)+err+off.abs()).hi)
+    tape = dict(q=qc,k=kc,v=vc,p=p,e=e,bias=bias,rp=rp,err=err,rq=rq,rk=rk,rv=rv,yr=yr)
+    if short:
+        tape.update(vnoise=v[1:].permute(1,2,0,3),qgen=q[1:],kgen=k[1:],dt=dt,
+                    er=er,cross=cross,rt=rt)
+    return cat((z,prob,fresh(err.mid))),tape
+
+
+def _relu(z):
+    box = Ball(z.mid[0], (Ball(_rad(z).hi)+z.rad[0]).hi)
+    l,u = box.lo,box.hi
+    mixed = (l<0)&(u>0)
+    slope = torch.where(mixed,u/torch.where(mixed,u-l,1.),(l>=0).double()).clamp(0,1)
+    # For any chosen slope in [0,1], enclose ReLU(x) - slope*x
+    # by its extremal endpoint gaps and zero.
+    gap = torch.where(mixed,torch.maximum((Ball(slope)*(-l)*.5).hi,
+                                          ((1-Ball(slope))*u*.5).hi),0.)
+    y = z*slope
+    return cat((y[:1]+gap,y[1:],fresh(gap)))

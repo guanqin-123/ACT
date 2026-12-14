@@ -72,7 +72,11 @@ def load_vgg(model_path: str | Path, device, dtype=torch.float64) -> VGG:
 
     if dtype not in (torch.float32, torch.float64):
         raise ValueError("VGG bounds require torch.float32 or torch.float64")
-    model = onnx.load(str(model_path), load_external_data=False)
+    raw = Path(model_path).read_bytes()
+    if sha256(raw).hexdigest() != VGG_SHA:
+        raise ValueError("unrecognized VGG model bytes")
+    model = onnx.load_model_from_string(raw)
+    del raw
     graph = model.graph
     if ([(op.domain, op.version) for op in model.opset_import] != [("", 8)]
             or model.functions or graph.sparse_initializer or len(graph.output) != 1):

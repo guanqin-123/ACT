@@ -581,69 +581,23 @@ def _infer_shapes(onnx_model: ModelProto) -> ModelProto:
         return onnx_model
 
 
-def _lower_rank5_concat(model: ModelProto) -> ModelProto:
-    """Keep the lane axis fixed and move a static final-axis join to axis 1.
-
-    ACT concatenates flattened features. For an input [1, C, H, W, K],
-    [1, K, C, H, W] makes every operand a contiguous feature block.
-    Restore the original order before any consumer reads the joined tensor.
-    """
-    from onnx import helper
-
-    graph = model.graph
-    targets = [i for i, node in enumerate(graph.node)
-               if node.op_type == "Concat" and node.domain in ("", "ai.onnx")
-               and len(node.output) == 1 and len(node.input) >= 2
-               and len(node.attribute) == 1 and node.attribute[0].name == "axis"
-               and node.attribute[0].i == 4]
-    if not targets:
-        return model
-    shapes = {value.name: tuple(d.dim_value for d in value.type.tensor_type.shape.dim)
-              for value in itertools.chain(graph.input, graph.value_info, graph.output)}
-    reserved = set(shapes) | {v.name for v in graph.initializer}
-    for node in graph.node:
-        reserved.update((node.name, *node.input, *node.output))
-
-    def fresh() -> str:
-        while True:
-            name = f"act_permute_{next(ids)}"
-            if name not in reserved:
-                reserved.add(name)
-                return name
-
-    ids = itertools.count()
-    changed = False
-    for i in reversed(targets):
-        node = graph.node[i]
-        inputs = [shapes.get(x, ()) for x in node.input]
-        if (len(set(node.input)) != len(inputs)
-                or any(len(s) != 5 or s[0] != 1 or min(s) <= 0
-                       or s[:-1] != inputs[0][:-1] for s in inputs)):
-            continue
-        rows = [fresh() for _ in inputs]
-        join = fresh()
-        before = [helper.make_node("Transpose", [x], [y], name=fresh(), perm=[0, 4, 1, 2, 3])
-                  for x, y in zip(node.input, rows, strict=True)]
-        cat = helper.make_node("Concat", rows, [join], name=fresh(), axis=1)
-        after = helper.make_node("Transpose", [join], list(node.output),
-                                 name=node.name, perm=[0, 2, 3, 4, 1])
-        del graph.node[i]
-        for added in reversed([*before, cat, after]):
-            graph.node.insert(i, added)
-        changed = True
-    return _infer_shapes(model) if changed else model
-
-
 def _simplify_and_infer(onnx_model: ModelProto, simplify: bool) -> ModelProto:
     """Optionally simplify, then propagate types/shapes through the graph."""
     if simplify:
         try:
             import onnxsim
             logger.info("Simplifying ONNX model")
-            onnx_model, check = onnxsim.simplify(onnx_model)
-            if not check:
-                logger.warning("ONNX simplification check failed, using original model")
-            onnx_model = _ensure_unique_node_names(onnx_model)
+            # Keep the original normalizations available to the proof
+            # checker. Folding into float32 weights can change a margin.
+            def normalizations(model):
+                return sum(node.op_type == "BatchNormalization" for node in model.graph.node)
+
+            count = normalizations(onnx_model)
+            trial, check = onnxsim.simplify(onnx_model, skip_fuse_bn=bool(count))
+            if not check or normalizations(trial) != count:
+                logger.warning("ONNX simplification failed checks, using original model")
+            else:
+                onnx_model = _ensure_unique_node_names(trial)
         except ImportError:
             logger.warning("onnxsim not available, skipping simplification")
         except Exception as e:
@@ -711,7 +665,7 @@ def convert_onnx_instance(
         # (unsupported ops, shape errors) still surface normally.
         logger.info("Converting ONNX to PyTorch")
         try:
-            pytorch_model = convert(_lower_rank5_concat(onnx_model))
+            pytorch_model = convert(onnx_model)
         except Exception as convert_err:
             if simplify and cases is None and "ValueType.UNKNOWN" in str(convert_err):
                 logger.warning(
@@ -719,7 +673,7 @@ def convert_onnx_instance(
                     f"retrying with simplify=False"
                 )
                 raw_model = _infer_shapes(_prepare_onnx_for_conversion(onnx.load(str(onnx_path))))
-                pytorch_model = convert(_lower_rank5_concat(raw_model))
+                pytorch_model = convert(raw_model)
             else:
                 raise
         pytorch_model.eval()

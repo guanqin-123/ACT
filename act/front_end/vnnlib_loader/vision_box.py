@@ -1,5 +1,8 @@
 """Strict reader for VNN-LIB 2.0 image boxes with one label and specified rivals."""
 from decimal import Decimal
+from fractions import Fraction
+from functools import lru_cache
+import math
 from pathlib import Path
 import re
 import numpy as np
@@ -18,8 +21,24 @@ def _lines(stream):
             yield code
 
 
-def parse_vision(path):
-    """Return a float64 enclosure including the float32 endpoints, label and rivals."""
+def _literal_gap(literal):
+    """Enclose the distance from a decimal endpoint to its binary64 value."""
+    value = float(literal)
+    # For extreme exponents avoid constructing a huge rational denominator.
+    # One ULP also covers rounding to zero and is valid at binade boundaries.
+    if (not math.isfinite(value) or len(literal) > 128
+            or abs(int(literal.lower().partition('e')[2] or '0')) > 512):
+        return math.ulp(value)
+    gap = abs(Fraction(literal) - Fraction(value))
+    return math.nextafter(float(gap), math.inf) if gap else 0.
+
+
+def parse_vision(path, *, fixed_radii=None):
+    """Return the image box including float32 endpoints, label and rivals.
+
+    For VGG, optionally append radii around the fixed float32 values that
+    also cover the exact decimal literals. Other coordinates get infinity.
+    """
     with Path(path).open(encoding='ascii') as src:
         lines = _lines(src)
         if [next(lines, '') for _ in range(2)] != ['(vnnlib-version <2.0>)', '(declare-network N']:
@@ -36,6 +55,11 @@ def parse_vision(path):
         count = 3 * size**2
         vals = np.empty(2 * count, dtype=np.float64)
         rounded_singletons = []
+        radii = None
+        if size == 224 and fixed_radii is not None:
+            radii = np.full(count, np.inf, dtype=np.float64)
+            # Images reuse pixel values. Avoid repeated exact conversions.
+            gap = lru_cache(maxsize=2048)(_literal_gap)
         for i in range(2 * count):
             m = _X.fullmatch(next(lines, ''))
             if not m:
@@ -46,13 +70,15 @@ def parse_vision(path):
             if (int(c), int(y), int(x), op) != (channel, row, col, ('<=','>=')[i%2]):
                 raise ValueError(f'incomplete or unordered box at {i}')
             vals[i] = float(value)
-            if size == 32:
-                if i%2 == 0:
-                    upper_literal = value
-                elif vals[i] == vals[i-1]:
+            if i % 2 == 0:
+                upper_literal = value
+            elif vals[i] == vals[i-1]:
+                if size == 32:
                     exact = Decimal.from_float(float(vals[i]))
                     if Decimal(value) != exact or Decimal(upper_literal) != exact:
                         rounded_singletons.append(i//2)
+                elif radii is not None:
+                    radii[i//2] = max(gap(upper_literal), gap(value))
         tail = list(lines)
     if len(tail) == 1:
         pairs = [_SINGLE.fullmatch(tail[0])]
@@ -80,4 +106,6 @@ def parse_vision(path):
     ub = np.where(singleton, hi, np.maximum(np.nextafter(hi, np.inf), fhi))
     if not np.isfinite(lb).all() or not np.isfinite(ub).all():
         raise ValueError('nonfinite endpoint')
+    if radii is not None:
+        fixed_radii.append(np.where(singleton, radii.reshape(lo.shape), np.inf))
     return lb, ub, label, rivals

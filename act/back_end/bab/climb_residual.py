@@ -50,13 +50,6 @@ def coarse_proposal(prefix, phases, q, values, threshold, guard):
     return ~torch.zeros_like(phases).scatter(1, order, drop)
 
 
-def replay_partial(prefix, phases, q, retained):
-    """Minimize over both endpoints of each deleted sign."""
-    off, on = endpoints(prefix, q)
-    worst = torch.where(retained, phases, on < off)
-    return prefix.bound(worst, q)[0]
-
-
 def _strict(value, threshold):
     from act.back_end.solver.solver_dual import certification_tolerance
     band = torch.maximum(certification_tolerance(threshold), certification_tolerance(value.to(threshold)))
@@ -81,19 +74,20 @@ def lifted_bound(prefix, cut, phases, q, retained):
 
 
 def column_literals(net, bounds, basis, codec):
-    """Match affine_basis._build's unstable order with the query's literal IDs."""
-    from act.back_end.core import get_topo_order
-    from act.back_end.layer_schema import LayerKind
-    ids = []
-    for lid in get_topo_order(net):
-        if net.by_id[lid].kind == LayerKind.RELU:
-            box = bounds[lid]
-            unstable = torch.where((box.lb.flatten()<0) & (box.ub.flatten()>0))[0]
-            if len(unstable):
-                ids.append(unstable + codec.encode(lid, 0, 1))
-    if sum(map(len, ids)) != len(basis.lower)-basis.input_dim:
-        raise ValueError("inconsistent residual layout")
-    return torch.cat(ids)[basis.columns-basis.input_dim]
+    """Encode the very same coordinates used to form the affine rows.
+
+    Never infer column identity from the current numeric signs. Candidate
+    bounds and proof bounds can disagree even with identical unstable counts.
+    """
+    ids = basis.residual_ids
+    if ids is None or ids.shape != (2, len(basis.lower) - basis.input_dim):
+        raise ValueError("missing residual layer and neuron IDs")
+    layer, neuron = ids.index_select(1, basis.columns - basis.input_dim)
+    codes = codec.encode_tensor(layer, neuron, torch.ones_like(layer))
+    decoded_layer, decoded_neuron, _ = codec.decode_tensor(codes)
+    if not torch.equal(torch.stack((decoded_layer, decoded_neuron)), torch.stack((layer, neuron))):
+        raise ValueError("residual IDs do not match the literal codec")
+    return codes
 
 
 class ResidualCores:

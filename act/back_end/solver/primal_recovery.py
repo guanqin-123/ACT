@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -67,6 +68,17 @@ class _FixedPhase(nn.Module):
         return torch.cat((torch.where(active, start, 0.), torch.where(active, end, 0.)))
 
 
+def replace_relus(graph: ActGraphModule, factory: Callable[[], nn.Module]) -> ActGraphModule:
+    """Give candidate search fresh gates without mutating the concrete checker."""
+    restricted = copy.copy(graph)
+    restricted._modules = graph._modules.copy()
+    restricted.layers = nn.ModuleDict({
+        key: factory() if isinstance(layer, nn.ReLU) else layer
+        for key, layer in graph.layers.items()
+    })
+    return restricted
+
+
 def phase_endpoints(
     graph: ActGraphModule, first: torch.Tensor, second: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -77,12 +89,7 @@ def phase_endpoints(
     weights. The concrete checker must never execute a fixed ReLU pattern.
     """
     intervals: list[tuple[torch.Tensor, torch.Tensor]] = []
-    restricted = copy.copy(graph)
-    restricted._modules = graph._modules.copy()
-    restricted.layers = nn.ModuleDict({
-        key: _FixedPhase(intervals) if isinstance(layer, nn.ReLU) else layer
-        for key, layer in graph.layers.items()
-    })
+    restricted = replace_relus(graph, lambda: _FixedPhase(intervals))
     restricted(torch.cat((first, second)))
     if not intervals:
         return first, second

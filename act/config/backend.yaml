@@ -263,7 +263,7 @@ backend:
     per_class_alpha: true           # separate alpha tensors per output class
     incremental_start_enabled: true # children start from the parent's alpha/eta
     fast_kernels: false             # one-call Conv2D backward and fused ReLU relaxation (dual_tf/kernels.py)
-    interval_conv: false            # Triton interval Conv2D in the forward pass, rounded outward
+    interval_conv: false            # Triton Conv2D and eligible ConvTranspose2D with outward bounds
     # Linear forward bounds are kept up to this many perturbed input dims;
     # above it the forward pass is interval-only.
     forward_lin_max_perturbed: 100
@@ -406,13 +406,41 @@ backend:
     milp_max_constraints: 2000    # includes exact-ReLU and property constraints
     milp_timeout: 60.0            # seconds, capped by the shared remaining deadline
 
+    # -- Optional search and bound refinement strategies
+    kfsb_top2: false
+    kfsb_compact: false
+    phase_cuts: false
+    multi_bounds: false
+    multi_dual: false
+    recover_witness: false
+    phase_lp: false
+    interval_root: false
+    root_screen_only: false
+    column_cuts: false
+    shifted_cuts: false
+    expand_cuts: false
+    reuse_dual: false
+    replay_prices: false
+    bias_columns: false
+    full_columns: false
+    lane_columns: false
+    climb_lift_rows: false
+    pattern_pivot: false
+    screen_rows: false
+    substitute: false
+    substitution_candidates: 128
+    climb_probes: false
+    climb_by_row: false
+    child_policy: "full"
+    profile_search: false
+
     # -- CLIMB certificate reuse (ReLU neuron branching only) ---------------
     climb_enabled: false          # enable CLIMB (see bab_presets.climb above)
     climb_tensor_frontier: false  # use the compact slab for plain CLIMB
     climb_tensor_lift: false      # match cores directly on the compact slab
     climb_core_source: "replay"   # replay | mask (read the plain-mode branching pass) | mask+check (both, asserted equal)
     climb_relations: "off"        # off | cores (root relation pairs as t=0 cores) | cores+bound (also lambda in every bound); plain mode
-    climb_relation_pairs_cap: 64  # candidate pairs bounded per activation layer after the interval and sample filters
+    climb_relation_pairs_cap: 64  # sample-ordered candidates replayed per ReLU layer
     climb_tensor_merge: false     # merge complementary rows directly on the compact slab (merging itself: climb_merge_enabled)
     climb_merge_guard: "undo"     # undo (no union rebuilding a bounded unresolved row unless restricted since) | revision (core revision grew since either row changed; needs climb_tensor_merge)
     climb_fold: "off"            # off | columns (columns every live row fixes join the plan row: root clamped once, cores read after it stored with the plan literals)

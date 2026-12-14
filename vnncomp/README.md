@@ -45,7 +45,7 @@ Implementation owners:
 | Variable-variable `MatMul` | Implemented | Lowered to bilinear `MATMUL`; input shapes must be resolved and compatible. Bounds depend on the selected domain. |
 | `Add`, `Sub`, `Mul`, `Div`, `Neg` | Implemented | Shape-aware elementwise lowering; constants can become `BIAS`/`SCALE`. A zero-crossing divisor can prevent useful finite bounds. |
 | `Conv` | Implemented | Native `Conv1d`, `Conv2d`, and `Conv3d` paths with resolved channel-first shapes and parameters. The interval `Conv1d` matrix accepts the 1-tuple stride, padding and dilation that `nn.Conv1d` stores. In the dual domain, `Conv2d` keeps separate height and width stride, padding and dilation and passes dilation and groups to the backward pass; a parameter that is not one or two integers (e.g. four-sided asymmetric padding) raises instead of being reduced to its first value (since 2026-12-12; before, stride `(1, 2)` with padding `(0, 1)` was analysed as stride 1, padding 0 and a false property was certified, `act/back_end/bab/soundness_regressions.py`). The three VNN-COMP 2026 ResNets use only symmetric stride and padding, dilation 1 and groups 1. |
-| `ConvTranspose` | Implemented, 2-D | `ConvTranspose2d`; channel counts, kernel size, and output padding are retained through the ACT round trip. Other ranks are not covered by this path. The dual domain has no `CONVTRANSPOSE2D` transfer function (cgan2026 dual runs stop with an unknown-kind error). |
+| `ConvTranspose` | Implemented, 2-D | `ConvTranspose2d`; channel counts, kernel size, and output padding are retained through the ACT round trip. Other ranks are not covered by this path. The dual registry provides forward and backward `CONVTRANSPOSE2D` for resolved per-sample NCHW layouts. The CPU and CUDA regression covers a one-cell kernel with a narrow negative input endpoint in FP32 and FP64. It does not establish coverage of arbitrary export layouts or whole cGAN graphs. |
 | `Relu`, `LeakyRelu`, `PRelu`, `Sigmoid`, `Tanh` | Implemented | Recognized native activation modules; sigmoid/tanh also have ONNX-function dispatch. Exported graphs must lower to recognized modules/functions. The dual upper line of an ambiguous `Relu` (reference and Triton kernels) and `LeakyRelu` divides by the exact width `u - l` (since 2026-12-12; a `1e-12` floor on the width put the line below the ReLU on intervals narrower than `1e-12`, and `10^13 ReLU(10^-13 x) <= 0.5` on `[-1, 1]` was certified with the scored `babsr` options). |
 | `Abs`, `Sign`, `Erf`, `Sqrt`, `Sin`, `Cos` | Implemented | Dedicated handlers or the explicit `OnnxFunction` allowlist. Check domain restrictions and numerical behavior for the actual input range. |
 | `Floor`, `Ceil`, `Round` | Implemented | `OnnxRound` lowers to `ROUND(mode)`. Concrete execution and interval/HybridZ/dual use the same step function; `round` uses ties-to-even. |
@@ -182,8 +182,25 @@ inputs through the competition runner:
 
 ```bash
 python vnncomp/act_run_instance.py <cctsdb>/onnx/patch-3.onnx \
-  <cctsdb>/vnnlib/spec_onnx_patch-3_idx_05840_0.vnnlib out.txt 120 --device cpu
+  <cctsdb>/vnnlib/spec_onnx_patch-3_idx_05840_0.vnnlib out.txt 100 --device cpu
 ```
+
+A competition process has at most 100 seconds. Supply the official timeout
+if shorter. The generic BaB API accepts finite nonnegative budgets. The runner
+initializes a fresh output to `unknown` before loading the model. Check both
+the process exit status and elapsed time before accepting a result. Set
+`--fuzzing-seconds 0` for verification-only runs. A SAT assignment must pass
+the original property and original ONNX replay within budget. A failed
+search or a finite set of successful evaluations cannot certify robustness.
+
+For neuron search, leave `--input-split-dims` unset or set it to zero.
+`--solver-tier auto` selects `dual_alpha_eta` directly for options requiring
+an optimized root. `--column-cuts` requires `--substitute`, `--pattern-pivot`
+requires `--phase-lp`, and `--climb-lift-rows` needs both `--climb-by-row`
+and `--column-cuts`. See [the configuration dependencies](../act/config/config.py)
+for the complete list. TOP1 substitution independently replays all original
+rivals with FP64 bounds before dropping any rows, including early screening
+decisions. An unavailable replay leaves the property unresolved.
 
 A VNN-COMP 2026 ResNet instance with the CLIMB configuration on a GPU:
 
@@ -231,8 +248,16 @@ The replay works with binary64 interval enclosures under IEEE arithmetic,
 gradual underflow and conventional dot-product rounding bounds. It targets
 the real-valued mathematical graph with fixed ONNX constants. Each margin
 must have a checked lower bound strictly greater than 1e-5 within the deadline.
-The pinned VGG-16 specialization is diagnostic only. It returns UNKNOWN
-without an interval-checked certificate.
+If a ViT margin remains open, the verifier can refine its quadratic bounds
+and split unresolved ReLUs. Every resulting subdomain needs a checked
+positive margin. Expiration or incomplete coverage yields UNKNOWN.
+
+For the pinned VGG-16 graph, sparse boxes can use checked convolutions and
+backsubstitution through the dense head. Leading convolution products are
+exact on a common binary lattice. Interval remainders cover the other
+products, every omitted input symbol, and ambiguous pooling choices.
+Each requested margin must be strictly positive. The ordinary DeepZ
+diagnostic cannot certify a property. Dense boxes can return UNKNOWN.
 
 Set `VIT_DIR` to the local `vit_2023` benchmark directory, then run this example from the verifier root.
 
@@ -243,3 +268,68 @@ python -m vnncomp.act_run_instance \
   /tmp/vit-6910.result 100 --vision-root --device cuda --dtype float64 \
   --cuda-memory-mib 24576 --fuzzing-seconds 0
 ```
+
+## Optional structured checks and witness recovery
+
+All of these flags default to off. A successful proof must cover the complete
+original box and the entire unsafe formula. An unsupported graph or a failed
+structured check gives no pruning information to the general verifier.
+
+| Option | Applicability | Required evidence |
+|---|---|---|
+| `--binary-root` | Two affine layers with a checked binary ReLU encoding | Exhaustion of every Boolean branch after deriving integrality from the output constraint. Feasible inputs still require ONNX replay. |
+| `--normalized-root` | Recognized parallel normalized score network | Shared affine input symbols, a strictly positive denominator and an outward enclosure of the difference of the two scores. |
+| `--scalar-root` | Recognized bounded scalar ReLU head with real-valued inputs | Rational output intervals, polynomial inequalities and exact ReLU partitions cover the full box. For this graph, SAT also requires rational evaluation of the original network, even without this flag. |
+| `--linear-root` | Recognized controller with a linear predictor or a shared lane-keeping certificate | Signed backward bounds cover both prediction errors. For lane keeping, a nonnegative combination excludes the simultaneous violations on each subbox. |
+| `--power-root` | Recognized AC flow graphs with line limits, generator constraints or nodal power balance | CPU binary64 directional and spline bounds cover the voltage range. For stable ReLUs, an interval Jacobian bounds the residual on the whole input box. |
+| `--lyapunov-root` | Recognized six-state ReLU controller and dynamics | CPU binary64 interval arithmetic checks the entire phase cover, ellipsoid and affine cuts against the original maps. |
+| `--paired-root` | Paired model adapter with shared inputs | Joint affine propagation of both models and a complete partition proving every requested output difference. |
+| `--joint-lp` | Conjunctive linear output constraints on a vector input | Optional SciPy LPs use coordinate secants in float32 mode and recent affine regions in float64 mode. Each candidate must pass all original assertions and independent replay. |
+
+For integer-cast models with many enumerated lanes, use `--dtype float64`
+when single precision produces inconclusive division bounds. Every lane
+must be accounted for. A single UNKNOWN lane prevents certification.
+
+
+### Spatial proofs and BatchNorm
+
+The spatial path under `--substitute` first refines the preactivation
+intervals in the receptive field of the requested outputs. When a single
+inequality cannot exclude a conjunction, it can use a nonnegative combination
+of rows with identical thresholds. For a close bound it can subdivide on
+ambiguous ReLU phases. A child receives all ancestor phases. A strict lower
+bound is required on every leaf. Budget exhaustion does not discharge an open
+node.
+
+For BatchNorm the converter preserves the original normalization constants.
+Both directions of the proof recomputation account for the difference between
+those constants and the rounded affine coefficients. Unsupported residual paths
+remain unresolved if this independent check fails. These proofs concern the
+real-valued graph with the stored ONNX constants. They do not bound the
+roundoff of arbitrary deployment kernels.
+
+## Root relations and verification evidence
+
+CLIMB samples rank candidate ReLU pairs. Both relation modes use the same
+[admission check](../act/back_end/bab/climb_relations.py). The
+[replay](../act/back_end/bab/relation_replay.py) starts at an explicit input
+box and reconstructs a plain Dense/ReLU chain. Only CPU float32 and float64
+are currently admitted. Other layouts and devices continue without these
+relations. The proof concerns real-valued operators with the stored parameters.
+Each accepted pair supplies a root core. Only the cores+bound mode also uses
+nonnegative multipliers.
+
+For a per-process JSON Lines record, set `ACT_RUN_ID` to the receipt identifier
+and `ACT_EVIDENCE_FILE` to a fresh path distinct from every input and output.
+The [recorder](run_evidence.py) tags actual adapter calls, effective solver
+settings, bound results, candidate checks and publication. An unrecognized
+vision graph can continue through the general pipeline. A recognized graph
+without a complete proof stays unresolved. The competition answer retains its
+usual format. A missing final event, mismatched run ID, or failed external
+witness replay precludes credit from the record alone.
+
+The [phase search](../act/back_end/bab/phase_cover.py) tracks both children of
+each unresolved branch. Numerical replay supplies one bound per path. It uses
+[FP64 arithmetic helpers](../act/back_end/replay_arithmetic.py) with reduction
+lengths and error budgets supplied by the caller. Unfinished covers return no
+certificate.

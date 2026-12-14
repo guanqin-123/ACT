@@ -1,35 +1,34 @@
-"""Query-local root slope cache and wave-level bound selection."""
-import torch
+"""Select a child bound stage from completed waves, independently of the dual solver."""
+from __future__ import annotations
+
+from typing import Literal
+
+from act.back_end.bab.child_bounds import ChildBounds
+
+Stage = Literal["shared", "eta", "full"]
+_MIN_ADAPTIVE_LANES = 16
+_FULL_WAVES = 3
 
 
 class ChildPolicy:
-    def __init__(self, mode):
+    """One query's schedule. Only committed child waves advance the counters."""
+
+    def __init__(self, mode: Literal["full", "shared", "adaptive"]):
         self.mode = mode
-        self.root = {}
-        self.stage = "shared" if mode != "full" else "full"
+        self.bounds = ChildBounds()
+        self.stage: Stage = "shared" if mode != "full" else "full"
         self.full_left = 0
         self.lanes = dict(shared=0, eta=0, full=0)
 
-    def seed(self, state):
-        # ReLU tensors indexed by the original objective. Never share branches or eta.
-        if self.mode != "full" and state and all(
-            isinstance(t, torch.Tensor) and t.ndim in (2, 3) and t.shape[0] == 1
-            for t in state.values()
-        ):
-            self.root = {lid: t.detach().clamp(0, 1) for lid, t in state.items()}
+    def select(self, lanes: int, *, has_root: bool, split: bool) -> Stage | None:
+        if has_root or not split or not self.bounds.root:
+            return None
+        # Early weak splits multiply the entire frontier. Keep narrow waves precise.
+        if self.mode == "adaptive" and lanes < _MIN_ADAPTIVE_LANES:
+            return "full"
+        return self.stage
 
-    def slopes(self, rows, lanes):
-        result = {}
-        for lid, t in self.root.items():
-            if t.ndim == 2 or t.shape[1] == 1 or rows is None:
-                result[lid] = t.expand(lanes, *t.shape[1:])
-            elif rows.ndim == 1:
-                result[lid] = t.index_select(1, rows).expand(lanes, -1, -1)
-            else:
-                result[lid] = t[0].index_select(0, rows.flatten()).reshape(lanes, rows.shape[1], -1)
-        return result
-
-    def observe(self, stage, lanes, closed):
+    def observe(self, stage: Stage, lanes: int, closed: int) -> None:
         self.lanes[stage] += lanes
         if self.mode != "adaptive":
             return
@@ -43,4 +42,16 @@ class ChildPolicy:
         elif stage == "shared":
             self.stage = "eta"
         else:
-            self.stage, self.full_left = "full", 3
+            self.stage, self.full_left = "full", _FULL_WAVES
+
+    def seed(self, state):
+        if self.mode != "full":
+            self.bounds.seed(state)
+
+    # Existing experiment callers inspect or select slopes directly.
+    @property
+    def root(self):
+        return self.bounds.root
+
+    def slopes(self, rows, lanes):
+        return self.bounds.slopes(rows, lanes)

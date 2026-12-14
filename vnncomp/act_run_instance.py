@@ -23,7 +23,10 @@ from __future__ import annotations
 import argparse
 import json
 import signal
-from dataclasses import replace
+from dataclasses import fields, replace
+from typing import get_args, get_type_hints
+from tempfile import NamedTemporaryFile
+import math
 import logging
 import os
 import sys
@@ -38,20 +41,171 @@ _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
 
 _START = time.monotonic()
-if __name__ == "__main__" and hasattr(signal, "setitimer"):
-    signal.setitimer(signal.ITIMER_REAL, 99.8)
 
-import torch
+from vnncomp import run_evidence as evidence
+from act.config.config import (
+    BaBConfig, ConfigError, VALID_CLIMB_RELATIONS, VNNCOMP_CLIMB_PRESETS,
+    build_vnncomp_bab_config,
+)
 
-from act.config.config import VALID_CLIMB_RELATIONS, VNNCOMP_CLIMB_PRESETS
-from act.util.device_manager import initialize_device
+_MAX_SECONDS = 100.
+_SEARCH_FIELDS = tuple(f for f in fields(BaBConfig) if "vnncomp" in f.metadata)
+
+
+def _publish(path, token, *, deadline=None):
+    """Leave the previous complete token in place even if the watchdog fires."""
+    path = Path(path)
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        draft = Path(f.name)
+        f.write(token + "\n")
+    try:
+        if deadline is None or time.monotonic() < deadline:
+            os.replace(draft, path)
+    finally:
+        draft.unlink(missing_ok=True)
+
+
+class _ResultPath(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        dest = Path(values).resolve()
+        if dest in (Path(namespace.onnx).resolve(), Path(namespace.vnnlib).resolve()):
+            parser.error("the result path must differ from the model and property")
+        # Initialize before timeout validation and before importing torch.
+        _publish(values, "unknown")
+        setattr(namespace, self.dest, values)
+
+
+def _solver_config(args, tier):
+    """Apply search options together, before checking their prerequisites."""
+    cfg, dual = build_vnncomp_bab_config(
+        args.config, llm_backend=args.llm_backend, llm_model=args.llm_model,
+        llm_timeout=args.llm_timeout, solver_tier=tier)
+    for field in _SEARCH_FIELDS:
+        setattr(cfg, field.name, getattr(args, field.name))
+    if args.plain_root:
+        cfg.root_bounds_reuse = "plain"
+    if args.branching is not None:
+        cfg.branching_method = args.branching
+    if args.spec_row_lanes:
+        cfg.spec_row_lanes = True
+    if args.climb_relations is not None:
+        cfg.climb_relations = args.climb_relations
+    cfg.validate()
+    return cfg, dual
+
+
+def _resolve_search(args):
+    # Probe the most capable tier first so a valid optimized configuration
+    # never fails inside the cheap, first pass of auto.
+    tier = args.solver_tier
+    cfg, _ = _solver_config(args, "dual_alpha_eta" if tier == "auto" else tier)
+    optimized = cfg.requires_optimized_search() or args.config in VNNCOMP_CLIMB_PRESETS or args.fast_root
+    if optimized:
+        if tier not in ("auto", "dual_alpha_eta"):
+            raise ConfigError("selected search requires --solver-tier auto or dual_alpha_eta")
+        args.solver_tier = "dual_alpha_eta"
+    # An explicit neuron search takes precedence over the default low-dim
+    # heuristic. Reject an explicitly conflicting override.
+    neuron = optimized or cfg.kfsb_top2 or cfg.kfsb_compact or args.branching is not None
+    if args.input_split_dims is None:
+        args.input_split_dims = 0 if neuron else 10
+    elif args.input_split_dims < 0:
+        raise ConfigError("--input-split-dims must be non-negative")
+    elif neuron and args.input_split_dims > 0:
+        raise ConfigError("neuron search conflicts with explicit input splitting, use --input-split-dims 0")
+
 
 # Progress lines on stderr ([env], [bab], [witness], ...); main() prints the bare message,
 # the format the benchmark scripts parse.
 log = logging.getLogger("act.vnncomp.runner")
 
 
+def _structured_root(args, deadline):
+    """Return a full proof or a primal candidate that still needs strict replay."""
+    def call(fn, *values, **options):
+        return evidence.root_call(fn, *values, until=deadline, **options)
+
+    inputs = args.onnx, args.vnnlib, args.device
+    if getattr(args, "scalar_root", False) and time.monotonic() < deadline:
+        from vnncomp.scalar_root import braking_candidate, prove_scalar
+        if call(prove_scalar, args.onnx, args.vnnlib, deadline):
+            return True, None
+        try:
+            candidate = call(braking_candidate, args.onnx, args.vnnlib, deadline, outcome="candidate")
+        except (ArithmeticError, ValueError, KeyError, OSError):
+            candidate = None
+        if candidate is not None:
+            return False, candidate
+    if getattr(args, "linear_root", False) and time.monotonic() < deadline:
+        from vnncomp.linear_root import prove_linear
+        if call(prove_linear, *inputs, deadline):
+            return True, None
+    if getattr(args, "power_root", False) and time.monotonic() < deadline:
+        from vnncomp.power_root import prove_power, power_candidate
+        candidate = call(power_candidate, *inputs, deadline, outcome="candidate")
+        if candidate is not None:
+            return False, candidate
+        if call(prove_power, args.onnx, args.vnnlib, deadline, device=args.device):
+            return True, None
+    if getattr(args, "lyapunov_root", False) and time.monotonic() < deadline:
+        from vnncomp.lyapunov_root import lyapunov_candidate, try_lyapunov_root
+        if call(try_lyapunov_root, *inputs, deadline, outcome="status") == "unsat":
+            return True, None
+        candidate = call(lyapunov_candidate, *inputs, deadline, outcome="candidate")
+        if candidate is not None:
+            return False, candidate
+    if getattr(args, "binary_root", False) and time.monotonic() < deadline:
+        from vnncomp.binary_root import binary_root
+        status, candidate = call(binary_root, *inputs, deadline, outcome="status_candidate")
+        if status != "unknown":
+            return status == "unsat", candidate
+    if getattr(args, "hinge_root", False) and time.monotonic() < deadline:
+        from vnncomp.hinge_root import prove_hinge
+        if call(prove_hinge, *inputs, deadline):
+            return True, None
+    if getattr(args, "dense_cover", False) and time.monotonic() < deadline:
+        from vnncomp.cora_root import prove_cora
+        from vnncomp.split_root import prove_split
+        # Both readers check the entire graph and the TOP1 formula. Only
+        # one can accept a given graph (Gemm versus MatMul/Add).
+        if call(prove_split, *inputs, deadline) or call(prove_cora, *inputs, deadline):
+            return True, None
+    if getattr(args, "generator_cover", False) and time.monotonic() < deadline:
+        from vnncomp.generator_root import prove_generator
+        if call(prove_generator, *inputs, deadline):
+            return True, None
+    if getattr(args, "coordinate_root", False) and time.monotonic() < deadline:
+        from vnncomp.advisory_root import prove_advisory
+        from vnncomp.paired_root import prove_coordinate
+        if call(prove_coordinate, *inputs, deadline) or call(prove_advisory, *inputs, deadline):
+            return True, None
+    if getattr(args, "paired_root", False) and time.monotonic() < deadline:
+        from vnncomp.paired_root import prove_paired
+        if call(prove_paired, *inputs, deadline, on_candidate=getattr(args, "paired_candidate", None)):
+            return True, None
+    if getattr(args, "lattice_root", False) and time.monotonic() < deadline:
+        from vnncomp.lattice_root import lattice_root
+        certified, candidate = call(lattice_root, args.onnx, args.vnnlib, deadline, outcome="proof_candidate")
+        if certified or candidate is not None:
+            return certified, candidate
+    if getattr(args, "affine_boxes", False) and time.monotonic() < deadline:
+        from vnncomp.scalar_cnn_root import prove_scalar_cnn
+        if call(prove_scalar_cnn, *inputs, deadline):
+            return True, None
+    if getattr(args, "normalized_root", False) and time.monotonic() < deadline:
+        from vnncomp.normalized_root import prove_normalized
+        if call(prove_normalized, *inputs):
+            return True, None
+        from vnncomp.cardinality_root import prove_cardinality
+        if call(prove_cardinality, *inputs, deadline):
+            return True, None
+    return False, None
+
+
 def run_vnncomp_instance(args) -> None:
+    import torch
+    from act.util.device_manager import initialize_device
+
     cuda_ok = torch.cuda.is_available()
     log.info(f"[env] torch={torch.__version__} cuda_build={torch.version.cuda} "
              f"cuda_available={cuda_ok} "
@@ -72,33 +226,42 @@ def run_vnncomp_instance(args) -> None:
     from act.back_end.bab.bab import verify_bab_batched
     from act.back_end.verifier import verify_once
     from act.util.counterexample import clear_violation_check_module_cache, concrete_forward
-    from act.config.config import build_vnncomp_bab_config
     from act.back_end.solver.solver_torchlp import TorchLPSolver
     from act.front_end.vnnlib_loader.data_model_loader import load_vnncomp_instance
-    from act.front_end.vnnlib_loader.vnnlib_parser import (
-        extract_vnnlib_2_io_decls, write_vnncomp_result)
+    from act.front_end.vnnlib_loader.vnnlib_parser import extract_vnnlib_2_io_decls
     from act.pipeline.fuzzing.actfuzzer import pgd_preattack
     from act.pipeline.verification.instance import DisjunctResults, convert_model
     from act.util.stats import VerifyStatus
 
+    result_deadline = t0 + args.timeout - args.margin
+
     def remaining() -> float:
-        return args.timeout - (time.monotonic() - t0) - args.margin
+        return result_deadline - time.monotonic()
+
+    certified, root_candidate = _structured_root(args, result_deadline)
+    if remaining() <= 0:
+        evidence.attempt("root", "publication", "timeout", "deadline")
+        _publish(args.output, "unknown")
+        return
+    if certified:
+        _publish(args.output, "unsat", deadline=result_deadline)
+        return
 
     if getattr(args, "vision_root", False):
         # Keep a fail-closed result even if the hard process timer interrupts
         # the root check. Pinned graphs never fall back to an unchecked path.
-        write_vnncomp_result(args.output, "unknown")
+        _publish(args.output, "unknown")
         from vnncomp.vision_root import try_vision_root
-        verdict = try_vision_root(args.onnx, args.vnnlib, args.device,
-                                  deadline=t0 + args.timeout - args.margin)
+        verdict = evidence.root_call(try_vision_root, args.onnx, args.vnnlib, args.device,
+                                     deadline=result_deadline, until=result_deadline, outcome="status")
         if not remaining() > 0:
             log.info("[vision-root] budget expired")
             return
         if verdict is not None:
             if verdict == "unsat":
-                write_vnncomp_result(args.output, "unsat")
+                _publish(args.output, "unsat", deadline=result_deadline)
                 if not remaining() > 0:
-                    write_vnncomp_result(args.output, "unknown")
+                    _publish(args.output, "unknown")
                     return
             log.info("[vision-root] status=%s elapsed_s=%.4f", verdict, time.monotonic()-t0)
             return
@@ -137,7 +300,19 @@ def run_vnncomp_instance(args) -> None:
         spec = wrapped.input_spec.spec
         return spec.lb, spec.ub
 
-    def write_sat(x: torch.Tensor) -> bool:
+    def write_sat(x: torch.Tensor, source: str | None = None) -> bool:
+        if source:
+            evidence.attempt(source, "candidate", "proposed")
+        valid = replay_sat(x)
+        if valid:
+            evidence.attempt("original_onnx", "witness", "valid")
+        elif remaining() <= 0:
+            evidence.attempt("original_onnx", "witness", "timeout", "deadline")
+        else:
+            evidence.attempt("original_onnx", "witness", "rejected", "candidate_rejected")
+        return valid
+
+    def replay_sat(x: torch.Tensor) -> bool:
         from vnncomp.case_witness import prepare_case_witness
         from vnncomp.onnx_replay import exact_assignment, inside_box, original_forward
         from vnncomp.witness_check import check_witness, original_property
@@ -145,19 +320,25 @@ def run_vnncomp_instance(args) -> None:
         # Validation failures leave no publishable assignment. Keep the original
         # ONNX result in the assignment even for lifted verification models.
         draft = Path(f"{args.output}.witness")
-        write_vnncomp_result(args.output, "unknown")
+        _publish(args.output, "unknown")
         try:
             if io_decls is None:
                 from vnncomp.dense_witness import write_dense_witness
                 write_dense_witness(draft, args.onnx, args.vnnlib, x, input_dim, raw_forward)
                 log.info("[witness] valid=True dense multi-input")
                 log.info("[onnx-replay] valid=True dense multi-input")
+                if remaining() <= 0:
+                    return False
                 os.replace(draft, args.output)
                 return True
             spec = Path(args.vnnlib)
             x, forward = prepare_case_witness(args.onnx, io_decls, x, input_dim, raw_forward)
             prop = original_property(spec.read_text(), *io_decls)
             x = inside_box(x, spec, io_decls, prop=prop)
+            if len(prop.lb) == 2 and io_decls[1][1] == "real":
+                from vnncomp.scalar_root import check_scalar_witness
+                if not check_scalar_witness(args.onnx, prop, x):
+                    return False
             onnx_forward = original_forward(args.onnx, io_decls) if forward is raw_forward else forward
             exact_assignment(draft, io_decls, x, onnx_forward(x))
             valid, details = check_witness(draft, spec, *io_decls, forward, prop=prop)
@@ -167,14 +348,39 @@ def run_vnncomp_instance(args) -> None:
             valid, details = check_witness(draft, spec, *io_decls, onnx_forward,
                                            prop=prop, require_output_match=True)
             log.info(f"[onnx-replay] valid={valid} {details}")
-            if valid:
+            if valid and remaining() > 0:
                 os.replace(draft, args.output)
-            return valid
+                return True
+            return False
         except Exception as exc:
             log.info(f"[witness] valid=False {type(exc).__name__}: {exc}")
             return False
         finally:
             draft.unlink(missing_ok=True)
+
+    if root_candidate is not None and remaining() > 0 and write_sat(root_candidate):
+        return
+
+    if getattr(args, "activation_vertices", False) and n_models == 1 and remaining() > 1.:
+        from act.back_end.solver.activation_vertices import activation_vertices
+        try:
+            until = time.monotonic() + min(5., remaining() * .25)
+            for candidate in activation_vertices(raw_model, wrapped_models[0], until):
+                if remaining() > 0 and write_sat(candidate, "activation_vertices"):
+                    return
+        except (AttributeError, IndexError, TypeError, RuntimeError, ArithmeticError, ValueError) as exc:
+            log.info("[activation-vertices] proposal unavailable (%s)", exc)
+
+    secant_seed = getattr(args, "joint_secant", False)
+    if (getattr(args, "joint_lp", False) or secant_seed) and n_models == 1 and remaining() > 1.:
+        from act.back_end.solver.joint_lp import joint_candidates
+        try:
+            until = time.monotonic() + min(20., remaining() * .5)
+            for candidate in joint_candidates(raw_model, wrapped_models[0], until, secant_seed=secant_seed):
+                if remaining() > 0 and write_sat(candidate, "joint_secant" if secant_seed else "joint_lp"):
+                    return
+        except (ImportError, TypeError, RuntimeError, ArithmeticError, ValueError) as exc:
+            log.info("[joint-lp] candidate recovery unavailable (%s)", exc)
 
     if (getattr(args, "quantized_box_recovery", False) and io_decls is None
             and n_models == 1 and remaining() > 1.):
@@ -199,7 +405,7 @@ def run_vnncomp_instance(args) -> None:
                         break
                     value = raw_forward(x).item()
                     log.info("[qdq-box] candidate=%d converted=%.9g", idx, value)
-                    if matches(value) and write_sat(x):
+                    if matches(value) and write_sat(x, "quantized_box"):
                         log.info("[qdq-box] replayed elapsed_s=%.4f peak_cuda_bytes=%d",
                                  time.monotonic()-began,
                                  torch.cuda.max_memory_allocated() if args.device == "cuda" else 0)
@@ -228,12 +434,11 @@ def run_vnncomp_instance(args) -> None:
                 ce, _ = pgd_preattack(
                     wm, seeds, min(per_model_fuzz, remaining()), args.fuzzing_scale
                 )
-            if ce is not None:
-                write_sat(ce.input if hasattr(ce, "input") else ce)
+            if ce is not None and write_sat(ce.input if hasattr(ce, "input") else ce, args.attack):
                 return
 
     if remaining() <= 1.0:
-        write_vnncomp_result(args.output, "timeout")
+        _publish(args.output, "timeout")
         return
 
     def _verify_wrapped(wrapped, deadline):
@@ -246,7 +451,15 @@ def run_vnncomp_instance(args) -> None:
             # verify_bab_batched takes one root lane; a multi-lane disjunct (e.g. the
             # enumerated cases of integer-cast inputs) gets the one-shot bound and the
             # concrete center check on every lane.
-            return tuple(verify_once(net, model_fn=lambda x: concrete_forward(net, x)))
+            results = tuple(verify_once(net, model_fn=lambda x: concrete_forward(net, x)))
+            expected = lane_box(wrapped)[0].shape[0]
+            if len(results) != expected:
+                raise RuntimeError(f"incomplete bound propagation over {expected} lanes")
+            for result in results:
+                evidence.bound_result(result, stage="verify_once")
+            counts = {status.name: sum(r.status == status for r in results) for status in VerifyStatus}
+            log.info("[multi-lane] rows=%d outcomes=%s", expected, counts)
+            return results
 
         def budget_left():
             return min(remaining(), deadline - time.monotonic())
@@ -259,16 +472,7 @@ def run_vnncomp_instance(args) -> None:
             return _verify_tier(tier, budget)
 
         def _verify_tier(tier, budget):
-            cfg, dual_cfg = build_vnncomp_bab_config(args.config, llm_backend=args.llm_backend, llm_model=args.llm_model,
-                                                       llm_timeout=args.llm_timeout, solver_tier=tier)
-            for key in ("child_policy", "kfsb_top2", "kfsb_compact", "climb_probes", "climb_by_row",
-                        "multi_bounds", "multi_dual", "phase_cuts", "recover_witness", "profile_search",
-                        "phase_lp", "interval_root", "substitute", "screen_rows", "substitution_candidates",
-                        "column_cuts", "pattern_pivot", "climb_lift_rows", "shifted_cuts", "expand_cuts",
-                        "reuse_dual", "replay_prices", "bias_columns", "full_columns", "lane_columns"):
-                setattr(cfg, key, getattr(args, key))
-            if args.plain_root:
-                cfg.root_bounds_reuse = "plain"
+            cfg, dual_cfg = _solver_config(args, tier)
             cfg.child_n_iters = args.child_n_iters
             cfg.root_warm_n_iters = args.root_warm_n_iters
             cfg.frontier_mem_safety = args.frontier_mem_safety
@@ -281,13 +485,9 @@ def run_vnncomp_instance(args) -> None:
                 cfg.intermediate_refine_max_tensor_mib = min(
                     cfg.intermediate_refine_max_tensor_mib or refine_cap, refine_cap)
 
-            if args.branching is not None:
-                cfg.branching_method = args.branching
             cfg.frontier_lane_window = args.frontier_lane_window
             if args.no_frontier_offload:
                 cfg.frontier_offload = False
-            if args.spec_row_lanes:
-                cfg = replace(cfg, spec_row_lanes=True)
             if args.root_refine_iters is not None:
                 cfg.intermediate_refine_iters = args.root_refine_iters
             if args.presolve_n_iters is not None:
@@ -296,8 +496,6 @@ def run_vnncomp_instance(args) -> None:
             dual_cfg.interval_conv = args.interval_conv
             dual_cfg.stop_when_verified = args.stop_when_verified
             dual_cfg.cuda_graph = args.cuda_graph
-            if args.climb_relations is not None:
-                cfg.climb_relations = args.climb_relations
             if low_dim:
                 # Low-dim regime (ACAS Xu-style): bisect the input domain and recompute
                 # every child's intermediate bounds on its own sub-box. Neuron splits and
@@ -318,17 +516,19 @@ def run_vnncomp_instance(args) -> None:
             if args.fast_root and not low_dim and tier == "dual_alpha_eta" and budget_left() > 3.:
                 # The cheap pass proves the entire property or gives it back
                 # untouched. Both passes share this instance's monotonic clock.
-                quick = replace(cfg, intermediate_refine_iters=0, phase_lp=False,
+                quick = replace(cfg, intermediate_refine_iters=0, phase_lp=False, pattern_pivot=False,
                                 recover_witness=False, root_screen_only=True, column_cuts=False, climb_lift_rows=False,
                                 shifted_cuts=False, expand_cuts=False, reuse_dual=False, replay_prices=False,
                                 bias_columns=False, full_columns=False, lane_columns=False,
                                 substitution_candidates=128, max_nodes=min(cfg.max_nodes, 512),
                                 presolve_time_fraction=0.)
                 began = time.monotonic()
+                evidence.begin_bab(quick, dual_cfg, "root_screen")
                 res = verify_bab_batched(net, solver_factory=TorchLPSolver, config=quick,
                                          max_batch_size=args.max_batch_size,
                                          time_budget_s=max(0., min(budget_left(), budget, 15.)),
                                          dual_config=dual_cfg)
+                evidence.bound_result(res, stage="root_screen")
                 screen_stats = dict(quick_nodes=res.metadata.get("nodes", 0),
                                     quick_s=round(time.monotonic() - began, 4))
                 log.info("[root-screen] status=%s elapsed_s=%.4f nodes=%s", res.status.name,
@@ -338,9 +538,11 @@ def run_vnncomp_instance(args) -> None:
                     budget = max(0., min(budget_left(), budget - (time.monotonic()-began)))
                     clear_violation_check_module_cache()
             if res is None:
+                evidence.begin_bab(cfg, dual_cfg, "bab")
                 res = verify_bab_batched(net, solver_factory=TorchLPSolver, config=cfg,
                                          max_batch_size=args.max_batch_size, time_budget_s=max(0., budget),
                                          dual_config=dual_cfg)
+                evidence.bound_result(res)
             if args.device == "cuda":
                 res.metadata.setdefault("peak_cuda_allocated_bytes", torch.cuda.max_memory_allocated())
             summary = {key: res.metadata[key] for key in (
@@ -356,30 +558,22 @@ def run_vnncomp_instance(args) -> None:
             log.info(f"[bab] tier={tier} status={res.status.name} {summary}")
             return res
 
-        if args.solver_tier == "auto":
-            if low_dim:
-                # With input splits + per-node recompute, the cheap one-shot 'dual'
-                # bound is the workhorse (ACAS Xu prop_1 certifies in ~0.1s / 500
-                # nodes vs 17s with alpha+eta); escalate only if it can't close.
-                res = _verify("dual", budget_left())
-                if res.status not in (VerifyStatus.CERTIFIED, VerifyStatus.FALSIFIED) and budget_left() > 1.0:
-                    res = _verify("dual_alpha_eta", budget_left())
-            else:
-                # The one-shot 'dual' bound certifies tight nets (e.g. ViT attention) at the
-                # root in ~0.2s; escalate to the iterative alpha+eta tier + BaB only if
-                # still UNKNOWN.
-                res = _verify("dual", min(budget_left(), 15.0))
-                if res.status not in (VerifyStatus.CERTIFIED, VerifyStatus.FALSIFIED) and budget_left() > 1.0:
-                    res = _verify("dual_alpha_eta", budget_left())
-        else:
-            res = _verify(args.solver_tier, budget_left())
-        return res
+        if args.solver_tier != "auto":
+            return _verify(args.solver_tier, budget_left())
+        # Input splits recompute bounds per sub-box, so give the one-shot
+        # tier the full budget there. Larger networks get a short first pass.
+        first = _verify("dual", budget_left() if low_dim else min(budget_left(), 15.0))
+        if (first.status in (VerifyStatus.CERTIFIED, VerifyStatus.FALSIFIED)
+                or first.metadata.get("tier_independent_replay") or budget_left() <= 1.0):
+            return first
+        return _verify("dual_alpha_eta", budget_left())
 
     aggregate = DisjunctResults(n_models)
     deadline = time.monotonic() + remaining()
     for index, budget in aggregate.pending(deadline):
         assert budget is not None
         if remaining() <= 1.0:
+            evidence.attempt("aggregation", "disjunct", "timeout", "deadline")
             break
         res = _verify_wrapped(wrapped_models[index], time.monotonic() + budget)
         aggregate.record(res if isinstance(res, tuple) else (res,))
@@ -391,53 +585,50 @@ def run_vnncomp_instance(args) -> None:
         assert falsified_ce is not None
         write_sat(falsified_ce)
     else:
-        write_vnncomp_result(args.output, aggregate.verdict)
+        _publish(args.output, aggregate.verdict, deadline=result_deadline)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="ACT VNN-COMP 2026 single-instance runner")
     ap.add_argument("onnx")
     ap.add_argument("vnnlib")
-    ap.add_argument("output")
+    ap.add_argument("output", action=_ResultPath)
     ap.add_argument("timeout", type=float)
     ap.add_argument("--config", default="gain", choices=["fsb", "babsr", "gain", "gain+llm", *VNNCOMP_CLIMB_PRESETS])
-    ap.add_argument("--substitution-candidates", type=int, default=128,
-                    help="maximum number of preactivation rows in the substitution basis")
-    ap.add_argument("--child-policy", choices=["full", "shared", "adaptive"], default="full")
+    annotations = get_type_hints(BaBConfig)
+    for field in _SEARCH_FIELDS:
+        annotation = annotations[field.name]
+        flags = {"action": "store_true"} if annotation is bool else (
+            {"choices": get_args(annotation)} if get_args(annotation) else {"type": annotation})
+        ap.add_argument("--" + field.name.replace("_", "-"), default=field.default,
+                        help=field.metadata["vnncomp"], **flags)
     for option, description in {
-        "kfsb-top2": "probe two distinct candidates",
-        "kfsb-compact": "reuse shared intervals during probes",
-        "climb-probes": "apply certified phase exclusions from kFSB to the same parent's children",
-        "climb-by-row": "isolate CLIMB libraries by original output row",
-        "phase-cuts": "propagate certified two- and three-neuron implications",
-        "multi-bounds": "project cached joint supports onto child intervals",
-        "multi-dual": "add sparse joint ReLU cuts to the optimized dual",
+        "activation-vertices": "propose top-1 witnesses from box optima of local affine pieces",
+        "joint-secant": "initialize joint LP witness recovery with axial secants (optional SciPy)",
+        "joint-lp": "recover witness proposals from a joint output LP (optional SciPy)",
+        "scalar-root": "exclude polynomial clauses using an exact scalar output range",
+        "linear-root": "bound both signed controller errors over an input partition",
+        "power-root": "verify line limits or nodal power balance using interval enclosures",
+        "lyapunov-root": "use checked phase and quadratic bounds for supported Lyapunov queries",
+        "binary-root": "use exact binary propagation for recognized two-layer ReLU constraints",
+        "hinge-root": "bound a binary one-hidden-layer ReLU margin by a concave minorant",
+        "dense-cover": "bound dense classifiers on a complete cover of first-layer ReLU phases",
+        "generator-cover": "enclose a scalar attention generator on a complete input partition",
+        "coordinate-root": "bound a dense output or a conjunction of pairwise comparisons",
+        "paired-root": "prove shared-input equivalence with paired affine propagation",
+        "lattice-root": "propagate exact rational comparisons through recognized min/max networks",
+        "affine-boxes": "verify scalar CNN properties by affine propagation on closed input boxes",
+        "normalized-root": "use checked affine propagation for supported normalized outputs",
         "plain-root": "reuse root bounds without split refresh",
-        "screen-rows": "optimize only rows unresolved by the initial fixed dual pass",
-        "interval-root": "seed backward refinement from cheap interval bounds",
-        "substitute": "try affine residual substitution for open root rows",
-        "phase-lp": "recover primal candidates from fixed ReLU patterns before root refinement",
-        "pattern-pivot": "try nearby activation patterns after a near-tie in the root LP",
         "fast-root": "try fixed-slope intermediate bounds before full refinement",
-        "climb-lift-rows": "replay partial activation proofs before bounding new children",
-        "shifted-cuts": "share dual slack with unbranched preactivations",
-        "expand-cuts": "widen the residual basis when a short first pass cannot close a row",
-        "replay-prices": "inherit column price proposals with fresh child support checks",
-        "bias-columns": "prioritize negative residual coefficients when expanding column cuts",
-        "lane-columns": "split and replay residual columns independently in each live domain",
-        "full-columns": "expand replay to all residual columns within the matrix budget",
-        "reuse-dual": "start from projected sign tables and replay inherited column prices",
-        "column-cuts": "allocate objective slack to correlated residual bounds",
         "quantized-affine": "propagate affine supports through quantizers on the iterative dual tier",
-        "vision-root": "use certificate-gated root checks on pinned ViTs and diagnostic bounds on VGG16",
+        "vision-root": "use certificate-gated root checks on pinned ViTs and sparse VGG16 boxes",
         "quantized-box-recovery": "propose candidates from a local affine model of scalar Q/DQ networks",
-        "recover-witness": "recover feasible witnesses from dual iterates",
-        "profile-search": "emit component timings and root rows",
         "onnx-replay": "compatibility flag, strict CPU ONNX replay is always enabled",
     }.items():
         ap.add_argument("--" + option, action="store_true", help=description)
     ap.add_argument("--branching", choices=["kfsb"], help="Override the preset's branching method")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
+    ap.add_argument("--device", default=None,
                     choices=["cpu", "cuda"])
     ap.add_argument("--dtype", default="float32", choices=["float32", "float64"])
     ap.add_argument("--fuzzing-seconds", type=float, default=10.0,
@@ -493,41 +684,48 @@ def main() -> int:
     ap.add_argument("--fast-kernels", action="store_true",
                     help="fast kernel policy for the bound passes (act/back_end/dual_tf/kernels.py)")
     ap.add_argument("--interval-conv", action="store_true",
-                    help="Triton interval Conv2D in the forward bound pass, rounded outward (CUDA)")
+                    help="Triton forward Conv2D and supported ConvTranspose2D with outward bounds (CUDA)")
     ap.add_argument("--cuda-graph", action="store_true",
                     help="replay fixed-bound alpha/eta optimization on CUDA")
-    ap.add_argument("--input-split-dims", type=int, default=10,
+    ap.add_argument("--input-split-dims", type=int, default=None,
                     help="input dimension threshold at or below which BaB switches to "
                          "input-domain splitting with full per-node bound recomputation "
-                         "(the ACAS Xu regime); 0 disables the profile")
+                         "(default 10, 0 for neuron search); 0 disables the profile")
     args = ap.parse_args()
-    if not 0 < args.timeout <= 100:
+    if not 0 < args.timeout <= _MAX_SECONDS:
         ap.error("timeout must be in (0, 100] seconds")
     if __name__ == "__main__" and hasattr(signal, "setitimer"):
         signal.setitimer(signal.ITIMER_REAL, max(.001, args.timeout - (time.monotonic() - _START) - .2))
     if args.attack_steps <= 0 or args.attack_restarts < 0:
         ap.error("--attack-steps must be positive and --attack-restarts non-negative")
-    if args.margin < 0:
-        ap.error("--margin must be non-negative")
+    if not math.isfinite(args.margin) or args.margin < 0:
+        ap.error("--margin must be finite and non-negative")
     if args.climb_relations is not None and args.config not in VNNCOMP_CLIMB_PRESETS:
         ap.error("--climb-relations requires --config " + " or ".join(VNNCOMP_CLIMB_PRESETS))
-    if args.config in VNNCOMP_CLIMB_PRESETS:
-        # CLIMB certificates come from the optimized alpha/eta tier only.
-        if args.solver_tier not in ("auto", "dual_alpha_eta"):
-            ap.error(f"--config {args.config} requires --solver-tier auto or dual_alpha_eta")
-        args.solver_tier = "dual_alpha_eta"
+    try:
+        _resolve_search(args)
+    except ConfigError as exc:
+        ap.error(str(exc))
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(message)s"))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     log.propagate = False
     try:
-        run_vnncomp_instance(args)
+        if args.device is None:
+            import torch
+            args.device = "cuda" if torch.cuda.is_available() else "cpu"
+        with evidence.capture(args):
+            try:
+                run_vnncomp_instance(args)
+            except BaseException as exc:
+                evidence.attempt("runner", "execution", "failed", type(exc).__name__)
+                traceback.print_exc(file=sys.stderr)
+                _publish(args.output, "unknown")
+                return 1
     except BaseException:
         traceback.print_exc(file=sys.stderr)
-        from act.front_end.vnnlib_loader.vnnlib_parser import write_vnncomp_result
-
-        write_vnncomp_result(args.output, "unknown")
+        _publish(args.output, "unknown")
         return 1
     return 0
 

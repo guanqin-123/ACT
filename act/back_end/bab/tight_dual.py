@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import torch
 
 from act.back_end.bab.affine_basis import AffineBasis
-
-from act.back_end.bab.substitution import Prefix
+from act.back_end.bab.affine_prefix import Prefix
+from act.back_end.bab.endpoint_prices import endpoint_prices, residual_prices
 
 
 def bound(problem: Prefix, phases: torch.Tensor, q: torch.Tensor):
@@ -247,8 +247,7 @@ class ColumnCut:
             b = b0 + (u*self.bias).sum(1) - (u.abs()*self.guard).sum(1)
             b += ((a*w-qq)*end).clamp_max(0.).sum(1) - p.abs().sum(1)
             weight = -p[:,self.target] / self.radius
-            l = (weight*self.slope-u).clamp_min(0.)
-            r = (weight*(1.-self.slope)+u).clamp_min(0.)
+            l, r = residual_prices(weight, u, self.slope)
             la, ra = l,r
             for t in range(rounds+1):
                 denom = (.5+pad) * ((la+ra)@self.absolute)
@@ -287,7 +286,7 @@ def rank_with_cuts(basis: AffineBasis, initial: torch.Tensor, count: int = 440,
     common unbranched box makes all trial candidates into one GEMM. These
     scores select a permutation only and must never close a domain.
     """
-    from dataclasses import replace
+    from act.back_end.bab.group_rank import permute
 
     n = min(len(basis.columns), limit)
     if n < 2:
@@ -312,13 +311,7 @@ def rank_with_cuts(basis: AffineBasis, initial: torch.Tensor, count: int = 440,
         estimate += (-end * initial[:n, phase]).clamp_max(0.)
         gain.append(estimate + cut.rebalance(problem, phases, reduced, 1))
     priority = -torch.logaddexp(-temperature * gain[0], -temperature * gain[1])
-    order = torch.arange(len(basis.columns), device=basis.columns.device)
-    order[:n] = priority.argsort(descending=True, stable=True)
-    rows = torch.cat((order.new_zeros(1), order + 1))
-    return replace(basis, coeff=basis.coeff[rows], bias=basis.bias[rows],
-                   columns=basis.columns[order], slope=basis.slope[order],
-                   lo=basis.lo[order], hi=basis.hi[order],
-                   roundoff=None if basis.roundoff is None else basis.roundoff[rows]), initial[order]
+    return permute(basis, initial, 0, priority.argsort(descending=True, stable=True))
 
 
 @dataclass(frozen=True)
@@ -387,17 +380,13 @@ class ReserveCut:
             w = -p[:, c.target] / c.radius
             # Buy only as much positive residual as needed for the new
             # slope. For a negative coefficient, buy the entire residual.
-            needed = torch.minimum(u / c.slope.clamp_min(1e-30),
-                                   -u / (1. - c.slope).clamp_min(1e-30))
-            eta = torch.maximum(w, needed)
+            eta, left, right = endpoint_prices(w, u, c.slope)
             available = p.index_copy(1, c.target, p[:, c.target] + eta * c.radius)
             split = problem.selected[0] + qq @ problem.selected[1:] + coupling
             base = problem.bias[0] + (qq * problem.bias[1:]).sum(1)
             base += (u * c.bias + eta * (.5 * c.rho)).sum(1) - available.abs().sum(1)
             base += ((a * split - qq) * end).clamp_max(0.).sum(1)
             base -= problem.roundoff[0] + qq.abs() @ problem.roundoff[1:] + u.abs() @ c.guard
-            left = (eta * c.slope - u).clamp_min(0.)
-            right = (eta * (1. - c.slope) + u).clamp_min(0.)
             cap = torch.maximum(-left * c.lo, right * c.hi)
             price_l, price_r = left, right
             for k in range(rounds + 1):

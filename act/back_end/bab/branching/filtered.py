@@ -6,18 +6,17 @@
 
 import time
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Literal
 
 import torch
 
 from act.back_end.bab.branching.branching import BranchingScores
-from act.back_end.bab.node import SubproblemBatch, _gather_optional_dict, slice_bounds_dict
-from act.back_end.core import Bounds, Net
-from act.back_end.solver.solver_dual import (
-    AlphaState, DualBatchResult, DualSolver, _alpha_tree_gather_lanes, _clamp_phases,
-    unproven_spec_rows,
-)
-from act.front_end.specs import OutKind
+from act.back_end.bab.dual_probe import ProbeParents
+from act.back_end.core import Net
+
+
+_INTERCEPT_FLOOR = 1e-4
+_ROWS_PER_PAIR = 4  # Primary and intercept candidates, each split into two phases.
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,14 +26,6 @@ class ProbePolicy:
     top2: bool = False
     compact: bool = False
     learn: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class ProbeParents:
-    batch: SubproblemBatch
-    result: DualBatchResult
-    rows: torch.Tensor
-    out_kind: OutKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +55,7 @@ def _top2(
     strength, alternative = backup.max(dim=1)
     main.scatter_(1, excluded, -torch.inf)
     second_value, runner_up = main.max(dim=1)
-    second = torch.where(strength > 1e-4, alternative, runner_up)
+    second = torch.where(strength > _INTERCEPT_FLOOR, alternative, runner_up)
     ids = torch.stack((best, second), dim=1)
     valid = torch.stack((has_candidate, torch.isfinite(second_value)), dim=1)
     return ids, valid
@@ -107,9 +98,8 @@ def filtered_choices(
         has_candidate = eligible.any(dim=1)
     # Two shortlists (primary and intercept), two children per entry: one lane
     # needs 4k probe rows, and row_cap is a hard bound on the rows of one pass.
-    k = min(1 if policy.top2 else policy.candidates, main.shape[1], row_cap // 4)
-    result = parents.result
-    if k < 1 or result.c_rows is None or result.thresholds is None or result.reference_bounds is None:
+    k = min(1 if policy.top2 else policy.candidates, main.shape[1], row_cap // _ROWS_PER_PAIR)
+    if k < 1 or not parents.available:
         return NeuronChoices(layer_ids[best], neuron_ids[best], has_candidate)
 
     # Keep a finite BaBSR fallback even when both score families are zero.
@@ -119,29 +109,40 @@ def filtered_choices(
         main_values, main_ids = main.masked_fill(~eligible, -torch.inf).topk(k, dim=1)
         backup_values, backup_ids = backup.masked_fill(~eligible, -torch.inf).topk(k, dim=1)
         ids = torch.cat((main_ids, backup_ids), dim=1)
-        valid = torch.cat((torch.isfinite(main_values), backup_values > 1e-4), dim=1)
+        valid = torch.cat((torch.isfinite(main_values), backup_values > _INTERCEPT_FLOOR), dim=1)
         if policy.learn:
             valid[:, k:] &= torch.isfinite(backup_values)
     ids = torch.where(valid, ids, best.unsqueeze(1))
     del main, backup, eligible
 
-    chunk = row_cap // (4 * k)
+    chunk = row_cap // (_ROWS_PER_PAIR * k)
+    layer_widths = dict(zip(layers, widths, strict=True))
     probed: list[torch.Tensor] = []
     # Leave unprobed lanes false even when a partial batch hits the deadline.
-    proven = valid.new_zeros((lanes, 2 * k, 2)) if policy.learn else None
+    proven = None
     for start in range(0, lanes, chunk):
         if deadline is not None and time.monotonic() >= deadline:
             break
-        probed.append(_probe_children(
-            net, parents, primary, layer_ids[ids[start:start + chunk]],
-            neuron_ids[ids[start:start + chunk]], valid[start:start + chunk],
-            torch.arange(start, min(start + chunk, lanes), device=device),
-            compact=policy.compact,
-            proof_out=proven[start:start + chunk] if proven is not None else None,
-        ))
+        stop = min(start + chunk, lanes)
+        shortlist = ids[start:stop]
+        outcome = parents.probe(
+            net, layer_widths, layer_ids[shortlist], neuron_ids[shortlist],
+            valid[start:stop], torch.arange(start, stop, device=device),
+            compact=policy.compact, learn=policy.learn,
+        )
+        if outcome is None:
+            if not probed:
+                return NeuronChoices(layer_ids[best], neuron_ids[best], has_candidate)
+            break
+        slack, local_proofs = outcome
+        probed.append(slack)
+        if policy.learn and local_proofs is not None:
+            if proven is None:
+                proven = valid.new_zeros((lanes, 2 * k, 2))
+            proven[start:stop].copy_(local_proofs)
     # Lanes left unprobed at the deadline score -inf and take the BaBSR choice.
     done = sum(scores.numel() for scores in probed)
-    probed.append(parents.batch.lb.new_full((lanes * 4 * k - done,), -torch.inf))
+    probed.append(parents.batch.lb.new_full((lanes * _ROWS_PER_PAIR * k - done,), -torch.inf))
     child_score = torch.cat(probed).reshape(lanes, 2 * k, 2)
     pair_score = child_score.amax(dim=2) if policy.reduce == "max" else child_score.amin(dim=2)
     pair_score = pair_score.masked_fill(~valid | ~torch.isfinite(pair_score), -torch.inf)
@@ -149,98 +150,3 @@ def filtered_choices(
     winner = torch.where(torch.isfinite(pair_score.amax(dim=1)), measured, best)
     proofs = (layer_ids[ids], neuron_ids[ids], proven) if proven is not None else None
     return NeuronChoices(layer_ids[winner], neuron_ids[winner], has_candidate, proofs)
-
-
-def _compact_probe_bounds(bounds: dict[int, Bounds], rows: torch.Tensor) -> dict[int, Bounds]:
-    """Preserve shared root views and only gather genuinely lane-specific bounds.
-
-    These views are read-only. The probe replaces each clamped entry with
-    fresh storage via _clamp_phases, leaving the parent's bounds untouched.
-    """
-    def gather(x: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] == 1 or x.stride(0) == 0:
-            return x[:1].expand(rows.numel(), *x.shape[1:])
-        return x.index_select(0, rows.to(x.device))
-
-    return {lid: Bounds(gather(b.lb), gather(b.ub)) for lid, b in bounds.items()}
-
-
-def _probe_children(
-    net: Net, parents: ProbeParents, primary: dict[int, torch.Tensor],
-    candidate_layers: torch.Tensor, candidate_neurons: torch.Tensor,
-    candidate_valid: torch.Tensor, lane_ids: torch.Tensor,
-    *, compact: bool = False, proof_out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Both children's worst (or best, for unsafe regions) row slack per candidate.
-
-    ``candidate_*`` are ``[lanes, 2k]`` for the parent lanes ``lane_ids``; the
-    result is ``[lanes * 2k * 2]`` in lane-major, candidate, direction order.
-    """
-    result = parents.result
-    assert result.c_rows is not None and result.thresholds is not None
-    assert result.reference_bounds is not None
-    per_lane = candidate_layers.shape[1]
-    row_indices = lane_ids.repeat_interleave(2 * per_lane)
-    origin = parents.rows.index_select(0, row_indices)
-    if compact:
-        # The fixed dual replay needs only these three fields. Avoid gathering
-        # input boxes, decision histories, lambda, IDs and frontier bookkeeping.
-        batch = parents.batch
-        alpha = cast(AlphaState | None, _alpha_tree_gather_lanes(batch.incremental_alpha, row_indices))
-        eta = _gather_optional_dict(batch.incremental_eta, row_indices)
-        signs = _gather_optional_dict(batch.split_signs, row_indices)
-        probe_bounds = _compact_probe_bounds(result.reference_bounds, origin)
-    else:
-        state = parents.batch.select(row_indices)
-        alpha, eta, signs = state.incremental_alpha, state.incremental_eta, state.split_signs
-        probe_bounds = slice_bounds_dict(result.reference_bounds, origin)
-    child_layers = candidate_layers.reshape(-1).repeat_interleave(2)
-    child_neurons = candidate_neurons.reshape(-1).repeat_interleave(2)
-    child_valid = candidate_valid.reshape(-1).repeat_interleave(2)
-    if compact:
-        # Device-side alternating signs avoid a host transfer on each pass.
-        direction = parents.batch.lb.new_ones(row_indices.shape)
-        direction[1::2].neg_()
-    else:
-        direction = parents.batch.lb.new_tensor((1, -1)).repeat(lane_ids.numel() * per_lane)
-    layers = tuple(primary)
-    widths = tuple(primary[lid].shape[1] for lid in layers)
-
-    # Clamp only the current ReLU's interval, not its ancestors. The parent's
-    # eta multiplies only inherited literals; the new split has zero eta.
-    for lid, width in zip(layers, widths, strict=True):
-        selected = (child_layers == lid) & child_valid
-        added = direction.masked_fill(~selected, 0)
-        phase = added.new_zeros((origin.numel(), width)).scatter_(
-            1, child_neurons.masked_fill(~selected, 0).unsqueeze(1), added.unsqueeze(1),
-        )
-        inherited = signs.get(lid) if signs else None
-        if inherited is not None:
-            phase = phase + inherited[:, 0, :]
-        probe_bounds[lid] = _clamp_phases(probe_bounds[lid], phase)
-    for lid, inherited in (signs or {}).items():
-        if lid not in primary:
-            probe_bounds[lid] = _clamp_phases(probe_bounds[lid], inherited[:, 0, :])
-
-    specs = result.thresholds.shape[1]
-    objectives = result.c_rows.reshape(-1, specs, result.c_rows.shape[-1])
-    replay = DualSolver().compute_certified_bound(
-        net, probe_bounds, objectives.index_select(0, origin).flatten(0, 1),
-        M=specs, alpha=alpha, eta=eta, split_signs=signs, _split_bounds_hardened=True,
-    )
-    # A conjunctive unsafe region is excluded by any row; all rows must hold
-    # for a safety assertion. Rank on the dual bounds, not a common output box.
-    assert replay.dual_margins is not None
-    margins = replay.dual_margins.reshape(-1, specs)
-    thresholds = result.thresholds.index_select(0, origin)
-    slack = margins - thresholds
-    if proof_out is not None:
-        # Never infer a proof from the ranking score. Match the solver's
-        # per-row rounding band and strict treatment of closed unsafe sets.
-        proven = ~unproven_spec_rows(
-            slack, parents.out_kind, torch.maximum(margins.abs(), thresholds.abs())
-        )
-        certified = proven.any(1) if parents.out_kind == OutKind.UNSAFE_LINEAR else proven.all(1)
-        certified &= child_valid & torch.isfinite(slack).all(1)
-        proof_out.copy_(certified.reshape_as(proof_out))
-    return slack.amax(dim=1) if parents.out_kind == OutKind.UNSAFE_LINEAR else slack.amin(dim=1)

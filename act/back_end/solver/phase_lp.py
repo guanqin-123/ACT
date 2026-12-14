@@ -5,14 +5,13 @@ averages across infeasible LP iterates, goes through the original property.
 """
 from __future__ import annotations
 
-import copy
 from time import monotonic
 
 import torch
 from torch import nn
 
 from act.back_end.core import Bounds, Net
-from act.back_end.solver.primal_recovery import supports_recovery
+from act.back_end.solver.primal_recovery import replace_relus, supports_recovery
 from act.front_end.specs import OutKind
 from act.pipeline.verification.act2torch import ActGraphModule
 from act.util.counterexample import concrete_forward, get_concrete_model, validate_counterexamples
@@ -31,6 +30,41 @@ class _Phase(nn.Module):
 
     def slack(self):
         return torch.where(self.active, self.z, -self.z).flatten(1)
+
+
+def pattern_graph(net, seeds):
+    graph = getattr(get_concrete_model(net, seeds).eval(), "model", None)
+    if not isinstance(graph, ActGraphModule):
+        return None, []
+    restricted = replace_relus(graph, _Phase)
+    return restricted, [layer for layer in restricted.layers.values() if isinstance(layer, _Phase)]
+
+
+def best_candidate(net, pool, target):
+    """Return the smallest concrete margin, retaining rival logits for pivoting."""
+    logits = concrete_forward(net, pool).clone()
+    true = logits[:, target].clone()
+    logits[:, target] = -torch.inf
+    values, rivals = logits.max(1)
+    gap, index = (true - values).min(0)
+    return pool[index].unsqueeze(0), int(rivals[index]), float(gap), logits
+
+
+def is_witness(net, x, gap):
+    return gap <= 0 and bool(validate_counterexamples(net, x, tolerance=0.).all())
+
+
+def proposal_box(box, x, radius):
+    """Narrow the search for candidates only. The proof box stays unchanged."""
+    width = radius * (box.ub - box.lb)
+    return Bounds((x - width).clamp_min(box.lb), (x + width).clamp_max(box.ub))
+
+
+def candidate_pool(box, x, proposals, *, seed_first=False):
+    # Preserve the tie-breaking order of the fixed and pivoted LPs.
+    rows = [proposals, torch.lerp(x, proposals, .5), torch.lerp(x, proposals, .2)]
+    rows.insert(0 if seed_first else len(rows), x)
+    return torch.cat(rows).clamp(box.lb, box.ub)
 
 
 def _solve_pattern(graph, phases, x0, box, target, rival, steps, deadline):
@@ -85,16 +119,8 @@ def phase_candidates(net: Net, box: Bounds, seeds: torch.Tensor, target: int,
     """Choose a rival from the concrete model, then re-solve at improved patterns."""
     if monotonic() >= deadline:
         return None
-    graph = getattr(get_concrete_model(net, seeds).eval(), "model", None)
-    if not isinstance(graph, ActGraphModule) or monotonic() >= deadline:
-        return None
-    restricted = copy.copy(graph)
-    restricted._modules = graph._modules.copy()
-    restricted.layers = nn.ModuleDict({
-        key: _Phase() if isinstance(layer, nn.ReLU) else layer for key, layer in graph.layers.items()
-    })
-    phases = [layer for layer in restricted.layers.values() if isinstance(layer, _Phase)]
-    if not phases:
+    restricted, phases = pattern_graph(net, seeds)
+    if not phases or monotonic() >= deadline:
         return None
     pool = seeds
     stats["margins"] = []
@@ -104,18 +130,12 @@ def phase_candidates(net: Net, box: Bounds, seeds: torch.Tensor, target: int,
     for radius in radii:
         if monotonic() >= deadline:
             break
-        y = concrete_forward(net, pool)
-        true = y[:, target].clone()
-        y[:, target] = -torch.inf
-        rival_value, rivals = y.max(1)
-        margin, idx = (true - rival_value).min(0)
-        gap = float(margin)
+        x, rival, gap, _ = best_candidate(net, pool, target)
         stats["margins"].append(gap)
-        x = pool[idx].unsqueeze(0)
         if monotonic() >= deadline:
             break
-        if gap <= 0 and bool(validate_counterexamples(net, x, tolerance=0.).all()):
-            stats["rival"] = int(rivals[idx])
+        if is_witness(net, x, gap):
+            stats["rival"] = rival
             return x[0].clone()
         # A large residual or two stalled rounds sends the *entire*
         # original query to BaB. Neither condition is evidence of safety.
@@ -128,10 +148,9 @@ def phase_candidates(net: Net, box: Bounds, seeds: torch.Tensor, target: int,
             break
         if radius == 0. or monotonic() >= deadline:
             break
-        width = radius * (box.ub - box.lb)
-        domain = Bounds((x - width).clamp_min(box.lb), (x + width).clamp_max(box.ub))
-        lp = _solve_pattern(restricted, phases, x, domain, target, rivals[idx], steps, deadline)
-        pool = torch.cat((lp, torch.lerp(x, lp, .5), torch.lerp(x, lp, .2), x)).clamp(box.lb, box.ub)
+        domain = proposal_box(box, x, radius)
+        lp = _solve_pattern(restricted, phases, x, domain, target, rival, steps, deadline)
+        pool = candidate_pool(box, x, lp)
     return None
 
 

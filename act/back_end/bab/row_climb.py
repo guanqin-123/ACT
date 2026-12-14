@@ -23,7 +23,10 @@ class RowClimb:
         # The outer search owns root screening and substitution. A local
         # CLIMB session only replays certificates for its assigned row.
         self.config = replace(config, spec_row_lanes=False, climb_enabled=True,
-                              screen_rows=False, substitute=False,
+                              screen_rows=False, substitute=False, column_cuts=False,
+                              climb_lift_rows=False, shifted_cuts=False, expand_cuts=False,
+                              reuse_dual=False, replay_prices=False, bias_columns=False,
+                              full_columns=False, lane_columns=False,
                               climb_by_row=False, climb_probes=False, phase_cuts=False,
                               multi_bounds=False, multi_dual=False, child_policy="full",
                               climb_core_source="replay", climb_merge_enabled=False,

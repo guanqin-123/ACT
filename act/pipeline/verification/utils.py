@@ -67,9 +67,7 @@ def _assert_dag(preds: dict[int, list[int]], succs: dict[int, list[int]], n_laye
 
 def _join_ids(operands: list[VariableIds]) -> VariableIds:
     """Concatenate operand IDs without flattening large ranges to Python ints."""
-    if any(isinstance(ids, VarIds) for ids in operands):
-        return VarIds(tuple(run for ids in operands for run in VarIds.runs_of(ids)))
-    return [v for ids in operands for v in ids]
+    return VarIds.join(*operands)
 
 
 def _ids_covered(inputs: VariableIds, sources: list[VariableIds]) -> bool:
@@ -286,36 +284,65 @@ def _convert_OnnxConstant(self, mod: nn.Module, node: fx.Node) -> None:
     self.node_to_layer_id[node.name] = layer_id
 
 
-def _convert_OnnxConcat(self, mod: nn.Module, node: fx.Node) -> None:
-    """OnnxConcat: y = cat(*input_tensors, axis).
+def _emit_concat(self, node: fx.Node, args, axis: int) -> None:
+    """Lower ONNX and Torch joins after all operand shapes are known.
 
-    Constant-initializer args (e.g. ViT's [CLS] token) are materialised
-    on-demand via ``_ensure_constant_vars`` before the CONCAT layer is
-    emitted, so each input has registered vars in ``node_outputs``.
+    ACT's abstract domains join complete flattened feature blocks per lane.
+    Move the join axis to the first feature axis, then undo the swap before
+    any consumer reads the result. Never merge verifier lanes.
     """
-    axis = int(getattr(mod, 'axis', 0))
-    args = [a for a in node.args if isinstance(a, fx.Node)]
-    if not args:
-        raise ValueError(f"OnnxConcat: no inputs at {node.name}")
-    operands = []
-    shapes: list[tuple[int, ...]] = []
+    if not isinstance(args, (tuple, list)) or len(args) < 2 or not all(isinstance(a, fx.Node) for a in args):
+        raise ValueError(f"Concat at {node.name} requires at least two tensor operands")
     for arg in args:
-        if arg.name not in self.node_outputs and not self._ensure_constant_vars(arg.name):
-            raise ValueError(f"OnnxConcat at {node.name}: input '{arg.name}' is neither a registered variable nor a resolvable constant")
-        operands.append(self.node_outputs[arg.name])
-        shapes.append(self.node_shapes[arg.name])
-    all_vars = _join_ids(operands)
-    norm_axis = axis if axis >= 0 else axis + len(shapes[0])
-    out_shape = list(shapes[0])
-    out_shape[norm_axis] = sum(int(s[norm_axis]) for s in shapes)
-    output_shape = tuple(out_shape)
-    out_vars = self._alloc_ids(len(all_vars))
-    layer_id = self._add_layer(
-        LayerKind.CONCAT.value, {"concat_dim": axis}, all_vars, out_vars,
-    )
-    self.prev_out = out_vars
-    self.shape = output_shape
-    self._register_node(node.name, layer_id)
+        if not self._ensure_constant_vars(arg.name):
+            raise ValueError(f"Concat at {node.name} has unresolved input {arg.name}")
+    shapes = [self.node_shapes[arg.name] for arg in args]
+    rank = len(shapes[0])
+    if type(axis) is not int or not -rank <= axis < rank:
+        raise ValueError(f"Concat at {node.name} has invalid axis {axis} for rank {rank}")
+    axis %= rank
+    if axis == 0 or shapes[0][0] != 1:
+        raise NotImplementedError(f"Concat at {node.name} needs a unit leading lane and a feature axis")
+    operands = [self.node_outputs[arg.name] for arg in args]
+    sources = [self.node_to_layer_id[arg.name] for arg in args]
+    for shape, ids, source in zip(shapes, operands, sources, strict=True):
+        if (len(shape) != rank or any(d <= 0 for d in shape) or _prod(shape) != len(ids)
+                or shape[:axis] != shapes[0][:axis] or shape[axis + 1:] != shapes[0][axis + 1:]):
+            raise ValueError(f"Concat at {node.name} has incompatible shapes {shapes} along {axis}")
+        if source >= 0 and self.layers[source].out_vars != ids:
+            raise ValueError(f"Concat at {node.name} requires a complete predecessor tensor")
+
+    order = list(range(rank))
+    order[1], order[axis] = order[axis], order[1]
+
+    def transpose(ids, source, shape):
+        out = self._alloc_ids(len(ids))
+        lid = self._add_layer(LayerKind.TRANSPOSE.value,
+                              {"perm": tuple(order), "input_shape": shape}, ids, out)
+        self._fx_pred_override[lid] = [source] if source >= 0 else []
+        return out, lid
+
+    # The FX graph normally deduplicates edges and drops placeholders. Keep a
+    # separate predecessor for each repeated or direct network-input operand.
+    if axis != 1 or min(sources) < 0 or len(set(sources)) != len(sources):
+        parts = [transpose(*part) for part in zip(operands, sources, shapes, strict=True)]
+        operands = [ids for ids, _ in parts]
+        sources = [lid for _, lid in parts]
+    joined = _join_ids(operands)
+    out = self._alloc_ids(len(joined))
+    lid = self._add_layer(LayerKind.CONCAT.value, {"concat_dim": 1}, joined, out)
+    self._fx_pred_override[lid] = sources
+    shape = list(shapes[0])
+    shape[axis] = sum(s[axis] for s in shapes)
+    if axis != 1:
+        out, lid = transpose(out, lid, tuple(shape[i] for i in order))
+    self.prev_out, self.shape = out, tuple(shape)
+    self._register_node(node.name, lid)
+
+
+def _convert_OnnxConcat(self, mod: nn.Module, node: fx.Node) -> None:
+    _emit_concat(self, node, node.args, mod.axis)
+
 
 def _convert_OnnxReduceStaticAxes(self, mod: nn.Module, node: fx.Node) -> None:
     """OnnxReduceStaticAxes (ReduceMean / ReduceMax / ReduceMin / ReduceSum etc.).

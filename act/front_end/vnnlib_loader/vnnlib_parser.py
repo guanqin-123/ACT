@@ -14,14 +14,18 @@
 
 from __future__ import annotations
 from dataclasses import dataclass
+from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Iterator, List, Tuple, Optional, Any, TYPE_CHECKING
 import logging
 import math
+import operator
+import numpy as np
 import torch
 import re
 
-from act.front_end.vnnlib_loader.dense_box import dense_box
+from act.front_end.vnnlib_loader.dense_box import DECIMAL_LITERAL, dense_box
 from act.front_end.specs import InputSpec, OutputSpec, InKind, OutKind
 
 if TYPE_CHECKING:
@@ -99,7 +103,7 @@ def parse_vnnlib_to_tensors(
         # (e.g. ACAS Xu prop_5..10).
         conjuncts = _assert_conjuncts(_parse_all_forms(content))
         simple_bodies = [b for b in conjuncts if _is_simple_x_bound(b)]
-        input_bounds = (dict(enumerate(dense.bounds)) if dense is not None else
+        input_bounds = (_enclose_pairs(dense.bounds) if dense is not None else
                         _extract_input_bounds(simple_bodies, num_inputs))
         # Relations between inputs (e.g. across the networks of a multi-network
         # file) also bound inputs that have no simple bound of their own.
@@ -301,7 +305,7 @@ def _queries_from_rewritten(
     true_label,
     name: str,
     *,
-    paired_bounds: Optional[Tuple[Tuple[float, float], ...]] = None,
+    paired_bounds: Optional[Tuple[Tuple[Decimal, Decimal], ...]] = None,
 ) -> List[Tuple[InputSpec, OutputSpec]]:
     """Shared core: turn a flat-name-rewritten 2.0 body into (InputSpec, OutputSpec)
     queries. Used by both single-network and isomorphic dual-network 2.0 parsing."""
@@ -318,7 +322,7 @@ def _queries_from_rewritten(
     if paired_bounds is not None:
         if simple_assert_bodies or len(paired_bounds) != num_inputs:
             raise VNNLibParseError("inconsistent dense input bounds")
-        bounds_dict = dict(enumerate(paired_bounds))
+        bounds_dict = _enclose_pairs(paired_bounds)
     else:
         bounds_dict = _extract_input_bounds(simple_assert_bodies, num_inputs)
     base_in_spec = _build_input_spec(num_inputs, tensor_shape, bounds_dict, [])
@@ -676,6 +680,45 @@ def _normalize_vnnlib_2_body(body: Any) -> Any:
 # -------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=16384)
+def _outward_endpoint(value: Decimal, upper: bool, dtype: torch.dtype) -> float:
+    """Enclose the source decimal, even when an intermediate double rounded inward."""
+    if dtype not in (torch.float32, torch.float64):
+        raise UnsupportedSpecError(f"Unsupported VNNLIB bound precision {dtype}")
+    if not value.is_finite() or value.copy_abs() > Decimal.from_float(torch.finfo(dtype).max):
+        raise UnsupportedSpecError(f"VNNLIB bound {value} outside finite {dtype} range")
+    cast = np.float32 if dtype == torch.float32 else np.float64
+    rounded = cast(float(value))
+    inward = operator.lt if upper else operator.gt
+    if inward(Decimal.from_float(float(rounded)), value):
+        rounded = np.nextafter(rounded, cast(math.inf if upper else -math.inf))
+        actual = Decimal.from_float(float(rounded))
+        if not actual.is_finite() or inward(actual, value):
+            raise UnsupportedSpecError(f"Cannot enclose {value} in {dtype}")
+    return float(rounded)
+
+
+def _enclose_pairs(pairs: Tuple[Tuple[Decimal, Decimal], ...]) -> Dict[int, Tuple[float, float]]:
+    dtype = torch.get_default_dtype()
+    return {i: (_outward_endpoint(lo, False, dtype), _outward_endpoint(hi, True, dtype))
+            for i, (lo, hi) in enumerate(pairs)}
+
+
+def _coordinate_bound(op: str, lhs: Any, rhs: Any) -> tuple[str, bool, str] | None:
+    """Return the coordinate, upper/lower direction and unchanged decimal literal."""
+    if op not in _COMPARISONS or not isinstance(lhs, str) or not isinstance(rhs, str):
+        return None
+    if _X_RE.fullmatch(lhs) or _Y_RE.fullmatch(lhs):
+        variable, upper, literal = lhs, op in ("<", "<="), rhs
+    elif _X_RE.fullmatch(rhs) or _Y_RE.fullmatch(rhs):
+        variable, upper, literal = rhs, op in (">", ">="), lhs
+    else:
+        return None
+    if not DECIMAL_LITERAL.fullmatch(literal):
+        return None
+    return variable, upper, literal
+
+
 def _extract_input_bounds(
     simple_bodies: List[Any],
     num_inputs: int,
@@ -689,29 +732,15 @@ def _extract_input_bounds(
     """
     bounds = {i: [float('-inf'), float('inf')] for i in range(num_inputs)}
     for body in simple_bodies:
-        if not (isinstance(body, list) and len(body) == 3):
-            continue
-        op, left, right = body
-        if op not in ("<", ">", "<=", ">="):
-            continue
-        x_is_left = isinstance(left, str) and bool(_X_RE.fullmatch(left))
-        x_is_right = isinstance(right, str) and bool(_X_RE.fullmatch(right))
-        if x_is_left == x_is_right:
-            continue
-        x_tok = left if x_is_left else right
-        lit_tok = right if x_is_left else left
-        val = float(lit_tok)  # _is_simple_x_bound admitted only numeric literals
-        x_match = _X_RE.fullmatch(x_tok)
-        if x_match is None:
-            continue
-        idx = int(x_match.group(1))
-        assert idx < num_inputs, f"X_{idx} is bounded but the property declares {num_inputs} inputs"
-        # (<= X val)  -> X <= val   (upper)
-        # (>= X val)  -> X >= val   (lower)
-        # (<= val X)  -> val <= X   -> X >= val (lower)
-        # (>= val X)  -> val >= X   -> X <= val (upper)
-        tighten_upper = (op in ("<", "<=") and x_is_left) or (op in (">", ">=") and not x_is_left)
-        if tighten_upper:
+        bound = _coordinate_bound(*body)
+        if bound is None or not bound[0].startswith("X"):
+            raise VNNLibParseError(f"Expected an input coordinate bound, got {body}")
+        variable, upper, literal = bound
+        idx = int(variable[2:])
+        if idx >= num_inputs:
+            raise VNNLibParseError(f"{variable} outside declared input count {num_inputs}")
+        val = _outward_endpoint(Decimal(literal), upper, torch.get_default_dtype())
+        if upper:
             bounds[idx][1] = min(bounds[idx][1], val)
         else:
             bounds[idx][0] = max(bounds[idx][0], val)
@@ -901,12 +930,24 @@ def _parse_inequality(
     per lifted term (``lifted`` maps a term to its column), and ``xc`` is zero.
     None when the comparison does not expand or needs a term that is not lifted.
     """
-    poly = _comparison_poly(lhs, rhs, num_inputs, num_outputs)
-    if poly is None or op not in _COMPARISONS:
-        return None
     lifted = lifted or {}
     xc = [0.0] * num_inputs
     yc = [0.0] * (num_outputs + len(lifted))
+    # Scalar assertions inside OR and the dense output comparison must also
+    # enclose their unsafe set. Keep the literal until we know its direction.
+    bound = _coordinate_bound(op, lhs, rhs)
+    if bound is not None:
+        variable, upper, literal = bound
+        row, size = (xc, num_inputs) if variable.startswith("X") else (yc, num_outputs)
+        idx = int(variable[2:])
+        if idx >= size:
+            raise VNNLibParseError(f"{variable} outside declared tensor")
+        row[idx] = 1.0 if upper else -1.0
+        value = _outward_endpoint(Decimal(literal), upper, torch.get_default_dtype())
+        return xc, yc, value if upper else -value, op in ("<", ">")
+    poly = _comparison_poly(lhs, rhs, num_inputs, num_outputs)
+    if poly is None or op not in _COMPARISONS:
+        return None
     input_row = _is_input_poly(poly)
     for mono, coef in poly.items():
         if not mono:
@@ -940,22 +981,8 @@ def _is_simple_x_bound(body: Any) -> bool:
     """
     if not (isinstance(body, list) and len(body) == 3):
         return False
-    op = body[0]
-    if op not in ("<", ">", "<=", ">="):
-        return False
-    left, right = body[1], body[2]
-    if not (isinstance(left, str) and isinstance(right, str)):
-        return False
-    left_is_x = bool(_X_RE.fullmatch(left))
-    right_is_x = bool(_X_RE.fullmatch(right))
-    if left_is_x == right_is_x:
-        return False
-    other = right if left_is_x else left
-    try:
-        float(other)
-        return True
-    except (ValueError, TypeError):
-        return False
+    bound = _coordinate_bound(*body)
+    return bound is not None and bound[0].startswith("X")
 
 
 def _process_body(
@@ -1330,7 +1357,7 @@ def write_vnncomp_result(out_path, token: str, *, x=None, y=None,
     witness-less so the caller can degrade to ``unknown``."""
     def _assignment(name, dtype, shape, values):
         dims = ",".join(str(int(d)) for d in shape)
-        return [f"{name} {dtype} [{dims}]"] + [f"{v:.16g}" for v in values]
+        return [f"{name} {dtype} [{dims}]"] + [str(Decimal.from_float(v)) for v in values]
 
     with open(out_path, "w") as f:
         if (token != "sat" or x is None or y is None

@@ -9,6 +9,8 @@ from __future__ import annotations
 from time import monotonic
 
 import torch
+
+from act.back_end.bab.endpoint_prices import endpoint_prices
 from torch.nn.functional import pad
 
 from act.back_end.bab.layered_prices import layered_prices
@@ -67,16 +69,12 @@ class LaneReserve:
         free = self.pre.matrix[0] + self.ops.forward(u)
         n = u.shape[1]
         w = -free[:, :n] / c.radius
-        need = torch.minimum(u / c.slope.clamp_min(1.e-30),
-                             -u / (1. - c.slope).clamp_min(1.e-30))
-        eta = torch.maximum(w, need)
+        eta, left, right = endpoint_prices(w, u, c.slope)
         eta[:, :k] = torch.where(decided, w[:, :k], eta[:, :k])
         free[:, :n] += eta * c.radius
         base = self.pre.bias[0] + (u * c.bias + eta * (.5 * c.rho)).sum(1)
         base -= (end * (update + a * eta[:, :k])).clamp_min(0.).sum(1)
         base -= self.pre.roundoff[0] + u.abs() @ c.guard
-        left = (eta * c.slope - u).clamp_min(0.)
-        right = (eta * (1. - c.slope) + u).clamp_min(0.)
         left[:, :k].masked_fill_(decided, 0.)
         right[:, :k].masked_fill_(decided, 0.)
         # Include the two products before cancellation, even near z=0.

@@ -22,6 +22,7 @@ from act.pipeline.gui import act_gui as _gui
 from act.pipeline.gui import verifier_gui as _obs
 from act.back_end.core import Bounds, Layer, Net, get_topo_order
 from act.back_end.layer_schema import LayerKind
+from act.back_end.interval_arithmetic import add_lower, linear_lower
 from act.back_end.layer_util import VariableIds, VarIds
 from act.back_end.dual_tf.tf_forward import (
     Frame, ForwardFrame, ForwardPrefixCache, _intersect_boxes, _reset_forward_box,
@@ -150,8 +151,29 @@ class RelationTerm:
             values = values.expand(-1, M, -1)
         values = values.reshape(-1, pairs.shape[0])
         flat = nu.reshape(nu.shape[0], -1)
-        flat = flat.index_add(1, pairs[:, 0], -values).index_add(1, pairs[:, 1], values)
-        return flat.view_as(nu)
+        # ReLU outputs are nonnegative. Round each changed coefficient down,
+        # including repeated indices. A rounded-to-nearest subtraction can lose
+        # a small multiplier while the matching addition still increases nu.
+        # Differentiate the affine update, never nextafter itself.
+        def add_down(base: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+            total = base + delta
+            rounded = total.detach()
+            down = torch.nextafter(rounded, torch.full_like(rounded, -torch.inf))
+            endpoint = torch.where(delta == 0, rounded, down)
+            return (total - rounded) + endpoint
+
+        changed: dict[int, torch.Tensor] = {}
+        for (i, j), value in zip(pairs.tolist(), values.unbind(1), strict=True):
+            value = torch.where(torch.isfinite(value) & (value >= 0), value, 0.)
+            a, b = changed.get(i, flat[:, i]), changed.get(j, flat[:, j])
+            left, right = add_down(a, -value), add_down(b, value)
+            finite = torch.isfinite(left) & torch.isfinite(right)
+            changed[i] = torch.where(finite, left, a)
+            changed[j] = torch.where(finite, right, b)
+        if not changed:
+            return nu
+        columns = pairs.new_tensor(list(changed))
+        return flat.index_copy(1, columns, torch.stack(list(changed.values()), dim=1)).view_as(nu)
 
 
 @dataclass(frozen=True)
@@ -502,6 +524,39 @@ def _alpha_tree_select_spec_rows(
     }
 
 
+def _validate_fixed_slopes(
+    net: Net, bounds: dict[int, Bounds], slopes: AlphaState, lanes: int, rows: int,
+) -> AlphaState:
+    """Validate fixed ReLU lower lines against the selected objective batch.
+
+    The caller selects rows first (possibly differently per lane). A shared
+    slope has no row dimension or one singleton row. Per-row slopes must
+    already follow that selection, in sample-major order.
+    """
+    if not isinstance(slopes, dict):
+        raise ValueError("fixed_slopes must map ReLU layer ids to tensors")
+    result: AlphaState = {}
+    checks = []
+    for lid, value in slopes.items():
+        if (type(lid) is not int or lid not in net.by_id or lid not in bounds
+                or net.by_id[lid].kind != LayerKind.RELU.value):
+            raise ValueError(f"fixed_slopes: expected a bounded ReLU layer, got {lid!r}")
+        box = bounds[lid]
+        width = box.lb.flatten(1).shape[1]
+        if (not isinstance(value, torch.Tensor) or not value.is_floating_point()
+                or value.layout != torch.strided or box.lb.shape != box.ub.shape
+                or len(box.lb) not in (1, lanes) or width != len(net.by_id[lid].out_vars)
+                or value.shape not in ((lanes, width), (lanes, 1, width), (lanes, rows, width))):
+            raise ValueError(f"fixed_slopes: invalid shape or type for ReLU {lid}, "
+                             f"expected [{lanes}, {width}] or [{lanes}, 1 or {rows}, {width}]")
+        # Validate before narrowing. One synchronization suffices for all layers.
+        checks.append(((value >= 0) & (value <= 1) & value.isfinite()).all().to(box.lb.device))
+        result[lid] = value.to(box.lb)
+    if checks and not bool(torch.stack(checks).all()):
+        raise ValueError("fixed_slopes: ReLU slopes must be finite and in [0, 1]")
+    return result
+
+
 def unproven_spec_rows(
     slack: torch.Tensor,
     out_kind: str = OutKind.LINEAR_LE,
@@ -539,6 +594,9 @@ class DualSolver(Solver):
         LayerKind.SQRT.value, LayerKind.SIN.value, LayerKind.COS.value,
         LayerKind.QUANTIZE.value, LayerKind.SOFTMAX.value,
         LayerKind.LAYERNORM.value, LayerKind.GELU.value,
+    }
+    _SPATIAL_KINDS = {
+        LayerKind.CONV1D.value, LayerKind.CONV3D.value, LayerKind.CONVTRANSPOSE2D.value,
     }
     _AFFINE_CONTRIB_KINDS = {
         LayerKind.DENSE.value,
@@ -734,7 +792,8 @@ class DualSolver(Solver):
         elif fixed_slopes is not None:
             # One fixed pass returns both the bound and branching sensitivities.
             dual_result = compute_certified_bound(
-                net, bounds_dict, c_rows, M=m_specs, alpha=fixed_slopes,
+                net, bounds_dict, c_rows, M=m_specs, alpha=_validate_fixed_slopes(
+                    net, bounds_dict, fixed_slopes, k_actual, m_specs),
                 split_signs=split_signs, local_phase_clamp=True, return_sce=True,
                 return_nu_per_layer=return_nu,
             )
@@ -1196,7 +1255,6 @@ class DualSolver(Solver):
 
             topo_order = get_topo_order(net, reverse=True)
             registry = self.tf._BACKWARD_REGISTRY
-
             for lid in topo_order:
                 layer = net.by_id[lid]
                 k = layer.kind.upper() if isinstance(layer.kind, str) else layer.kind
@@ -1237,7 +1295,13 @@ class DualSolver(Solver):
                     handler_bounds = self._local_phase_bounds(
                         bounds_dict, lid, split_signs[lid]
                     )
-                if k in (LayerKind.MUL.value, LayerKind.MATMUL.value):
+                if k in self._SPATIAL_KINDS or k == LayerKind.DENSE.value:
+                    if len(preds) != 1 or preds[0] not in bounds_dict:
+                        raise ValueError(f"{k} requires predecessor bounds for roundoff correction")
+                    # |ReLU(z)| <= |z|, so the preactivation magnitude suffices.
+                    if net.by_id[preds[0]].kind != LayerKind.RELU.value:
+                        handler_bounds = self._bilinear_operand_bounds(net, handler_bounds, preds)
+                elif k in (LayerKind.MUL.value, LayerKind.MATMUL.value):
                     handler_bounds = self._bilinear_operand_bounds(
                         net, handler_bounds, preds
                     )
@@ -1261,7 +1325,9 @@ class DualSolver(Solver):
                         nu_here, bounds_dict[lid], split_signs[lid],
                         phase_slope_signs[lid], M,
                     )
-                if alpha is None:
+                if k == LayerKind.DENSE.value:
+                    pred_nus, contrib = handler(layer, nu_here, handler_bounds, preds, M, guarded=True)
+                elif alpha is None:
                     pred_nus, contrib = handler(layer, nu_here, handler_bounds, preds, M)
                 else:
                     pred_nus, contrib = handler(
@@ -1315,7 +1381,7 @@ class DualSolver(Solver):
                 if k in self._AFFINE_CONTRIB_KINDS:
                     contrib = -contrib
 
-                obj = obj + contrib
+                obj = add_lower(obj, contrib)
                 for pred_id, pred_nu in zip(preds, pred_nus):
                     if pred_id in nu_accum:
                         nu_accum[pred_id] = nu_accum[pred_id] + pred_nu
@@ -1330,7 +1396,7 @@ class DualSolver(Solver):
                     net, input_lid, nu_final, bounds_dict, M=M,
                     return_sce=return_sce, enable_grad=enable_grad,
                 )
-                obj = obj + input_contrib
+                obj = add_lower(obj, input_contrib)
             forward_margins = None
             if start_lid is None:
                 # Activation entries can hold PRE-activation bounds; only
@@ -1338,10 +1404,9 @@ class DualSolver(Solver):
                 if net.by_id[output_lid].kind in self._AFFINE_CONTRIB_KINDS:
                     output_box = bounds_dict[output_lid]
                     rows = c.reshape(B // M, M, -1)
-                    forward_margins = (
-                        (rows.clamp(min=0) * output_box.lb.flatten(1).unsqueeze(1)).sum(-1)
-                        + (rows.clamp(max=0) * output_box.ub.flatten(1).unsqueeze(1)).sum(-1)
-                    ).reshape(B)
+                    lo = output_box.lb.flatten(1).unsqueeze(1)
+                    hi = output_box.ub.flatten(1).unsqueeze(1)
+                    forward_margins = linear_lower(rows, lo, hi).reshape(B)
                 if forward_frame is not None:
                     if forward_frame.lid != output_lid:
                         raise ValueError("Forward frame does not describe the objective layer")
@@ -2452,7 +2517,7 @@ class DualSolver(Solver):
                                     nu: torch.Tensor, bounds_dict: dict[int, Bounds],
                                     M: int = 1,
                                     return_sce: bool = False,
-                                    enable_grad: bool = False
+                                    enable_grad: bool = False,
                                     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Bound the same linear form over the root balls and the current box.
 
@@ -2482,11 +2547,7 @@ class DualSolver(Solver):
             if geometry is not None:
                 geometry = geometry.to(nu)
             if geometry is None or geometry.p == float("inf"):
-                # Preserve the existing backward box reduction order.
-                lower = (
-                    (coefficients.clamp(min=0) * box.lb.unsqueeze(1)).sum(-1)
-                    + (coefficients.clamp(max=0) * box.ub.unsqueeze(1)).sum(-1)
-                )
+                lower = linear_lower(coefficients, box.lb.unsqueeze(1), box.ub.unsqueeze(1))
             else:
                 lower, _ = input_support(coefficients, Frame(box, geometry))
             if not return_sce:

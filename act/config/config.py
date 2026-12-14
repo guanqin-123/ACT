@@ -136,6 +136,21 @@ def select_bert_method(method: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
+# Direct prerequisites. Validate the chain before allocating solver state.
+SEARCH_DEPENDENCIES: Final = {
+    "pattern_pivot": ("phase_lp",),
+    "column_cuts": ("substitute",),
+    "climb_lift_rows": ("climb_by_row", "column_cuts"),
+    "shifted_cuts": ("column_cuts",),
+    "expand_cuts": ("column_cuts",),
+    "reuse_dual": ("expand_cuts",),
+    "bias_columns": ("expand_cuts",),
+    "replay_prices": ("reuse_dual",),
+    "full_columns": ("replay_prices",),
+    "lane_columns": ("replay_prices",),
+}
+
+
 @dataclass
 class BaBConfig:
     """Configuration for Branch-and-Bound verification algorithm.
@@ -215,9 +230,10 @@ class BaBConfig:
     """Root relations r_j <= r_i of ReLU pairs with lb(z_i - z_j) > 0: 'cores' inserts each
     empty sign pair {z_j >= 0, z_i <= 0} as a core before the search; 'cores+bound' also adds
     lambda * (r_j - r_i), lambda >= 0 optimized with eta per row, to every bound.
-    Requires CLIMB with root_bounds_reuse='plain'."""
+    Requires CLIMB with root_bounds_reuse='plain'. Independent replay currently
+    admits plain CPU float32/float64 Dense/ReLU chains on explicit input boxes."""
     climb_relation_pairs_cap: int = 64
-    """Candidate pairs bounded per activation layer after the interval and root-sample filters."""
+    """Maximum sample-ordered candidates replayed per ReLU layer."""
     climb_tensor_merge: bool = False
     """Merge complementary rows directly on the tensor frontier's columns; requires
     climb_tensor_frontier. Whether to merge at all stays with climb_merge_enabled."""
@@ -397,32 +413,49 @@ class BaBConfig:
 
     method: str | None = None
     # Optional search and bound refinement strategies.
-    kfsb_top2: bool = False
-    kfsb_compact: bool = False
-    phase_cuts: bool = False
-    multi_bounds: bool = False
-    multi_dual: bool = False
-    recover_witness: bool = False
-    phase_lp: bool = False
-    interval_root: bool = False
+    kfsb_top2: bool = field(default=False, metadata={"vnncomp": "probe two distinct candidates"})
+    kfsb_compact: bool = field(default=False, metadata={"vnncomp": "reuse shared intervals during probes"})
+    phase_cuts: bool = field(
+        default=False, metadata={"vnncomp": "propagate certified two- and three-neuron implications"})
+    multi_bounds: bool = field(
+        default=False, metadata={"vnncomp": "project cached joint supports onto child intervals"})
+    multi_dual: bool = field(default=False, metadata={"vnncomp": "add sparse joint ReLU cuts to the optimized dual"})
+    recover_witness: bool = field(default=False, metadata={"vnncomp": "recover feasible witnesses from dual iterates"})
+    phase_lp: bool = field(
+        default=False, metadata={"vnncomp": "recover primal candidates from fixed ReLU patterns before root refinement"})
+    interval_root: bool = field(
+        default=False, metadata={"vnncomp": "seed backward refinement from cheap interval bounds"})
     root_screen_only: bool = False
-    column_cuts: bool = False
-    shifted_cuts: bool = False
-    expand_cuts: bool = False
-    reuse_dual: bool = False
-    replay_prices: bool = False
-    bias_columns: bool = False
-    full_columns: bool = False
-    lane_columns: bool = False
-    climb_lift_rows: bool = False
-    pattern_pivot: bool = False
-    screen_rows: bool = False
-    substitute: bool = False
-    substitution_candidates: int = 128
-    climb_probes: bool = False
-    climb_by_row: bool = False
-    child_policy: Literal["full", "shared", "adaptive"] = "full"
-    profile_search: bool = False
+    column_cuts: bool = field(
+        default=False, metadata={"vnncomp": "allocate objective slack to correlated residual bounds"})
+    shifted_cuts: bool = field(default=False, metadata={"vnncomp": "share dual slack with unbranched preactivations"})
+    expand_cuts: bool = field(
+        default=False, metadata={"vnncomp": "widen the residual basis when a short first pass cannot close a row"})
+    reuse_dual: bool = field(
+        default=False, metadata={"vnncomp": "start from projected sign tables and replay inherited column prices"})
+    replay_prices: bool = field(
+        default=False, metadata={"vnncomp": "inherit column price proposals with fresh child support checks"})
+    bias_columns: bool = field(
+        default=False, metadata={"vnncomp": "prioritize negative residual coefficients when expanding column cuts"})
+    full_columns: bool = field(
+        default=False, metadata={"vnncomp": "expand replay to all residual columns within the matrix budget"})
+    lane_columns: bool = field(
+        default=False, metadata={"vnncomp": "split and replay residual columns independently in each live domain"})
+    climb_lift_rows: bool = field(
+        default=False, metadata={"vnncomp": "replay partial activation proofs before bounding new children"})
+    pattern_pivot: bool = field(
+        default=False, metadata={"vnncomp": "try nearby activation patterns after a near-tie in the root LP"})
+    screen_rows: bool = field(
+        default=False, metadata={"vnncomp": "optimize only rows unresolved by the initial fixed dual pass"})
+    substitute: bool = field(default=False, metadata={"vnncomp": "try affine residual substitution for open root rows"})
+    substitution_candidates: int = field(
+        default=128, metadata={"vnncomp": "maximum number of preactivation rows in the substitution basis"})
+    climb_probes: bool = field(
+        default=False, metadata={"vnncomp": "apply certified phase exclusions from kFSB to the same parent's children"})
+    climb_by_row: bool = field(default=False, metadata={"vnncomp": "isolate CLIMB libraries by original output row"})
+    child_policy: Literal["full", "shared", "adaptive"] = field(
+        default="full", metadata={"vnncomp": "choose a child relaxation policy"})
+    profile_search: bool = field(default=False, metadata={"vnncomp": "emit component timings and root rows"})
 
     def __post_init__(self) -> None:
         self.validate()
@@ -430,6 +463,11 @@ class BaBConfig:
             self.method, solver_tier = select_bert_method(self.method)
             if self.solver_tier == "lp":
                 self.solver_tier = solver_tier
+
+    def requires_optimized_search(self) -> bool:
+        """These searches need root reuse and an optimized ReLU relaxation."""
+        return (self.substitute or self.screen_rows or self.phase_cuts or self.multi_bounds
+                or self.multi_dual or self.climb_probes or self.climb_by_row or self.child_policy != "full")
 
     def validate(self) -> None:
         """Raise ConfigError for an invalid or unsound combination of fields.
@@ -440,8 +478,7 @@ class BaBConfig:
             raise ConfigError("unknown child policy")
         if type(self.substitution_candidates) is not int or self.substitution_candidates < 1:
             raise ConfigError("substitution_candidates must be a positive integer")
-        if (self.substitute or self.screen_rows or self.phase_cuts or self.multi_bounds or self.multi_dual
-                or self.climb_probes or self.climb_by_row or self.child_policy != "full"):
+        if self.requires_optimized_search():
             if (self.solver_tier != "dual_alpha_eta" or self.root_bounds_reuse == "none"
                     or self.climb_enabled or self.climb_tensor_frontier):
                 raise ConfigError("experimental search requires dual_alpha_eta, root reuse and no global CLIMB")
@@ -449,6 +486,15 @@ class BaBConfig:
             raise ConfigError("probe options require kfsb branching")
         if self.climb_by_row and not self.spec_row_lanes:
             raise ConfigError("row-local CLIMB requires spec_row_lanes")
+        if self.climb_by_row and (self.bounding not in TOP_K_BOUNDINGS
+                                  or self.branching_method not in NEURON_BRANCHING_METHODS
+                                  or self.per_subproblem_refine != NO_REFINEMENT_MODE):
+            raise ConfigError("row-local CLIMB requires a top-k pool, neuron branching and no per-node refinement")
+        for option, required in SEARCH_DEPENDENCIES.items():
+            if getattr(self, option):
+                for parent in required:
+                    if not getattr(self, parent):
+                        raise ConfigError(f"{option} requires {parent}")
         if (isinstance(self.kfsb_candidates, bool)
                 or not isinstance(self.kfsb_candidates, int) or self.kfsb_candidates < 1):
             raise ConfigError("kfsb_candidates must be a positive integer")
@@ -707,8 +753,8 @@ class DualConfig:
     (``act.back_end.dual_tf.kernels``); off keeps the reference kernels."""
 
     interval_conv: bool = False
-    """Triton interval Conv2D in the forward bound pass on CUDA, rounded outward
-    so it contains the exact result."""
+    """Triton Conv2D and supported ConvTranspose2D forward enclosures on CUDA.
+    Transposed windows accumulate both signed tracks and error scales in FP64."""
 
     forward_lin_max_perturbed: int = 100
     """Cap on the number of perturbed input dims for which the forward pass

@@ -22,7 +22,10 @@ import torch
 
 from act.back_end.bab import frontier_wave
 from act.back_end.bab.bab import verify_bab_batched
-from act.back_end.core import Net
+from act.back_end.core import Bounds, Layer, Net
+from act.back_end.dual_tf.tf_forward import compute_forward_bounds, interval_seed
+from act.back_end.solver.solver_dual import DualSolver
+from act.front_end.specs import InKind, OutKind, OutputSpec
 from act.back_end.layer_schema import LayerKind
 from act.back_end.net_factory import NetFactory, _lt_assert_le, _lt_input
 from act.back_end.solver.solver_torchlp import TorchLPSolver
@@ -295,10 +298,247 @@ def merge_rollback_keeps_released_rows() -> None:
     assert int(slab.free[slab.nfree - 1]) == 1 and not bool(slab.live[1])
 
 
+def _single_operator(
+    kind: str, params: dict[str, Any], lo: torch.Tensor, hi: torch.Tensor,
+    row: list[float], threshold: float,
+) -> tuple[Net, OutputSpec]:
+    x = list(range(lo.shape[1]))
+    y = list(range(len(x), len(x) + len(row)))
+    spec = OutputSpec(kind=OutKind.LINEAR_LE, c=lo.new_tensor(row), d=lo.new_tensor(threshold))
+    layers = [
+        Layer(0, "INPUT", {"shape": params["input_shape"], "dtype": str(lo.dtype)}, [], x),
+        Layer(1, "INPUT_SPEC", {"kind": InKind.BOX, "lb": lo, "ub": hi}, x, x),
+        Layer(2, kind, params, x, y),
+        Layer(3, "ASSERT", spec.encode_linear(1, len(y), lo.device, lo.dtype), y, []),
+    ]
+    return Net(layers, {0: [], 1: [0], 2: [1], 3: [2]}, {0: [1], 1: [2], 2: [3], 3: []}), spec
+
+
+def dense_cancellation_inclusion() -> None:
+    """The real result of a dot product with terms 2**p, -1, -2**p is -1.
+
+    Test both summation in one neuron and summation by an objective. In
+    the latter case the adjoint coefficients themselves can lose the -1.
+    """
+    dtype = get_default_dtype()
+    scale = 2. ** (25 if dtype == torch.float32 else 54)
+    terms = [scale, -1., -scale]
+    solver = DualSolver()
+    for weights, row in (([terms], [-1.]), ([[t] for t in terms], [-1.] * 3)):
+        x = torch.ones(1, len(weights[0]), device=get_default_device(), dtype=dtype)
+        op = _dense(weights, [0.] * len(weights))
+        params = dict(op["params"], input_shape=tuple(x.shape), output_shape=(1, len(weights)))
+        net, spec = _single_operator("DENSE", params, x, x, row, .5)
+        for upper in (x, torch.nextafter(x, torch.full_like(x, torch.inf))):
+            bounds, frame, _ = compute_forward_bounds(net, x, upper)
+            if len(row) == 1:
+                assert bounds[2].lb.item() <= -1 <= bounds[2].ub.item()
+            res = solver.compute_certified_bound(net, bounds, -x.new_tensor([row]), forward_frame=frame)
+            for value in (res.dual_margins, res.forward_margins, res.margins):
+                assert value is not None and value.isfinite().all() and value.item() <= -1
+        assert not bool(solver.evaluate_spec(net, spec).certified)
+    if x.is_cuda:
+        # Exercise the real optimized path. Even a host-to-device copy
+        # of a scalar can invalidate capture and poison the next query.
+        from act.back_end.dual_tf.tf_mlp import backward_dense
+        nu = -x.new_tensor([row])
+        def evaluate():
+            return backward_dense(net.by_id[2], nu, bounds, [1], guarded=True)
+        stream = torch.cuda.Stream(device=x.device)
+        current = torch.cuda.current_stream(x.device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            reference, offset = evaluate()
+        current.wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            replay, term = evaluate()
+        graph.replay()
+        torch.testing.assert_close(replay[0], reference[0], rtol=0., atol=0.)
+        torch.testing.assert_close(term, offset, rtol=0., atol=0.)
+
+
+def spatial_endpoint_inclusion() -> None:
+    """A tiny negative endpoint amplified to -1 must survive both proof passes."""
+    dtype = get_default_dtype()
+    bits = 25 if dtype == torch.float32 else 54
+    lo = torch.tensor([[-2. ** -bits]], device=get_default_device(), dtype=dtype)
+    hi = torch.ones_like(lo)
+    for kind, rank in (("CONV3D", 3), ("CONVTRANSPOSE2D", 2)):
+        shape = (1,) * (rank + 2)
+        params = dict(in_channels=1, out_channels=1, kernel_size=1, stride=1, padding=0,
+                      groups=1, dilation=1, input_shape=shape, output_shape=shape,
+                      weight=lo.new_full(shape, 2. ** bits), bias=None)
+        net, spec = _single_operator(kind, params, lo, hi, [-1.], .5)
+        solver = DualSolver()
+        bounds, frame, _ = compute_forward_bounds(net, lo, hi)
+        assert bounds[2].lb.item() <= -1 and bounds[2].ub.item() >= 2. ** bits
+        res = solver.compute_certified_bound(net, bounds, hi, forward_frame=frame)
+        assert res.margins.item() <= -1 and not bool(solver.evaluate_spec(net, spec).certified)
+        with interval_seed():
+            box, seed, _ = compute_forward_bounds(net, lo, hi)
+            assert box[2].lb.item() <= -1 and seed is not None and seed.lin.A_lb is None
+
+        # A final ULP alone would not cover this cancelled reduction.
+        params = dict(params, in_channels=3, input_shape=(1, 3, *shape[2:]))
+        weight_shape = (1, 3) if rank == 3 else (3, 1)
+        params["weight"] = lo.new_tensor([2. ** bits, -1., -2. ** bits]).reshape(*weight_shape, *shape[2:])
+        point = hi.expand(1, 3)
+        net, _ = _single_operator(kind, params, point, point, [-1.], .5)
+        box, frame, _ = compute_forward_bounds(net, point, point)
+        assert box[2].lb.item() <= -1 <= box[2].ub.item()
+        assert solver.compute_certified_bound(net, box, hi, forward_frame=frame).margins.item() <= -1
+
+
+def conv1d_dispatch_precision() -> None:
+    """An FP32 model must give the same FP64 adjoint across the matrix threshold."""
+    from act.back_end.dual_tf.tf_cnn import backward_conv1d
+
+    for n in (1024, 1025):
+        nu = torch.ones(1, n, device=get_default_device(), dtype=torch.float64)
+        layer = Layer(2, "CONV1D", dict(
+            in_channels=1, out_channels=1, kernel_size=1, stride=1, padding=0, dilation=1,
+            groups=1, input_shape=(1, 1, n), output_shape=(1, 1, n),
+            weight=nu.new_full((1, 1, 1), 2.).float(), bias=nu.new_full((1,), .5).float(),
+        ), list(range(n)), list(range(n, 2 * n)))
+        (coeff,), term = backward_conv1d(layer, nu, {}, [1])
+        torch.testing.assert_close(coeff, 2 * nu)
+        torch.testing.assert_close(term, nu.new_tensor([-.5 * n]))
+
+
+def softmax_shift_and_lanes() -> None:
+    """Equal logits yield 1/2 even when an unshifted denominator squared overflows."""
+    from act.back_end.dual_tf.tf_transformer import backward_softmax
+
+    dtype = get_default_dtype()
+    ref = torch.zeros(1, 2, device=get_default_device(), dtype=dtype)
+    shape = (1, 2, 1)
+    params = dict(input_shape=shape, output_shape=shape, axis=1)
+    margins = []
+    for shift in (0., 50. if dtype == torch.float32 else 400.):
+        lo = ref + shift
+        hi = lo + .1
+        net, spec = _single_operator("SOFTMAX", params, lo, hi, [-1., 0.], -.75)
+        bounds, frame, _ = compute_forward_bounds(net, lo, hi)
+        solver = DualSolver()
+        result = solver.compute_certified_bound(net, bounds, ref.new_tensor([[1., 0.]]), forward_frame=frame)
+        assert .47 < result.margins.item() <= .5 and not bool(solver.evaluate_spec(net, spec).certified)
+        margins.append(result.margins)
+        v = ref.new_tensor([[1., 0.], [0., -1.], [1., 1.]]).repeat(2, 1)
+        (a,), b = backward_softmax(net.by_id[2], v, {2: Bounds(lo, hi)}, [1], M=3)
+        (c,), d = backward_softmax(net.by_id[2], v, {2: Bounds(lo.expand(2, -1), hi.expand(2, -1))}, [1], M=3)
+        torch.testing.assert_close(a, c)
+        torch.testing.assert_close(b, d)
+        assert bool(((a * lo).sum(1) + b <= .5 * v.sum(1)).all())
+    torch.testing.assert_close(*margins)
+    # Exceed the range of the Taylor enclosure. The simplex remains valid.
+    (a,), b = backward_softmax(net.by_id[2], v, {2: Bounds(ref - 1000, ref + 1000)}, [1], M=3)
+    assert bool((a == 0).all()) and bool((b <= v.amin(1)).all())
+
+
+def fixed_relu_slopes_rejected() -> None:
+    """ReLU(x) - 2 ReLU(x+1) + 2 equals -1 at x=1. Alpha=2 used to certify."""
+    net = _net("fixed_slopes", _lt_input([1, 1], -1., 1.) + [
+        _dense([[1.], [1.]], [0., 1.]), _RELU, _dense([[1., -2.]], [2.]), _lt_assert_le([-1.], .5)])
+    hi = torch.ones(1, 1, device=get_default_device(), dtype=get_default_dtype())
+    bounds, _, _ = compute_forward_bounds(net, -hi, hi)
+    spec = OutputSpec(kind=OutKind.LINEAR_LE, c=hi.new_tensor([-1.]), d=hi.new_tensor(.5))
+    solver = DualSolver()
+
+    def run(slopes):
+        return solver.solve_spec_batch(net, bounds, spec, optimize=True, dual_config=DualConfig(n_iters=1),
+                                       input_shape=(1,), fixed_slopes=slopes)
+
+    valid = hi.expand(1, 2)
+    assert run({3: valid}).margins.item() <= -1
+    with patch.object(solver, "compute_certified_bound", side_effect=AssertionError):
+        for slopes in ({2: valid}, {3: hi}, {3: valid.expand(2, -1)}, {3: valid.expand(1, 2, -1)},
+                       {3: valid * 2}, {3: -valid}, {3: valid * torch.nan}, {3: valid * torch.inf}):
+            try:
+                run(slopes)
+            except ValueError:
+                continue
+            raise AssertionError("invalid fixed ReLU slopes accepted")
+
+
+def substitution_root_rounding() -> None:
+    """The upper input is one ULP above 1, so the first ReLU reaches 1/2."""
+    from act.back_end.net_factory import _lt_assert_top1
+    from act.util.counterexample import validate_counterexamples
+
+    scale = 1. / torch.finfo(get_default_dtype()).eps
+    net = _net("substitution_endpoint", _lt_input([1, 2], -1., 1.) + [
+        _dense([[1., 0.], [0., 1.]], [0., 0.]),
+        _dense([[scale, 0.], [0., 1.], [0., 1.]], [-scale, 0., 0.]),
+        _dense([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [-.5, 0., 0.]),
+        _RELU, _dense([[-1., 1., -1.], [0., 0., 0.]], [.25, 0.]), _lt_assert_top1(0),
+    ])
+    box = net.by_id[1].params
+    box["lb"][0, 0], box["ub"][0, 0] = 1., 1. + 1. / scale
+    bounds, _, _ = compute_forward_bounds(net, box["lb"], box["ub"])
+    assert bounds[2].lb[0, 0] <= 1. and bounds[2].ub[0, 0] >= 1. + 1. / scale
+    assert bounds[5].lb[0, 0] <= -.5 and bounds[5].ub[0, 0] >= .5
+    assert validate_counterexamples(net, box["ub"], tolerance=0.).all()
+    for interval in (False, True):
+        for refine in ("none", "all"):
+            status = _verdict(net, "babsr", substitute=True, max_nodes=64,
+                              interval_root=interval, intermediate_refine=refine)
+            assert status != VerifyStatus.CERTIFIED, (interval, refine, status)
+
+
+def climb_relation_cancellation() -> None:
+    """A large common offset must not exchange the order of two Dense rows."""
+    from act.back_end.bab.climb import ClimbSession
+    from act.util.counterexample import validate_counterexamples
+
+    device = get_default_device()
+    seed = ClimbSession.seed_relations
+    seen = []
+
+    def observe(session, *args, **kwargs):
+        term = seed(session, *args, **kwargs)
+        seen.append(session.metrics.relation_stats)
+        assert term is None and session.library.core_count == 0, (case, term)
+        return term
+
+    for a in (1/16, 1.):
+        for preset in ("native", "runner"):
+            for mode in ("off", "cores", "cores+bound"):
+                case = (get_default_dtype(), a, preset, mode)
+                torch.manual_seed(42)
+                net = _net("relation_cancellation", _lt_input([1, 2], 1., 1 + 1048579 * 2.**-23) + [
+                    _dense([[16384., a], [0., a]], [-16384 - 17*a/16, -17*a/16 + 2.**-11]),
+                    _RELU, _dense([[-1., 1.]], [0.]), _lt_assert_le([1.], 2.**-12),
+                ])
+                point = torch.tensor([[1., 17/16]], device=device, dtype=get_default_dtype())
+                assert validate_counterexamples(net, point, tolerance=0.).all(), case
+                if preset == "native":
+                    config, dual = BaBConfig(**load_bab_preset("climb_tensor")), DualConfig()
+                else:
+                    config, dual = build_vnncomp_bab_config("climb_tensor")
+                seen.clear()
+                with patch.object(ClimbSession, "seed_relations", observe):
+                    result = verify_bab_batched(
+                        net, DualSolver, replace(config, climb_relations=mode),
+                        max_batch_size=4, time_budget_s=15., dual_config=dual,
+                    )
+                if mode != "off" and device.type == "cpu":
+                    assert len(seen) == 1 and seen[0]["climb_relation_pairs"] == 0, case
+                    assert seen[0]["climb_relation_sample_ordered"] == 1, case
+                else:
+                    assert not seen or all(not r["climb_relation_pairs"] for r in seen), case
+                assert result.status is VerifyStatus.FALSIFIED, case
+                assert result.counterexample is not None, case
+                x = result.counterexample.to(point).reshape_as(point)
+                assert validate_counterexamples(net, x, tolerance=0.).all(), case
+
+
 CASES: tuple[Callable[[], None], ...] = (
-    narrow_relu, wave_collect_out_of_memory, mutated_config_rejected, input_split_rows_keep_their_box,
+    climb_relation_cancellation, narrow_relu, wave_collect_out_of_memory, mutated_config_rejected, input_split_rows_keep_their_box,
     fsb_keeps_original_behavior, asymmetric_conv_geometry, maxpool_cache_needs_its_parent_box,
-    merge_rollback_keeps_released_rows,
+    merge_rollback_keeps_released_rows, dense_cancellation_inclusion, spatial_endpoint_inclusion,
+    conv1d_dispatch_precision,
+    softmax_shift_and_lanes, fixed_relu_slopes_rejected, substitution_root_rounding,
 )
 
 

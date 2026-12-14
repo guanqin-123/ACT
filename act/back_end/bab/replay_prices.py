@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import torch
 
+from act.back_end.bab.endpoint_prices import endpoint_prices
 from act.back_end.bab.endpoint_secant import _envelope
 
 
@@ -70,17 +71,13 @@ def step(reserve, prefix, phases, q, state=None, *, ops=None):
     # ReserveCut's exact Lagrangian at arbitrary u, qq and eta.
     row = prefix.matrix[0] + qq @ prefix.matrix[1:] + forward(u)
     w = -row[:, c.target] / c.radius
-    need = torch.minimum(u / c.slope.clamp_min(1.e-30),
-                         -u / (1. - c.slope).clamp_min(1.e-30))
-    eta = torch.maximum(w, need)
+    eta, left, right = endpoint_prices(w, u, c.slope)
     free = row.index_copy(1, c.target, row[:, c.target] + eta * c.radius)
     split = prefix.selected[0] + qq @ prefix.selected[1:] + coupling
     sign = .5 * (a * split - qq) * end
     base = prefix.bias[0] + (qq * prefix.bias[1:]).sum(1)
     base += (u * c.bias + eta * (.5 * c.rho)).sum(1) + sign.sum(1)
     base -= prefix.roundoff[0] + qq.abs() @ prefix.roundoff[1:] + u.abs() @ c.guard
-    left = (eta * c.slope - u).clamp_min(0.)
-    right = (eta * (1. - c.slope) + u).clamp_min(0.)
     cap = torch.maximum(-left * c.lo, right * c.hi)
 
     def contract(pl, pr):

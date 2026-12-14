@@ -7,90 +7,8 @@ import time
 import math
 import torch
 import torch.nn.functional as F
-from .vit_interval import Ball, cat, fresh, where
-
-
-def _rad(x):
-    return x[1:].abs().sum(0)
-
-
-def _aff(x,w,b):
-    z = x @ w
-    return cat((z[:1]+b,z[1:]))
-
-
-def _add(x,y):
-    return cat((x+y[:len(x)],y[len(x):]))
-
-
-def _shape(x):
-    return x.reshape(len(x),-1,3,16).transpose(1,2)
-
-
-def _ellipsoid(x):
-    g = x[1:].permute(1,2,0,3)
-    w = Ball(g.mid.norm(dim=-1,keepdim=True).clamp_min(1e-12))
-    return ((g.transpose(-1,-2) @ (g/w)) * w.sum(-2,True)).flatten(2)
-
-
-def _attention(q,k,v,short):
-    qc,kc,vc = q[0],k[0],v[0]
-    rq,rk,rv = [Ball(_rad(x).hi) for x in (q,k,v)]
-    kt = kc.transpose(-1,-2)
-    logits = (qc @ kt)*.25
-    scores = (logits - logits.mid.amax(-1,keepdim=True)).exp()
-    p = scores/scores.sum(-1,True)
-    ds = (q[1:] @ kt + qc @ k[1:].transpose(-1,-2))*.25
-    dt = ds - (ds*p).sum(-1,True)
-    cross = (rq @ rk.transpose(-1,-2))*.25
-    if short:
-        s = _ellipsoid(q) @ _ellipsoid(k).transpose(-1,-2)
-        cross = Ball(torch.minimum(cross.hi,(s.sqrt()*.25).hi))
-    er = Ball(((1-2*p)*cross + (p*cross).sum(-1,True)).hi.clamp_min(0))
-    a = Ball(dt.abs().sum(0).hi)
-    rt = Ball((a+er).hi)
-    rem = Ball((rt.exp()-1-rt).hi.clamp_min(0))
-    d = Ball((p*rem).sum(-1,True).hi)
-    e1 = p*(er + torch.maximum((rem+(rt-1).clamp_min(0)*d).hi,((1+rt)*d).hi))
-    dp = p*dt
-    rp = Ball(torch.minimum((dp.abs().sum(0)+e1).hi,
-                torch.maximum((p-p*(-rt).exp()/(1+d)).hi,(p*rt.exp()-p).hi)))
-    e = Ball(e1.hi)
-    bias = Ball(torch.zeros_like(p.mid))
-    if short:
-        hi = cross+rem
-        up = Ball(torch.maximum(hi.hi,((hi+a*d)/(1+d)).hi))
-        dn = Ball(torch.maximum(cross.hi,((cross+a*d)/(1+d)).hi))
-        e2 = p*(up+dn)*.5
-        use2 = (e2.hi < e.hi).all(-1,keepdim=True)
-        bias = where(use2,p*(up-dn)*.5,0.)
-        e = where(use2,Ball(e2.hi),e)
-    base = p @ vc
-    off = bias@vc-bias.sum(-1,True)*base
-    z = cat(((base+off)[None],p @ v[1:] + dp@vc))
-    h,t,f = vc.shape
-    eye = torch.eye(h*t,dtype=q.mid.dtype,device=q.device).reshape(h,t,1,h,t,1)
-    prob = ((e[...,None]*(vc[:,None]-base[:,:,None]))[:,:,:,None,None,:]*eye).reshape(-1,h,t,f)
-    err = Ball((rp@rv).hi)
-    yr = Ball((_rad(z)+prob.abs().sum(0)+err+off.abs()).hi)
-    tape = dict(q=qc,k=kc,v=vc,p=p,e=e,bias=bias,rp=rp,err=err,rq=rq,rk=rk,rv=rv,yr=yr)
-    if short:
-        tape.update(vnoise=v[1:].permute(1,2,0,3),qgen=q[1:],kgen=k[1:],dt=dt,
-                    er=er,cross=cross,rt=rt)
-    return cat((z,prob,fresh(err.mid))),tape
-
-
-def _relu(z):
-    box = Ball(z.mid[0], (Ball(_rad(z).hi)+z.rad[0]).hi)
-    l,u = box.lo,box.hi
-    mixed = (l<0)&(u>0)
-    slope = torch.where(mixed,u/torch.where(mixed,u-l,1.),(l>=0).double()).clamp(0,1)
-    # For any chosen slope in [0,1], enclose ReLU(x) - slope*x
-    # by its extremal endpoint gaps and zero.
-    gap = torch.where(mixed,torch.maximum((Ball(slope)*(-l)*.5).hi,
-                                          ((1-Ball(slope))*u*.5).hi),0.)
-    y = z*slope
-    return cat((y[:1]+gap,y[1:],fresh(gap)))
+from .vit_interval import Ball, cat, fresh, _add, _aff, _attention, _rad, _relu, _shape
+from .vit_surrogate import checked_leaves, fallback
 
 
 class Replay:
@@ -221,43 +139,7 @@ class Replay:
 
     def check_tree(self,levels,tape,weights,center,radius):
         """Reconstruct every branch and ignore all claimed leaf bounds."""
-        frontier = {1: torch.full((3,17,96),-1,dtype=torch.int8)}
-        alphas, leaves = [], []
-        for level in levels:
-            count = len(frontier)
-            if (level['ids'].shape != (count,) or level['split'].shape != (count,)
-                    or level['ids'].dtype != torch.long or level['split'].dtype != torch.long
-                    or level['alpha'].shape != (count,3,17,96)
-                    or level['alpha'].dtype != torch.float64 or not count):
-                raise ValueError('invalid proof dimensions')
-            ids = level['ids'].tolist()
-            if set(ids)!=set(frontier) or len(ids)!=len(frontier):
-                raise ValueError('missing or duplicate children')
-            after = {}
-            for row,(node,index) in enumerate(zip(ids,level['split'].tolist(),strict=True)):
-                ph = frontier[node]
-                if index == -1:
-                    alphas.append(level['alpha'][row])
-                    leaves.append(ph)
-                elif 0<=index<ph.numel() and ph.flatten()[index]==-1:
-                    for side in (0,1):
-                        child = ph.clone()
-                        child.flatten()[index] = side
-                        after[2*node+side] = child
-                else:
-                    raise ValueError('invalid split')
-            frontier = after
-        if frontier or not leaves:
-            raise ValueError('incomplete coverage')
-        alphas = torch.stack(alphas)
-        if not bool(torch.isfinite(alphas).all()):
-            raise ValueError('invalid slopes')
-        phases = torch.stack(leaves).to(alphas.device)
-        lbs = torch.cat([self.dual(tape,weights,center,radius,aa,ph)
-                          for aa,ph in zip(alphas.split(64),phases.split(64),strict=True)])
-        if lbs.shape != (len(leaves),) or not bool(torch.isfinite(lbs).all()):
-            raise ArithmeticError('incomplete leaf bounds')
-        return lbs.min()
+        return checked_leaves(self, levels, tape, weights, center, radius)[2].min()
 
     def short(self,net,lo,hi,label,rival,root,deadline,level):
         from .vit_quad_check import quadratic
@@ -322,6 +204,12 @@ class Replay:
                 records['recentered'] = shifted
                 if shifted:
                     best = max(best,max(shifted))
+        if best<=1e-5 and time.monotonic()+3.<deadline:
+            from .vit_lift_check import refine
+            value,proof = refine(self,net,lo,hi,label,rival,tape,deadline-1.)
+            records['lifted'] = proof
+            if value is not None:
+                best = max(best,value)
         return best,records
 
     def faces(self,net,lo,hi,label,rival,root,deadline):
@@ -344,9 +232,8 @@ class Replay:
                 break
             c,r = vit_face_check.adjoint(self,tape,weights)
             l,u = (c-r).lo,(c+r).hi
-            if hasattr(vit_face_check,'plain'):
-                base,err = vit_face_check.plain(self,tape,weights)
-                l,u = torch.maximum(l,(base-err).lo),torch.minimum(u,(base+err).hi)
+            base,err = vit_face_check.plain(self,tape,weights)
+            l,u = torch.maximum(l,(base-err).lo),torch.minimum(u,(base+err).hi)
             if not bool((torch.isfinite(l)&torch.isfinite(u)&(l<=u)).all()):
                 raise ArithmeticError('invalid derivative intervals')
             def fold(v):
@@ -362,14 +249,14 @@ class Replay:
         guesses = [dict({k:v.mid.clone() for k,v in t.items()},use=1.) for t in tape]
         _split(net,guesses,weights.mid,diff[0].mid,radius.mid,best,stats,deadline-1,evidence)
         if evidence['levels']:
-            bound = self.check_tree(evidence['levels'],tape,weights,diff[0],radius)
-            stats['tree_lower'] = float(bound)
-            best = max(best,float(bound))
-            if best<=1e-5 and time.monotonic()+3.<deadline:
-                from .vit_surrogate import fallback
-                v,stats['extension'] = fallback(self,net,lo,hi,label,rival,evidence['levels'],
-                                                 tape,diff[0],radius,deadline-1.)
-                best = max(best,v)
+            # The extension and the initial minimum consume the same checked
+            # leaves. An extension on a different face always checks a new tree.
+            value, detail = fallback(self, net, lo, hi, label, rival, evidence['levels'],
+                                     tape, diff[0], radius, deadline - 1.)
+            stats['tree_lower'] = detail['tree_lower']
+            if detail['unresolved']:
+                stats['extension'] = detail
+            best = max(best, value)
         return best,stats
 
 

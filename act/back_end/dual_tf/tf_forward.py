@@ -39,9 +39,10 @@ from act.back_end.dual_tf.kernels import (
     interval_conv_enabled, rigorous_interval_conv, rounded_linear_conv_supported,
 )
 from act.back_end.layer_schema import LayerKind
+from act.back_end.interval_arithmetic import Ball, add_lower, guarded_coefficients, linear_lower, outward, reduction_error
 from act.back_end.utils import pair_2d
 from act.config.config import DualConfig
-from act.front_end.specs import InputGeometry, lp_norm
+from act.front_end.specs import InputGeometry
 from act.util.device_manager import get_default_device, get_default_dtype
 
 if TYPE_CHECKING:
@@ -94,35 +95,41 @@ def input_support(a: torch.Tensor, frame: Frame) -> tuple[torch.Tensor, torch.Te
     Omitted fixed coordinates are already in the caller's affine intercept.
     """
     x_L, x_U = frame.box.lb, frame.box.ub
-    positive, negative = a.clamp(min=0), a.clamp(max=0)
-    lower = torch.einsum("bmi,bi->bm", positive, x_L) + torch.einsum("bmi,bi->bm", negative, x_U)
-    upper = torch.einsum("bmi,bi->bm", positive, x_U) + torch.einsum("bmi,bi->bm", negative, x_L)
+    lower = linear_lower(a, x_L[:, None], x_U[:, None])
+    upper = -linear_lower(-a, x_L[:, None], x_U[:, None])
     geometry = frame.geometry
-    if geometry is None or geometry.p == math.inf:
+    if geometry is None or geometry.p > 2:
+        # Without a certified fractional-power kernel the box remains a
+        # valid enclosure. For 1 < p <= 2 use ||a||_q <= ||a||_2.
         return lower, upper
-    center = geometry.center.to(a).flatten(1)
-    radii = geometry.radii.to(a).flatten(1)
+    center = geometry.center.double().flatten(1)
+    radii = geometry.radii.double().flatten(1)
+    absolute = a.double().abs()
     if frame.columns is None:
-        norms = lp_norm(a.reshape(*a.shape[:2], -1, geometry.embed_dim), geometry.q)
+        full = absolute.reshape(*a.shape[:2], -1, geometry.embed_dim)
+        powers = full.amax(-1) if geometry.p == 1 else full.square().sum(-1)
     else:
         center = center.index_select(1, frame.columns)
-        # Group compressed columns by their ORIGINAL token, not by adjacency
-        # in the compressed matrix. Scaling avoids overflow for p near one.
+        # Compressed columns still belong to the original tokens.
         groups = (frame.columns // geometry.embed_dim).expand_as(a)
-        norms = a.new_zeros(*a.shape[:2], radii.shape[1]).scatter_reduce(
-            2, groups, a.abs(), reduce="amax", include_self=False,
-        )
-        if geometry.q != math.inf:
-            scale = norms.gather(2, groups)
-            scale = torch.where(scale == 0, 1.0, scale)
-            powers = torch.zeros_like(norms).scatter_add(2, groups, (a.abs() / scale).pow(geometry.q))
-            norms = norms * powers.clamp_min(torch.finfo(a.dtype).tiny).pow(1 / geometry.q)
-    middle = torch.einsum("bmi,bi->bm", a, center)
-    radius = (norms * radii.unsqueeze(1)).sum(-1)
-    return torch.maximum(lower, middle - radius), torch.minimum(upper, middle + radius)
+        zeros = absolute.new_zeros(*a.shape[:2], radii.shape[1])
+        powers = (zeros.scatter_reduce(2, groups, absolute, reduce="amax", include_self=False)
+                  if geometry.p == 1 else zeros.scatter_add(2, groups, absolute.square()))
+    norms = powers if geometry.p == 1 else Ball(
+        powers, reduction_error(powers, geometry.embed_dim)).sqrt().hi
+    radius = -linear_lower(-norms, radii[:, None], radii[:, None])
+    low = linear_lower(a.double(), center[:, None], center[:, None])
+    neg_high = linear_lower(-a.double(), center[:, None], center[:, None])
+    low = outward(add_lower(low, -radius), a.dtype, up=False)
+    high = -outward(add_lower(neg_high, -radius), a.dtype, up=False)
+    valid = low.isfinite() & high.isfinite()
+    return (torch.where(valid, torch.maximum(lower, low), lower),
+            torch.where(valid, torch.minimum(upper, high), upper))
 
 
-def forward_frame_row_lower_bounds(frame: ForwardFrame, c: torch.Tensor, M: int) -> torch.Tensor:
+def forward_frame_row_lower_bounds(
+    frame: ForwardFrame, c: torch.Tensor, M: int,
+) -> torch.Tensor:
     """Concretize packed output rows without discarding output correlations."""
     if c.dim() != 2 or M < 1 or c.shape[0] % M:
         raise ValueError("Forward objectives must have shape [B*M, outputs]")
@@ -132,15 +139,20 @@ def forward_frame_row_lower_bounds(frame: ForwardFrame, c: torch.Tensor, M: int)
     rows = c.reshape(B, M, -1)
     positive, negative = rows.clamp(min=0), rows.clamp(max=0)
     lin = frame.lin
-    intercept = (torch.einsum("bmo,bo->bm", positive, lin.b_lb)
-                 + torch.einsum("bmo,bo->bm", negative, lin.b_ub))
+    lb, ub = frame.frame.box.lb[:, None], frame.frame.box.ub[:, None]
+    offset = linear_lower(rows, lin.b_lb[:, None], lin.b_ub[:, None])
     if lin.A_lb is None and lin.A_ub is None:
-        coefficients = rows
+        coeff = rows
     else:
         assert lin.A_lb is not None and lin.A_ub is not None
-        coefficients = (torch.einsum("bmo,boi->bmi", positive, lin.A_lb)
-                        + torch.einsum("bmo,boi->bmi", negative, lin.A_ub))
-    return (input_support(coefficients, frame.frame)[0] + intercept).reshape(B * M)
+        affine = (Ball(positive.double()) @ Ball(lin.A_lb.double())
+                  + Ball(negative.double()) @ Ball(lin.A_ub.double()))
+        coeff, guard = guarded_coefficients(affine, lb, ub, torch.float64)
+        offset = add_lower(offset.double(), -guard)
+    support = (linear_lower(coeff, lb, ub) if frame.frame.geometry is None else
+               input_support(coeff, frame.frame)[0])
+    value = outward(add_lower(offset.double(), support.double()), c.dtype, up=False)
+    return torch.where((rows == 0).all(-1), 0., value).flatten()
 
 
 # Above this layer input dim, ``_fwd_X`` returns ``None`` to skip the
@@ -178,7 +190,7 @@ _LIN_BOUND_MAX_MIB: float = 1024.0
 # for DENSE (they follow ``n_out * n_in``, and dominate whenever
 # ``n_in >> n_out``), and the im2col buffer for spatially tiny convolutions.
 _LIN_BOUND_CHUNK_TRANSIENT_CONV2D: int = 4
-_LIN_BOUND_CHUNK_TRANSIENT_DENSE: int = 4
+_LIN_BOUND_CHUNK_TRANSIENT_DENSE: int = 16  # Includes binary64 error buffers.
 _LIN_BOUND_CHUNK_TRANSIENT_MAXPOOL2D: int = 3
 
 _LIN_BOUND_REPORTED: set[Tuple[int, str]] = set()
@@ -289,7 +301,7 @@ def _concretize(lin: LinearBound, frame: Frame
     """Concretize dual-track affine bounds over their actual symbolic frame.
 
     Lazy identity: when ``A_lb is None`` the affine bound is the identity,
-    so ``lb = x_L + b_lb`` (and analogously for ub). This avoids materializing
+    so ``lb = add_lower(x_L, b_lb)`` (and analogously for ub). This avoids materializing
     a dense ``[B, n, n]`` eye matrix at the INPUT layer, which for 224×224×3
     input would request 181 GB.
     """
@@ -299,20 +311,26 @@ def _concretize(lin: LinearBound, frame: Frame
         b_lb = lin.b_lb
         if b_lb.shape[1] != n_x:
             n_b = min(b_lb.shape[1], n_x)
-            lb = x_L[..., :n_b] + b_lb[..., :n_b]
+            lb = add_lower(x_L[..., :n_b], b_lb[..., :n_b])
         else:
-            lb = x_L + b_lb
+            lb = add_lower(x_L, b_lb)
     else:
-        lb = input_support(lin.A_lb, frame)[0] + lin.b_lb
+        if frame.geometry is None or frame.geometry.p == math.inf:
+            lb = add_lower(linear_lower(lin.A_lb, x_L[:, None], x_U[:, None]), lin.b_lb)
+        else:
+            lb = add_lower(input_support(lin.A_lb, frame)[0], lin.b_lb)
     if lin.A_ub is None:
         b_ub = lin.b_ub
         if b_ub.shape[1] != n_x:
             n_b = min(b_ub.shape[1], n_x)
-            ub = x_U[..., :n_b] + b_ub[..., :n_b]
+            ub = -add_lower(-x_U[..., :n_b], -b_ub[..., :n_b])
         else:
-            ub = x_U + b_ub
+            ub = -add_lower(-x_U, -b_ub)
     else:
-        ub = input_support(lin.A_ub, frame)[1] + lin.b_ub
+        if frame.geometry is None or frame.geometry.p == math.inf:
+            ub = -add_lower(linear_lower(-lin.A_ub, x_L[:, None], x_U[:, None]), -lin.b_ub)
+        else:
+            ub = -add_lower(-input_support(lin.A_ub, frame)[1], -lin.b_ub)
     return lb, ub
 
 def _identity_lin(B: int, n: int, device, dtype) -> LinearBound:
@@ -348,6 +366,8 @@ def _entry_lin_frame(lb_in: torch.Tensor, ub_in: torch.Tensor,
     identity over all dims, preserving the previous behaviour exactly.
     """
     B, input_dim = lb_in.shape
+    if _INTERVAL_SEED.get():
+        return _identity_lin(B, input_dim, device, dtype), Frame(Bounds(lb_in, ub_in), geometry)
     pert = (ub_in > lb_in).any(dim=0)
     n_pert = int(pert.sum().item())
     if n_pert == 0 or n_pert > max_perturbed:
@@ -468,34 +488,56 @@ def _conv_args(layer: Layer) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[in
     return stride, padding, dilation, int(layer.params.get("groups", 1))
 
 
-def _box_dense(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Interval DENSE as ``m = c Wᵀ + b``, ``rho = r |W|ᵀ``, ``[m-rho, m+rho]``.
+def _dense_pair(
+    x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
+) -> tuple[Ball, Ball]:
+    """Enclose the two sign-split products, including unordered affine columns."""
+    x, y = x.double(), y.double()
+    w = weight.to(device=x.device, dtype=torch.float64)
+    pos, neg = w.clamp_min(0).T, w.clamp_max(0).T
+    first, second = torch.cat((x, y)), torch.cat((y, x))
+    image = first @ pos + second @ neg
+    scale = first.abs() @ pos - second.abs() @ neg
+    if bias is not None:
+        image = image + bias
+        scale = scale + bias.abs()
+    value = Ball(image, reduction_error(scale, w.shape[1]))
+    return value[:len(x)], value[len(x):]
 
-    ``rho >= 0`` structurally, so ``ub - lb = 2*rho >= 0`` per neuron whatever
-    the rounding; the ``W⁺l + W⁻u`` / ``W⁺u + W⁻l`` form sums two independent
-    accumulations that float32 cancellation can order the wrong way.
+
+def _box_dense(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Outward interval image of a dense or token-wise affine map.
+
+    Work directly on the two endpoints, including at adjacent floats.
+    Stack batch and token dimensions only. Chunk the output rows so a
+    large classifier needs no full pair of FP64 weight copies.
     """
-    W = layer.params["weight"]
-    b = layer.params.get("bias")
+    weight, bias = layer.params["weight"], layer.params.get("bias")
+    n_out, n_in = weight.shape
+    batch = lb.shape[0]
     if layer.params.get("token_wise", False):
-        if lb.shape[1] % W.shape[1]:
+        if lb.shape[1] % n_in:
             raise ValueError(f"token-wise DENSE {layer.id}: incompatible input width")
-        shape = lb.shape
-        lb, ub = lb.reshape(-1, W.shape[1]), ub.reshape(-1, W.shape[1])
+        lb, ub = lb.reshape(-1, n_in), ub.reshape(-1, n_in)
     else:
-        shape = None
-    lb = _align_batch(lb, W.shape[1])
-    ub = _align_batch(ub, W.shape[1])
-    centre = (lb + ub) * 0.5
-    radius = (ub - lb) * 0.5
-    mid = centre @ W.T
-    spread = radius @ W.abs().T
-    if b is not None:
-        mid = mid + _align(b.flatten(), W.shape[0])
-    lower, upper = mid - spread, mid + spread
-    if shape is not None:
-        lower, upper = lower.reshape(shape[0], -1), upper.reshape(shape[0], -1)
-    return lower, upper
+        lb, ub = _align_batch(lb, n_in), _align_batch(ub, n_in)
+    if bias is not None:
+        bias = _align(bias.flatten(), n_out).to(device=lb.device, dtype=torch.float64)
+
+    def evaluate(x: torch.Tensor, y: torch.Tensor) -> Bounds:
+        rows = max(1, 2**22 // max(n_in, 2 * len(x)))
+        lower, upper = [], []
+        for start in range(0, n_out, rows):
+            part = slice(start, start + rows)
+            a, b = _dense_pair(x, y, weight[part], None if bias is None else bias[part])
+            lower.append(outward(a.lo, lb.dtype, up=False))
+            upper.append(outward(b.hi, ub.dtype, up=True))
+        return Bounds(torch.cat(lower, 1), torch.cat(upper, 1))
+
+    lanes = max(1, 2**22 // max(1, n_in))
+    boxes = [evaluate(lb[i:i + lanes], ub[i:i + lanes]) for i in range(0, len(lb), lanes)]
+    return (torch.cat([box.lb for box in boxes]).reshape(batch, -1),
+            torch.cat([box.ub for box in boxes]).reshape(batch, -1))
 
 
 def _box_bias(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -655,7 +697,7 @@ class ForwardPrefixCache:
             raise ValueError("ForwardPrefixCache alpha ids must name ReLU layers")
         self._options = (post_activation, forward_lin_max_perturbed if forward_lin_max_perturbed is not None
                          else DualConfig().forward_lin_max_perturbed,
-                         get_default_device(), get_default_dtype())
+                         get_default_device(), get_default_dtype(), _INTERVAL_SEED.get())
         independent: set[int] = set()
         for lid in topological_sort(net):
             if lid not in self._alpha_ids and all(pid in independent for pid in net.preds.get(lid, ())):
@@ -668,7 +710,7 @@ class ForwardPrefixCache:
         self._maxpool: dict[int, dict[str, torch.Tensor]] = {}
 
     def _validate(self, net: Net, inputs: tuple[torch.Tensor, torch.Tensor],
-                  options: tuple[bool, int, torch.device, torch.dtype],
+                  options: tuple[bool, int, torch.device, torch.dtype, bool],
                   alpha_ids: frozenset[int]) -> None:
         """Reject a different domain, lane layout, graph or relaxation setup."""
         layout = tuple((layer.id, layer.kind, tuple(net.preds.get(layer.id, ())))
@@ -778,7 +820,7 @@ def compute_forward_bounds(net: Net, input_lb: torch.Tensor, input_ub: torch.Ten
     if prefix_cache is not None:
         prefix_cache._validate(
             net, (input_lb, input_ub),
-            (post_activation, forward_lin_max_perturbed, device, dtype),
+            (post_activation, forward_lin_max_perturbed, device, dtype, _INTERVAL_SEED.get()),
             frozenset(alphas or ()),
         )
     if (
@@ -940,70 +982,69 @@ def compute_forward_bounds(net: Net, input_lb: torch.Tensor, input_ub: torch.Ten
     return bounds_dict, output_frame, stats
 
 
-def _fwd_dense(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
-    """Compose dual-track affine bounds through a dense layer.
+def _fwd_dense(layer: Layer, lin: LinearBound, frame: Frame) -> Optional[LinearBound]:
+    """Compose signed affine columns, paying for errors over the actual frame.
 
-    Lazy identity: if input ``A_lb`` is None (identity), output A would
-    be ``W`` broadcast to ``[B, out_c, in_c]``. For wide DENSE layers
-    (e.g. simple_cnn FC1 with in_c=200704), this allocates several GB
-    transiently (W_broadcast_lb, W_broadcast_ub, W_pos, W_neg). When
-    ``in_c > _DENSE_LIN_BOUND_MAX_DIM``, we return ``None`` instead, signalling
-    the caller to fall back to interval-only forward via
-    :func:`_reset_forward_box`. Same pattern as :func:`_fwd_conv2d` and
-    :func:`_fwd_relu`.
-
-    Under CUDA memory pressure the batch is composed in lane chunks (see
-    :func:`_lin_bound_lane_chunk`) and reassembled; interval fallback is kept
-    only for the case where a single lane does not fit.
+    A token-wise layer operates on independent contiguous groups with a
+    common weight matrix. Only a small lazy identity needs a block diagonal.
     """
     if _INTERVAL_SEED.get():
         return None
-    W = layer.params["weight"]
-    lin = _match_lin_input_dim(lin, W.shape[1])
+    weight = layer.params["weight"]
+    n_out, n_in = weight.shape
+    tokens = 1
+    if layer.params.get("token_wise", False):
+        tokens, extra = divmod(len(layer.in_vars), n_in)
+        if extra or not tokens:
+            raise ValueError(f"token-wise DENSE {layer.id}: incompatible input width")
+    lin = _match_lin_input_dim(lin, tokens * n_in)
     B = lin.b_lb.shape[0]
-    n_sym = W.shape[1] if lin.A_lb is None else lin.A_lb.shape[2]
-    chunk = _lin_bound_lane_chunk(B, W.shape[0], n_sym, lin.b_lb,
+    n_sym = tokens * n_in if lin.A_lb is None else lin.A_lb.shape[2]
+    if lin.A_lb is None and n_sym > _DENSE_LIN_BOUND_MAX_DIM:
+        return None
+    width = tokens * n_out
+    if lin.A_lb is not None:
+        width = max(width, tokens * n_in)
+    chunk = _lin_bound_lane_chunk(B, width, n_sym, lin.b_lb,
                                   _LIN_BOUND_CHUNK_TRANSIENT_DENSE, layer.id, "dense")
     if chunk is None:
         return None
-    return _run_lanes(
-        B, chunk, lambda start, end: _fwd_dense_lanes(layer, _lin_lanes(lin, start, end)))
 
+    def compose(start: int, end: int) -> LinearBound:
+        sub = _lin_lanes(lin, start, end)
+        lower, upper = _box_dense(layer, sub.b_lb, sub.b_ub)
+        if sub.A_lb is None or sub.A_ub is None:
+            matrix = weight if tokens == 1 else torch.block_diag(*([weight] * tokens))
+            coeff = matrix.unsqueeze(0).expand(end - start, -1, -1)
+            return LinearBound(coeff, lower, coeff, upper)
 
-def _fwd_dense_lanes(layer: Layer, lin: LinearBound) -> Optional[LinearBound]:
-    """Dense composition for one lane chunk; ``lin`` must already be dim-matched."""
-    W = layer.params["weight"]
-    b = layer.params.get("bias")
-    B = lin.b_lb.shape[0]
-    bias_vec = torch.zeros(W.shape[0], device=lin.b_lb.device, dtype=lin.b_lb.dtype)
-    if b is not None:
-        bias_vec = _align(b.flatten(), W.shape[0])
+        def pack(t: torch.Tensor) -> torch.Tensor:
+            return t.reshape(-1, n_in, n_sym).transpose(1, 2).reshape(-1, n_in)
 
-    # Centre-radius composition; see _fwd_conv2d for the identity and the
-    # float32 cancellation rationale.
-    b_centre = (lin.b_lb + lin.b_ub) * 0.5
-    b_radius = (lin.b_ub - lin.b_lb) * 0.5
-    b_mid = torch.einsum("oc,bc->bo", W, b_centre) + bias_vec
-    b_spread = torch.einsum("oc,bc->bo", W.abs(), b_radius)
+        def unpack(t: Ball) -> tuple[torch.Tensor, torch.Tensor]:
+            coeff = t.reshape(-1, n_sym, n_out).transpose(1, 2).reshape(end - start, -1, n_sym)
+            return guarded_coefficients(
+                coeff, frame.box.lb[start:end, None], frame.box.ub[start:end, None], lower.dtype)
 
-    if lin.A_lb is None and lin.A_ub is None:
-        if W.shape[1] > _DENSE_LIN_BOUND_MAX_DIM:
-            return None
-        W_broadcast_lb = W.unsqueeze(0).expand(B, -1, -1).contiguous()
-        W_broadcast_ub = W.unsqueeze(0).expand(B, -1, -1).contiguous()
-        return LinearBound(A_lb=W_broadcast_lb, b_lb=b_mid - b_spread,
-                           A_ub=W_broadcast_ub, b_ub=b_mid + b_spread)
+        left, right = pack(sub.A_lb), pack(sub.A_ub)
+        blocks = max(1, 2**22 // max(n_in, len(left)))
+        coeffs = []
+        for w in weight.split(blocks):
+            a, b = _dense_pair(left, right, w, None)
+            coeffs.append((a, b))
+        if len(coeffs) == 1:
+            a, b = coeffs[0]
+        else:
+            from act.back_end.interval_arithmetic import cat
+            a = cat([pair[0] for pair in coeffs], 1)
+            b = cat([pair[1] for pair in coeffs], 1)
+        a_lo, guard_lo = unpack(a)
+        a_hi, guard_hi = unpack(b)
+        b_lo = outward((Ball(lower.double()) - guard_lo).lo, lower.dtype, up=False)
+        b_hi = outward((Ball(upper.double()) + guard_hi).hi, upper.dtype, up=True)
+        return LinearBound(a_lo, b_lo, a_hi, b_hi)
 
-    A_centre = (lin.A_lb + lin.A_ub) * 0.5
-    A_radius = (lin.A_ub - lin.A_lb) * 0.5
-    A_mid = torch.einsum("oc,bci->boi", W, A_centre)
-    A_spread = torch.einsum("oc,bci->boi", W.abs(), A_radius)
-    return LinearBound(
-        A_lb=A_mid - A_spread,
-        b_lb=b_mid - b_spread,
-        A_ub=A_mid + A_spread,
-        b_ub=b_mid + b_spread,
-    )
+    return _run_lanes(B, chunk, compose)
 
 
 def _relu_relaxation(
@@ -1442,62 +1483,15 @@ def _fwd_convtranspose2d(
     layer: Layer, lb: torch.Tensor, ub: torch.Tensor,
     lin: LinearBound | None = None, frame: Frame | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, LinearBound | None]:
-    """Use the Conv2D interval and symbolic kernels on the zero-inserted grid.
+    """Use the same outward endpoint and signed-column rules as Conv1D/3D."""
+    from .tf_spatial import spatial_image
 
-    An input site i contributes tap k to output i*s - p + k*d. Reversing
-    the taps makes this a unit-stride correlation with padding d*(K-1)-p.
-    Output padding extends the trailing edge only. Groups stay disjoint.
-    """
-    (ci, h, w), (co, oh, ow) = _convtranspose2d_shapes(layer)
-    if lb.shape != ub.shape or lb.ndim < 2 or lb.flatten(1).shape[1] != ci * h * w:
-        raise ValueError("CONVTRANSPOSE2D input box does not match its declared shape")
+    source, target = _convtranspose2d_shapes(layer)
     stride, padding, dilation, groups = _conv_args(layer)
-    extra = pair_2d(layer.params.get("output_padding", 0))
-    weight = layer.params["weight"]
-    kh, kw = weight.shape[-2:]
-    kernel = weight.reshape(groups, ci // groups, co // groups, kh, kw)
-    kernel = kernel.transpose(1, 2).flatten(0, 1).flip((-2, -1)).contiguous()
-    ph, pw = (d * (k - 1) - p for d, k, p in zip(dilation, (kh, kw), padding))
-    # Negative correlation padding removes sites from both ends.
-    ch, cw = max(-ph, 0), max(-pw, 0)
-    gh, gw = (h - 1) * stride[0] + 1, (w - 1) * stride[1] + 1
-    nh, nw = gh + extra[0], gw + extra[1]
-
-    def expand(t: torch.Tensor) -> torch.Tensor:
-        # The optional last axis indexes the original symbolic coordinates.
-        if (nh, nw) == (h, w) and not (ch or cw):
-            return t
-        tail = t.shape[2:]
-        grid = t.new_zeros(t.shape[0], ci, nh, nw, *tail)
-        grid[:, :, :gh:stride[0], :gw:stride[1]] = t.reshape(t.shape[0], ci, h, w, *tail)
-        return grid[:, :, ch:nh - ch, cw:nw - cw].flatten(1, 3)
-
-    conv = Layer(layer.id, LayerKind.CONV2D.value, {
-        "in_channels": ci, "out_channels": co, "kernel_size": (kh, kw),
-        "weight": kernel, "bias": layer.params.get("bias"),
-        "stride": 1, "padding": (max(ph, 0), max(pw, 0)), "dilation": dilation,
-        "groups": groups, "input_shape": (1, ci, nh - 2 * ch, nw - 2 * cw),
-        "output_shape": (1, co, oh, ow),
-    }, [], [])
-    low, high = _fwd_conv2d_interval(conv, expand(lb.flatten(1)), expand(ub.flatten(1)))
-    # Keep compact input coordinates through a generator. A lazy identity
-    # refers to the old grid, so it must never be reused on the enlarged one.
-    if lin is None or frame is None or lin.A_lb is None or lin.A_ub is None:
-        return low, high, None
-    # Guard the expanded input allocation too: it can exceed the size of
-    # the output coefficient matrices when the channel count decreases.
-    chunk = _lin_bound_lane_chunk(
-        len(lb), max(ci * nh * nw, co * oh * ow), lin.A_lb.shape[-1], lb,
-        _LIN_BOUND_CHUNK_TRANSIENT_CONV2D + 1, layer.id, "convtranspose2d")
-    if chunk is None:
-        return low, high, None
-
-    def compose(start: int, end: int) -> LinearBound | None:
-        sub = _lin_lanes(lin, start, end)
-        expanded = LinearBound(expand(sub.A_lb), expand(sub.b_lb), expand(sub.A_ub), expand(sub.b_ub))
-        return _fwd_conv2d(conv, expanded, frame)
-
-    return low, high, _run_lanes(len(lb), chunk, compose)
+    return spatial_image(
+        layer, source, target, lb.flatten(1), ub.flatten(1), lin, frame,
+        F.conv_transpose2d, stride=stride, padding=padding, dilation=dilation,
+        output_padding=pair_2d(layer.params.get("output_padding", 0)), groups=groups)
 
 
 def _fwd_maxpool2d(layer: Layer, lb: torch.Tensor, ub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

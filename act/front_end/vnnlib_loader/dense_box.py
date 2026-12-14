@@ -4,12 +4,15 @@ Only the large, dense subset is recognized here. Any other form is passed
 unchanged to the general parser. The remaining output assertion is parsed there.
 """
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import lru_cache
 from itertools import product
 import math
 import re
+import sys
 
 _NUM = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
+DECIMAL_LITERAL = re.compile(_NUM)
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 _DECL = re.compile(rf"\(declare-(input|output)\s+({_IDENT})\s+(?:real|float32|float64)\s+\[([0-9, ]+)\]\)")
 _NETWORK = re.compile(rf"\(declare-network\s+{_IDENT}")
@@ -18,7 +21,21 @@ _ROW = re.compile(rf"\(assert \(and \(>= ({_IDENT}\[[0-9,]+\]) ({_NUM})\) \(<= \
 @dataclass(frozen=True)
 class DenseBox:
     reduced: str
-    bounds: tuple[tuple[float, float], ...]
+    bounds: tuple[tuple[Decimal, Decimal], ...]
+
+
+_MAX = Decimal.from_float(sys.float_info.max)
+
+
+@lru_cache(maxsize=8192)
+def _pair(lower: str, upper: str) -> tuple[Decimal, Decimal] | None:
+    # Large image inputs repeat many identical pairs. Cache the exact values
+    # independently of the target precision used by each parse.
+    lo, hi = Decimal(lower), Decimal(upper)
+    if not _MAX.copy_negate() <= lo <= hi <= _MAX:
+        return None
+    return lo, hi
+
 
 def dense_box(content: str) -> DenseBox | None:
     if len(content) < 1_000_000 or "(assert (and (>= " not in content[:16384]:
@@ -63,10 +80,10 @@ def _parse_dense(content: str) -> DenseBox | None:
             m = _ROW.fullmatch(next(rows,''))
             if m is None or m[1] != name+'['+','.join(map(str,coord))+']':
                 return None
-            lo,hi = float(m[2]),float(m[3])
-            if not (math.isfinite(lo) and math.isfinite(hi) and lo<=hi):
+            pair = _pair(m[2], m[3])
+            if pair is None:
                 return None
-            bounds.append((lo,hi))
+            bounds.append(pair)
     line = next(rows,'')
     y = output[0]+'['+','.join('0' for _ in output[1])+']'
     if not re.fullmatch(rf'\(assert \((?:<|>|<=|>=) {re.escape(y)} {_NUM}\)\)',line) or next(rows,None) is not None:

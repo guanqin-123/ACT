@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 from collections.abc import Callable
 from act.back_end.core import Bounds, Fact, Layer
+from act.back_end.interval_arithmetic import Ball, outward, reduction_error
 from act.back_end.interval_tf.tf_mlp import _fact
 from act.back_end.utils import avgpool2d_denominators, split_weight
 
@@ -481,12 +482,7 @@ def _conv_nd_tf(
     constraint matrix. ``extra_kw`` holds kind-specific conv keywords
     (ConvTranspose2d's ``output_padding``), placed after ``padding``.
     """
-    # Extract convolution parameters
-    weight = L.params["weight"]
-    assert isinstance(weight, torch.Tensor)
-    bias = L.params.get("bias", None)
-    if bias is not None:
-        assert isinstance(bias, torch.Tensor)
+    weight, bias = spatial_parameters(L, Bin.lb)
     groups = L.params.get("groups", 1)
     assert isinstance(groups, int)
     conv_kw = {
@@ -506,11 +502,9 @@ def _conv_nd_tf(
     lb_in = Bin.lb.view(B_in, *input_shape[1:])
     ub_in = Bin.ub.view(B_in, *input_shape[1:])
 
-    lb_out, ub_out = _conv_bound_pair(conv_fn, lb_in, ub_in, weight, **conv_kw)
-    if bias is not None:
-        bias_view = bias.view(1, -1, *([1] * (lb_out.dim() - 2)))
-        lb_out = lb_out + bias_view
-        ub_out = ub_out + bias_view
+    lower, upper = spatial_pair(conv_fn, lb_in, ub_in, weight, bias, **conv_kw)
+    lb_out = outward(lower.lo, Bin.lb.dtype, up=False)
+    ub_out = outward(upper.hi, Bin.ub.dtype, up=True)
     expected_shape = (B_in, *output_shape[1:])
     assert tuple(lb_out.shape) == expected_shape, (
         f"{name} output shape mismatch: got {tuple(lb_out.shape)}, expected {expected_shape}"
@@ -524,7 +518,7 @@ def _conv_nd_tf(
 
     spatial_size = math.prod(output_shape[2:])
     if bias is not None:
-        b_equiv = bias.repeat(spatial_size)
+        b_equiv = bias.repeat_interleave(spatial_size)
     else:
         b_equiv = Bin.lb.new_zeros(out_channels * spatial_size)
     
@@ -636,6 +630,57 @@ def _conv_bound_pair(
     out_neg = conv_fn(in_for_neg, W_neg, None, **conv_kw)
     out = out_pos + out_neg
     return out[:B], out[B:]
+
+
+def spatial_parameters(layer: Layer, reference: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Use a common device and preserve every model parameter exactly."""
+    def convert(t: torch.Tensor) -> torch.Tensor:
+        if not t.is_floating_point() or reference.dtype not in (torch.float32, torch.float64):
+            raise ValueError(f"{layer.kind} requires floating parameters and FP32/FP64 bounds")
+        result = t.to(reference)
+        if t.dtype == torch.float64 and result.dtype == torch.float32 and not torch.equal(
+                result.double(), t.to(reference.device)):
+            raise ValueError(f"{layer.kind} cannot narrow model parameters without loss")
+        return result
+
+    bias = layer.params.get("bias")
+    return convert(layer.params["weight"]), None if bias is None else convert(bias)
+
+
+def spatial_pair(
+    conv_fn: Callable[..., torch.Tensor], lo: torch.Tensor, hi: torch.Tensor,
+    weight: torch.Tensor, bias: torch.Tensor | None, **kw,
+) -> tuple[Ball, Ball]:
+    """Enclose W+ lo + W- hi and W+ hi + W- lo separately.
+
+    This also works for unordered symbolic columns. Compute each absolute
+    product sum with its own endpoints, so a huge upper endpoint cannot
+    swamp an unrelated small lower value. Use ordinary binary64 dot products
+    (no TF32, Winograd or FFT convolution).
+    """
+    taps = lo.shape[1] // kw["groups"] * math.prod(weight.shape[2:])
+    x, y, w = lo.double(), hi.double(), weight.double()
+    sums = None
+    if conv_fn is F.conv_transpose2d and x.is_cuda:
+        from act.back_end.dual_tf.kernels import interval_transpose_sums
+        sums = interval_transpose_sums(x, y, w, **kw)
+    if sums is not None:
+        # Direct FP64 FMAs have at most one rounding per overlapping tap.
+        # Keep the original, larger tap count in the error bound below.
+        lower, upper, abs_lo, abs_hi = sums
+    else:
+        with torch.backends.cudnn.flags(enabled=False), torch.backends.mkldnn.flags(enabled=False):
+            lower, upper = _conv_bound_pair(conv_fn, x, y, w, **kw)
+            # Negate the second input, then negate the second output, so each
+            # contribution of W- is added to the absolute sum with positive sign.
+            abs_lo, neg_abs_hi = _conv_bound_pair(conv_fn, x.abs(), -y.abs(), w, **kw)
+        abs_hi = -neg_abs_hi
+    if bias is not None:
+        b = bias.double().view(1, -1, *([1] * (lo.ndim - 2)))
+        lower, upper = lower + b, upper + b
+        abs_lo, abs_hi = abs_lo + b.abs(), abs_hi + b.abs()
+    return (Ball(lower, reduction_error(abs_lo, taps)),
+            Ball(upper, reduction_error(abs_hi, taps)))
 
 
 def _conv1d_to_linear_matrix(

@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from .vit_face_check import adjoint, plain
 from .vit_faces import _split
 from .vit_interval import Ball, cat, where
-from .vit_replay import _add, _aff, _attention, _rad, _relu, _shape
+from .vit_interval import _add, _aff, _attention, _rad, _relu, _shape
 
 
 def _patch(replay, lo, hi):
@@ -162,6 +162,23 @@ def _cover(levels):
 
 
 @torch.no_grad()
+def checked_leaves(replay, levels, tape, weights, center, radius, fixed=None):
+    """Rebuild exhaustive phases and recompute all leaf bounds on this face."""
+    paths, leaves = _cover(levels)
+    alpha = torch.stack([a for _, a in leaves])
+    if not bool(torch.isfinite(alpha).all()):
+        raise ValueError('nonfinite slopes')
+    phases = torch.stack([paths[n] for n, _ in leaves]).to(alpha.device)
+    if fixed is not None and bool(((phases >= 0) & (fixed >= 0)).any()):
+        raise ValueError('case tree reassigns an inherited affine gate')
+    bounds = torch.cat([replay.dual(tape, weights, center, radius, a, p)
+                        for a, p in zip(alpha.split(64), phases.split(64), strict=True)])
+    if bounds.shape != (len(leaves),) or not bool(torch.isfinite(bounds).all()):
+        raise ArithmeticError('nonfinite leaf bounds')
+    return paths, [node for node, _ in leaves], bounds
+
+
+@torch.no_grad()
 def fallback(replay, net, lo, hi, label, rival, levels, tape, center, radius, deadline):
     """Replay one complete tree, then tighten open subtrees by affine extension."""
     if replay.k != 8 or replay.depth != 3:
@@ -177,21 +194,11 @@ def _extend(replay, net, lo, hi, label, rival, levels, tape, center, radius,
     # its reduced face. This face can omit original inputs, since it still
     # contains a minimizer of the entire current extension. Every sibling
     # contributes to its parent's minimum even if the deadline interrupts.
-    paths, leaves = _cover(levels)
     weights = (replay.w['2.2.weight'][label]-replay.w['2.2.weight'][rival])[None]
-    alpha = torch.stack([a for _, a in leaves])
-    if not bool(torch.isfinite(alpha).all()):
-        raise ValueError('nonfinite slopes')
-    phases = torch.stack([paths[n] for n, _ in leaves]).to(lo.device)
-    if bool(((phases >= 0) & (fixed >= 0)).any()):
-        raise ValueError('case tree reassigns an inherited affine gate')
-    bounds = torch.cat([replay.dual(tape, weights, center, radius, a, p)
-                        for a, p in zip(alpha.split(64), phases.split(64), strict=True)])
-    if bounds.shape != (len(leaves),) or not bool(torch.isfinite(bounds).all()):
-        raise ArithmeticError('nonfinite leaf bounds')
+    paths, nodes, bounds = checked_leaves(replay, levels, tape, weights, center, radius, fixed)
     values = bounds.tolist()
     unresolved = [j for j, val in enumerate(values) if val <= 1e-5]
-    stats = dict(leaves=len(values), unresolved=len(unresolved), groups=[])
+    stats = dict(tree_lower=min(values), leaves=len(values), unresolved=len(unresolved), groups=[])
     if not unresolved or len(levels) == 1:
         return min(values), stats
     # An extension for a shared ancestor also covers every descendant.
@@ -200,7 +207,7 @@ def _extend(replay, net, lo, hi, label, rival, levels, tape, center, radius,
     for depth in range(min(17, len(levels)-1), 0, -1):
         groups = {}
         for j in unresolved:
-            node = leaves[j][0]
+            node = nodes[j]
             prefix = node >> max(0, node.bit_length()-1-depth)
             groups.setdefault(prefix, []).append(j)
         if len(groups) <= cap:

@@ -11,8 +11,8 @@
 Layer handlers share a fixed signature, so the policy travels in context
 variables that the BaB entry point sets from ``DualConfig``: ``fast_kernels``
 (one-call Conv2D backward, fused ReLU relaxation) and ``interval_conv``
-(Triton interval Conv2D in the forward pass, rounded outward so it contains the
-exact result). With every switch off each handler runs its reference
+(Triton interval Conv2D, ConvTranspose2D, and its direct FP64 adjoint,
+with outward enclosures). With every switch off each handler runs its reference
 implementation unchanged.
 """
 
@@ -112,6 +112,60 @@ def rigorous_interval_conv(
 def interval_conv_enabled(weight: torch.Tensor, args: ConvArgs) -> bool:
     """Whether to pack linear-track coefficients for the interval kernel."""
     return _conv_eligible(weight, args)
+
+
+def _transpose_stride(
+    x: torch.Tensor, weight: torch.Tensor, *, groups: int, stride=1, padding=0,
+    dilation=1, output_padding=0, other: torch.Tensor | None = None,
+) -> int | None:
+    """Full windows shared by the FP64 transposed image and its adjoint."""
+    others = (weight,) if other is None else (weight, other)
+    if not _conv_eligible(x, (stride, padding, dilation, groups), *others):
+        return None
+    if (x.dtype != torch.float64 or x.ndim != 4 or weight.ndim != 4 or type(groups) is not int
+            or min(*x.shape, *weight.shape) <= 0 or torch.version.hip is not None):
+        return None
+    for value in (stride, padding, dilation, output_padding):
+        if type(value) is not int and not (isinstance(value, (list, tuple)) and len(value) == 2
+                                           and all(type(i) is int for i in value)):
+            return None
+    sh, sw = pair_2d(stride)
+    if (sh != sw or (sh, *weight.shape[-2:]) not in ((2, 4, 4), (1, 3, 3))
+            or pair_2d(padding) != (0, 0) or pair_2d(output_padding) != (0, 0)
+            or pair_2d(dilation) != (1, 1)):
+        return None
+    return sh
+
+
+def interval_transpose_sums(
+    lo: torch.Tensor, hi: torch.Tensor, weight: torch.Tensor, *,
+    groups: int, stride=1, padding=0, dilation=1, output_padding=0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Dispatch plain, full-window FP64 transpose reductions under --interval-conv."""
+    sh = _transpose_stride(lo, weight, groups=groups, stride=stride, padding=padding,
+                           dilation=dilation, output_padding=output_padding, other=hi)
+    if sh is None or hi.shape != lo.shape or lo.size(1) != weight.size(0):
+        return None
+    from act.back_end.dual_tf.triton_transpose import transpose_sums
+
+    return transpose_sums(lo, hi, weight, sh)
+
+
+def interval_transpose_adjoint(
+    v: torch.Tensor, weight: torch.Tensor, *, groups: int, stride, padding, dilation,
+    output_padding, with_magnitude: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Gather W^T v and, for boxed dual propagation, |W|^T |v| in one pass."""
+    step = _transpose_stride(v, weight, groups=groups, stride=stride, padding=padding,
+                             dilation=dilation, output_padding=output_padding)
+    if step is None or v.size(1) != weight.size(1):
+        return None
+    k = weight.size(2)
+    if any(d < k or (d - k) % step for d in v.shape[-2:]):
+        return None
+    from act.back_end.dual_tf.triton_transpose import transpose_adjoint
+
+    return transpose_adjoint(v, weight, step, with_magnitude)
 
 
 def rounded_linear_conv_supported(

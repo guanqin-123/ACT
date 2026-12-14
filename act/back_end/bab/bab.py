@@ -106,6 +106,8 @@ from act.back_end.solver.solver_dual import (
 from act.back_end.verifier import (
     gather_input_spec_layers,
     get_assert_layer,
+    has_batchnorm_decomposition,
+    replay_batchnorm,
     find_entry_layer_id,
     seed_from_input_specs,
     setup_and_solve_batch,
@@ -116,6 +118,34 @@ from act.util.stats import VerifyStatus, VerifyResult
 log = logging.getLogger(__name__)
 
 _monotonic = time.monotonic
+
+
+def _queue_endpoint(x, target, direction):
+    """Convert a proof endpoint to queue precision without shrinking its box."""
+    if x.dtype == target.dtype:
+        return x.to(target)
+    y = x.to(target)
+    inward = y.double() > x if direction < 0 else y.double() < x
+    return torch.where(inward, torch.nextafter(y, torch.full_like(y, direction)), y)
+
+
+def _replayed_bounds(template, replay):
+    """Return preactivations, with the final assertion on actual logits."""
+    result = {}
+    for lid, shape in template.items():
+        if lid == replay.order[-1]:
+            parent, = replay.net.preds[lid]
+            box = replay.boxes[parent]
+            if replay.net.by_id[parent].kind == LayerKind.RELU:
+                box = Bounds(box.lb.relu(), box.ub.relu())
+        else:
+            box = replay.boxes[lid]
+        result[lid] = Bounds(_queue_endpoint(box.lb.reshape_as(shape.lb), shape.lb, -float("inf")),
+                             _queue_endpoint(box.ub.reshape_as(shape.ub), shape.ub, float("inf")))
+    if not torch.stack([(torch.isfinite(b.lb) & torch.isfinite(b.ub) & (b.lb <= b.ub)).all()
+                        for b in result.values()]).all():
+        raise ValueError("unrepresentable replayed endpoint")
+    return result
 
 
 def _build_bounding(
@@ -571,13 +601,6 @@ class BoundObserver(Protocol):
         """
 
 
-def _frontier_lower_bound(pool: Any) -> Optional[float]:
-    if hasattr(pool, "frontier_lower_bound"):
-        return pool.frontier_lower_bound()
-    frontier = pool.checkpoint()
-    return None if frontier is None else float(frontier.lower_bound.min())
-
-
 @_kernel_policy
 @_root_oom_guard
 @torch.no_grad()
@@ -639,9 +662,9 @@ def verify_bab_batched(
     config.validate()
     progress_emitter = BaBProgressEmitter(on_progress) if (on_progress is not None or _gui.enabled) else None
     budget_s = time_budget_s if time_budget_s is not None else 100.0
-    if not 0.0 <= budget_s <= 100.0:
+    if not math.isfinite(budget_s) or budget_s < 0:
         raise ValueError(
-            f"time_budget_s must be in [0, 100], got {budget_s}"
+            f"time_budget_s must be finite and non-negative, got {budget_s}"
         )
     presolve_budget_s = (
         config.presolve_time_fraction * budget_s
@@ -857,6 +880,68 @@ def verify_bab_batched(
             f"synthesize per-instance (B=1) models before BaB."
         )
 
+    batchnorm_screen = has_batchnorm_decomposition(net)
+    if (not batchnorm_screen and config.substitute and assert_layer.params["kind"] == OutKind.UNSAFE_LINEAR
+            and any(layer.kind == LayerKind.AVGPOOL2D for layer in net.layers)):
+        from act.back_end.bab.patch_replay import screen_spatial
+        try:
+            passed, stats = screen_spatial(net, root_bounds, _monotonic() + _remaining())
+        except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TimeoutError,
+                TypeError, ValueError) as exc:
+            return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+                "nodes": 1, "reason": "spatial_replay_unavailable", "detail": str(exc),
+            })
+        if passed and _remaining() > 0.:
+            return VerifyResult(VerifyStatus.CERTIFIED, metadata={
+                "nodes": 1, "resolved_by": "spatial_replay", **stats,
+            })
+        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+            "nodes": 1, "reason": "incomplete_spatial_replay", **stats,
+        })
+
+    replay_required = config.substitute and assert_layer.params["kind"] == OutKind.TOP1_ROBUST
+    if replay_required and any(layer.kind == LayerKind.SIGN for layer in net.layers):
+        # Sign relaxations are not ReLU proofs. A concrete violation is the
+        # only terminal result this path can return.
+        if config.recover_witness and _remaining() > 0.:
+            from act.back_end.bab.sign_witness import recover_signs
+            try:
+                witness = recover_signs(net, root_bounds, int(assert_layer.params["y_true"]),
+                                        _monotonic() + min(85., _remaining()))
+            except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+                    "nodes": 1, "reason": "sign_recovery_unavailable", "detail": str(exc),
+                })
+            if witness is not None and _remaining() > 0.:
+                return VerifyResult(VerifyStatus.FALSIFIED, counterexample=witness.detach().cpu(),
+                                    metadata={"nodes": 1, "resolved_by": "sign_pattern_lp"})
+        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+            "nodes": 1, "reason": "incomplete_sign_replay",
+        })
+    # Residual branches need the full DAG replay. Its forward and backward
+    # passes charge the original BatchNorm errors, including in prove_rows.
+    replay_bn_dag = (batchnorm_screen and replay_required
+                     and any(layer.kind == LayerKind.ADD for layer in net.layers))
+    if batchnorm_screen and not replay_bn_dag:
+        # The ordinary solver uses rounded affine constants regardless of
+        # substitution policy or assertion kind. Require a separate proof.
+        try:
+            passed, method, checked = replay_batchnorm(
+                net, root_bounds, _monotonic() + _remaining(),
+                refine_conv=not config.root_screen_only,
+            )
+            if passed and _remaining() > 0.:
+                return VerifyResult(VerifyStatus.CERTIFIED, metadata={
+                    "nodes": 1, "resolved_by": method,
+                    "spec_rows_total": len(checked),
+                    "spec_rows_kept": 0, **({"root_slack": checked.tolist()} if config.profile_search else {}),
+                })
+        except (AssertionError, AttributeError, IndexError, KeyError, OverflowError, RuntimeError,
+                TypeError, ValueError, TimeoutError) as exc:
+            return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+                "nodes": 1, "reason": "root_replay_unavailable", "detail": str(exc),
+            })
+
     if config.phase_lp and _remaining() > 0.:
         from act.back_end.solver.phase_lp import recover_root
         start_lp = _monotonic()
@@ -884,6 +969,16 @@ def verify_bab_batched(
                                 metadata={"nodes": 1, "iterations": 0, "resolved_by": method,
                                           **({"search_profile": profile} if config.profile_search else {})})
 
+    if batchnorm_screen and not replay_bn_dag:
+        # Descendant solves use fixed affine coefficients and cannot close
+        # the remaining rows of the original BatchNorm independently.
+        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+            "nodes": 1, "reason": "incomplete_batchnorm_replay",
+            # Both solver tiers use this same pre-solver certificate. A
+            # reduced screen or a witness attempt can still benefit from retry.
+            "tier_independent_replay": not (config.root_screen_only or config.phase_lp),
+            **({"root_slack": checked.tolist()} if config.profile_search else {}),
+        })
     root_batch = SubproblemBatch.from_bounds(root_bounds)
     if root_batch.batch_size == 1 and _neuron_branching_supported(config):
         # Neuron splits never change the input box: every row views this one.
@@ -941,10 +1036,10 @@ def verify_bab_batched(
         root_fwd if reuse_mode != "none" else None
     )
     relations: Optional[RelationTerm] = None
-    if climb is not None and config.climb_relations != "off":
+    if climb is not None and config.climb_relations != "off" and not replay_required:
         # Settled once on the final root bounds, before any row is bounded.
         assert node_root_fwd is not None
-        relations = climb.seed_relations(node_root_fwd, dual_config)
+        relations = climb.seed_relations(node_root_fwd, dual_config, deadline=run_started + presolve_budget_s)
     presolve: Optional[DualBatchResult] = None
     if (
         presolve_tier in ("dual", "dual_alpha", "dual_alpha_eta")
@@ -969,6 +1064,7 @@ def verify_bab_batched(
             )
         except TimeoutError:
             presolve = None
+    prepared = None
     root_reported = bound_observer is not None and presolve is not None
     if root_reported:
         assert bound_observer is not None and presolve is not None
@@ -981,6 +1077,31 @@ def verify_bab_batched(
                 presolve_slack, assert_layer.params["kind"],
                 torch.maximum(presolve.margins.abs(), presolve.thresholds.abs()),
             ).any(dim=0)
+            if replay_required:
+                # The presolver can screen a row before alpha optimization.
+                # Replay every original rival before any exit or compaction.
+                from act.back_end.bab.substitution import prepare_root
+                started = _monotonic()
+                try:
+                    if node_root_fwd is None:
+                        raise ValueError("missing unconditional root")
+                    prepared = prepare_root(net, node_root_fwd, presolve, started + _remaining())
+                    checked = prepared[2]
+                    if checked.shape != unproven.shape:
+                        raise ValueError("incomplete root replay")
+                    presolve_slack = checked.unsqueeze(0) - presolve.thresholds.double()
+                    reopened = unproven_spec_rows(
+                        presolve_slack, assert_layer.params["kind"],
+                        torch.maximum(checked.to(presolve.thresholds).abs(), presolve.thresholds.abs()),
+                    ).any(dim=0)
+                except (ValueError, TimeoutError, torch.OutOfMemoryError) as exc:
+                    return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+                        "nodes": 1, "reason": "root_replay_unavailable", "detail": str(exc),
+                    })
+                if config.profile_search:
+                    profile.update(root_replay_s=_monotonic() - started,
+                                   reopened_rows=torch.where(reopened & ~unproven)[0].tolist())
+                unproven = reopened
             total_rows = int(unproven.numel())
             if config.profile_search:
                 profile.update(root_elapsed_s=_elapsed(), root_open_rows=torch.where(unproven)[0].tolist(),
@@ -1054,7 +1175,7 @@ def verify_bab_batched(
                     column_cuts=config.column_cuts, row_climb=lift, shifted=config.shifted_cuts,
                     expand=config.expand_cuts, reuse=config.reuse_dual, replay=config.replay_prices,
                     bias_columns=config.bias_columns, full_columns=config.full_columns,
-                    lane_columns=config.lane_columns,
+                    lane_columns=config.lane_columns, prepared=prepared,
                 )
                 substitution_nodes = sum(r.get("nodes", 0) for r in reports)
                 profile["substitution"] = reports
@@ -1080,6 +1201,13 @@ def verify_bab_batched(
                         "iterations": 0, "resolved_by": "substitution",
                         **({"search_profile": profile} if config.profile_search else {}),
                     })
+            if replay_bn_dag:
+                # Ordinary descendants do not carry BatchNorm error budgets.
+                return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+                    "nodes": substitution_nodes, "reason": "incomplete_batchnorm_replay",
+                    "spec_rows_kept": int(keep.numel()),
+                    **({"search_profile": profile} if config.profile_search else {}),
+                })
             if int(keep.numel()) < total_rows:
                 spec_keep_rows = keep
                 root_batch.incremental_alpha = _alpha_tree_select_spec_rows(
@@ -1099,9 +1227,10 @@ def verify_bab_batched(
                 root_id = root_batch.node_id
                 root_batch = spec_row_lanes(root_batch, keep)
                 if root_batch.lower_bound is not None:
-                    root_batch.lower_bound = presolve_slack[0].index_select(
-                        0, keep.to(presolve_slack.device)
-                    ).to(root_batch.lower_bound)
+                    root_batch.lower_bound = _queue_endpoint(
+                        presolve_slack[0].index_select(0, keep.to(presolve_slack.device)),
+                        root_batch.lower_bound, -float("inf"),
+                    )
                 if root_id is not None:
                     root_batch.parent_id = root_id.expand(root_batch.batch_size).clone()
                     root_batch.node_id = torch.arange(
@@ -1109,8 +1238,20 @@ def verify_bab_batched(
                         device=root_batch.lb.device,
                     )
                     node_counter += root_batch.batch_size
+        if prepared is not None:
+            # Use the same unconditional endpoints for presplits, CLIMB
+            # and the subsequent queue, including any reopened rivals.
+            assert node_root_fwd is not None
+            try:
+                node_root_fwd = _replayed_bounds(node_root_fwd, prepared[1])
+            except (KeyError, ValueError, RuntimeError) as exc:
+                return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+                    "nodes": substitution_nodes, "reason": "root_replay_unavailable", "detail": str(exc),
+                })
+            if climb is not None and config.climb_relations != "off":
+                relations = climb.seed_relations(node_root_fwd, dual_config, deadline=run_started + presolve_budget_s)
         presplit_k = int(config.presplit_levels)
-        presolve_bounds = presolve.intermediate_bounds()
+        presolve_bounds = node_root_fwd if prepared is not None else presolve.intermediate_bounds()
         presolve_sensitivities = presolve.neuron_sensitivities()
         if (
             presplit_k > 0
@@ -1133,6 +1274,10 @@ def verify_bab_batched(
                 root_batch = presplit
                 node_counter += root_batch.batch_size
 
+    if replay_required and prepared is None:
+        return VerifyResult(VerifyStatus.UNKNOWN, metadata={
+            "nodes": substitution_nodes, "reason": "root_replay_unavailable",
+        })
     if config.root_screen_only:
         return VerifyResult(VerifyStatus.UNKNOWN, metadata={
             "nodes": substitution_nodes, "reason": "incomplete_root_screen",
@@ -1154,8 +1299,9 @@ def verify_bab_batched(
 
     # A completed root solve can replace a second solve after its optimization
     # window expires, but only while its spec axis and lane domain still match.
-    if spec_keep_rows is not None or bool((root_batch.depths > 0).any().item()):
+    if prepared is not None or spec_keep_rows is not None or bool((root_batch.depths > 0).any().item()):
         presolve = None
+    prepared = None
 
     if config.climb_tensor_frontier:
         assert node_root_fwd is not None and climb is not None and climb_pool is not None
@@ -1240,7 +1386,7 @@ def verify_bab_batched(
             if syncs is not None:
                 syncs.trace_row = row
         if bound_observer is not None:
-            frontier_lb = _frontier_lower_bound(pool)
+            frontier_lb = pool.frontier_lower_bound()
             if bounded:
                 # The wave's own bounds: rows reach here only after its solve committed.
                 assert original_batch is not None and dual_solve_result is not None
@@ -1554,17 +1700,12 @@ def verify_bab_batched(
             elif solver_tier in ("dual", "dual_alpha", "dual_alpha_eta"):
                 has_root = bool((batch.depths == 0).any().item())
                 optimize = solver_tier != "dual"
-                wave_config, fixed = config, None
-                if not has_root and policy.root and batch.split_signs and neuron_branching_supported:
-                    # At the narrow top of the tree, favour precision over
-                    # sharing. Weak early splits multiply the entire frontier.
-                    stage = "full" if config.child_policy == "adaptive" and k_actual < 16 else policy.stage
-                    if stage == "shared":
-                        fixed = policy.slopes(batch.spec_rows if batch.spec_rows is not None else spec_keep_rows,
-                                              k_actual)
-                    elif stage == "eta":
-                        wave_config = replace(config, eta_only_children=True,
-                                              child_n_iters=min(2, config.child_n_iters or dual_config.n_iters))
+                stage = policy.select(k_actual, has_root=has_root,
+                                      split=bool(batch.split_signs) and neuron_branching_supported)
+                wave_config, fixed = policy.bounds.settings(
+                    stage, config, dual_config,
+                    batch.spec_rows if batch.spec_rows is not None else spec_keep_rows, k_actual,
+                )
                 if has_root and presolve is not None and _root_time_cap() <= 0.0:
                     dual_solve_result = presolve
                 else:
@@ -2188,7 +2329,7 @@ def verify_bab_batched(
             wave_committed = True
             if config.profile_search and (iteration <= 5 or iteration % 25 == 0):
                 profile["history"].append(dict(wave=iteration, elapsed_s=_elapsed(), frontier=len(pool),
-                                               frontier_lb=_frontier_lower_bound(pool),
+                                               frontier_lb=pool.frontier_lower_bound(),
                                                wave_lb=float(node_lower_bound.min()), stage=stage))
             if isinstance(pool, MCTSBounding):
                 # Only a committed, concretely checked wave earns a visit/reward.
@@ -3039,8 +3180,8 @@ if __name__ == "__main__":
         finite_phase = {4: lp_box.lb.new_ones(1, 2, 1)}
         finite_refresh = refresh_bounds(finite_net, finite_bounds, finite_phase, linear=True)
         assert not finite_refresh.linear_refined  # A clamped row gains nothing from a query.
-        assert finite_refresh.bounds[4].ub.item() <= 10.0
-        assert finite_refresh.bounds[4].ub.item() >= 9.99
+        # The two unit balls each attain 5. Allow outward FP64 rounding only.
+        assert 10.0 <= finite_refresh.bounds[4].ub.item() <= 10.0 + 1e-10
         assert finite_net.input_geometry is not None
         assert torch.equal(finite_net.input_geometry.radii, saved_radii)
         trace: list[dict[str, int | float | None]] = []

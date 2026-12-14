@@ -306,13 +306,22 @@ def tf_scatter_nd(L: Layer, Bdata: Bounds, Bidx: Bounds, Bupdates: Bounds) -> Fa
     return Fact(Bout, C)
 
 def tf_concat(L: Layer, Bs: list[Bounds]) -> Fact:
-    """Concatenates tensors on dim=-1 (feature axis)."""
-    B=Bounds(torch.cat([b.lb for b in Bs], dim=-1), torch.cat([b.ub for b in Bs], dim=-1))
-    C=ConSet(); C.add_box(L.id,L.out_vars,B)
-    # Only axis 1 is flat append order in every operand layout.
-    if L.params.get("concat_dim") == 1 and len(L.in_vars) == len(L.out_vars):
+    """Concatenate complete feature blocks in operand order within each lane."""
+    axis = L.params.get("concat_dim", -1)
+    if axis == 1:
+        # TRANSPOSE may preserve a spatial layout. Appending the last spatial
+        # axis there would interleave blocks and disagree with the EQ below.
+        Bs = [Bounds(b.lb.flatten(1), b.ub.flatten(1)) for b in Bs]
+    elif axis != -1 or (L.kind == "CONCAT" and any(b.lb.ndim != 2 for b in Bs)):
+        raise ValueError(f"Concat layer {L.id} requires a lowered feature axis")
+    B = Bounds(torch.cat([b.lb for b in Bs], dim=-1), torch.cat([b.ub for b in Bs], dim=-1))
+    if B.lb[0].numel() != len(L.out_vars):
+        raise ValueError(f"Concat layer {L.id} has incompatible predecessor widths")
+    C = ConSet()
+    C.add_box(L.id, L.out_vars, B)
+    if axis == 1 and len(L.in_vars) == len(L.out_vars):
         C.replace(Con("EQ", tuple(L.out_vars + L.in_vars), {"tag": f"concat:{L.id}"}))
-    return Fact(B,C)
+    return Fact(B, C)
 
 def tf_constant(L: Layer, Bin: Bounds) -> Fact:
     # CONSTANT bounds come from L.params["value"], not from Bin. The graph

@@ -135,7 +135,7 @@ class _BoundTrace(list[dict[str, Json]]):
         self.worst: float | None = None
         self.proved_min: float | None = None
         self.global_lb: float | None = None
-        self._wave: dict[str, Json] = {}
+        self._pending: dict[str, Json] | None = None
 
     def root(self, lower_bounds: torch.Tensor) -> None:
         self.root_lb = float(lower_bounds.min())
@@ -144,39 +144,49 @@ class _BoundTrace(list[dict[str, Json]]):
         self, popped: torch.Tensor | None, evaluated: torch.Tensor | None, effective: torch.Tensor | None,
         proved: list[bool] | None, frontier_lower_bound: float | None,
     ) -> None:
-        popped_rows: list[float] = popped.tolist() if popped is not None else []
-        evaluated_rows: list[float] = evaluated.tolist() if evaluated is not None else []
-        effective_rows: list[float] = effective.tolist() if effective is not None else []
-        if evaluated_rows:
-            assert proved is not None and len(proved) == len(evaluated_rows) == len(effective_rows) \
-                == len(popped_rows), "missing wave bounds"
-            self.best = max(evaluated_rows) if self.best is None else max(self.best, *evaluated_rows)
-            self.worst = min(evaluated_rows) if self.worst is None else min(self.worst, *evaluated_rows)
-            proved_bounds = [bound for bound, done in zip(effective_rows, proved) if done]
-            if proved_bounds:
-                low = min(proved_bounds)
-                self.proved_min = low if self.proved_min is None else min(self.proved_min, low)
-        bounded = [value for value in (frontier_lower_bound, self.proved_min) if value is not None]
-        self.global_lb = min(bounded) if bounded else None
-        self._wave = {
+        if self._pending is not None:
+            raise ValueError("previous observer wave has no trace row")
+        popped_rows, evaluated_rows, effective_rows = (
+            t.tolist() if t is not None else [] for t in (popped, evaluated, effective)
+        )
+        if not len(popped_rows) == len(evaluated_rows) == len(effective_rows) == len(proved or []):
+            raise ValueError("incomplete wave bounds")
+        best = max(evaluated_rows, default=None)
+        worst = min(evaluated_rows, default=None)
+        if best is not None and worst is not None:
+            self.best = best if self.best is None else max(self.best, best)
+            self.worst = worst if self.worst is None else min(self.worst, worst)
+        for bound, done in zip(effective_rows, proved or [], strict=True):
+            if done:
+                self.proved_min = bound if self.proved_min is None else min(self.proved_min, bound)
+        self.global_lb = min((value for value in (frontier_lower_bound, self.proved_min)
+                              if value is not None), default=None)
+        self._pending = {
             "popped_lower_bounds": popped_rows,
             "evaluated_lower_bounds": evaluated_rows,
             "effective_lower_bounds": effective_rows,
-            "best_lower_bound": max(evaluated_rows, default=None),
-            "worst_lower_bound": min(evaluated_rows, default=None),
+            "best_lower_bound": best,
+            "worst_lower_bound": worst,
             "global_lower_bound": self.global_lb,
             "frontier_lower_bound": frontier_lower_bound,
         }
 
     def append(self, row: dict[str, Json]) -> None:
-        wave, self._wave = self._wave, {}
-        assert wave, "trace row without its BoundObserver bounds"
+        wave = self._pending
+        if wave is None:
+            # A trace may also be passed without a BoundObserver.
+            super().append(row)
+            return
         evaluated = wave["evaluated_lower_bounds"]
-        assert not evaluated or (isinstance(evaluated, list) and len(evaluated) == row["K"]), "missing wave bounds"
+        if not isinstance(evaluated, list) or (evaluated and len(evaluated) != row["K"]):
+            raise ValueError("wave bounds and trace lane count differ")
+        self._pending = None
         super().append({**row, **wave})
 
     def summary(self, result: VerifyResult) -> Json:
-        assert self.root_lb is not None, "missing root bound"
+        # Early exits before a dual solve have no lower bound to report.
+        if self._pending is not None:
+            raise ValueError("unpaired observer wave")
         root = self.root_lb
         return _hex_floats({
             "root_lower_bound": root,

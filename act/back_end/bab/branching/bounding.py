@@ -150,6 +150,12 @@ class BoundingStrategy(ABC):
         """Publish a fully allocated replacement without further tensor allocation."""
         ...
 
+    def frontier_lower_bound(self) -> float | None:
+        """Read scores in place. Some pool strategies do not maintain them."""
+        batch = self._resident_batch()
+        scores = None if batch is None else batch.lower_bound
+        return None if scores is None or not scores.numel() else float(scores.min())
+
     def resident_tensors(self) -> Iterator[torch.Tensor]:
         """Visit the pool's actual resident tensors, never ``view_all`` copies."""
         batch = self._resident_batch()

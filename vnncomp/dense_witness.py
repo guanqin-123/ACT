@@ -17,6 +17,7 @@ import torch
 
 from act.front_end.vnnlib_loader.dense_box import _ROW, _parse_dense
 from act.front_end.vnnlib_loader.vnnlib_parser import _extract_vnnlib_2_decl
+from vnncomp.onnx_replay import cpu_session
 
 _COMPARE = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 
@@ -83,16 +84,10 @@ def _read_box(spec):
 
 
 def _original(onnx, inputs, output):
-    import onnxruntime as ort
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = opts.inter_op_num_threads = 1
-    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    opts.log_severity_level = 3
-    session = ort.InferenceSession(str(onnx), sess_options=opts, providers=["CPUExecutionProvider"])
+    session = cpu_session(onnx)
     nodes = session.get_inputs()
     target, = session.get_outputs()
-    if session.get_providers() != ["CPUExecutionProvider"] or len(nodes) != len(inputs):
+    if len(nodes) != len(inputs):
         raise ValueError("expected CPU ONNX replay with one tensor per declared input")
     for node, (_, _, shape) in zip((*nodes, target), (*inputs, output), strict=True):
         dims = node.shape

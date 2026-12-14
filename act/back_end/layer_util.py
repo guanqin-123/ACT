@@ -108,6 +108,8 @@ class VarIds(Sequence[int]):
     def runs_of(ids: Sequence[int]) -> tuple[range, ...]:
         if isinstance(ids, VarIds):
             return ids.runs
+        if isinstance(ids, range) and ids.step == 1 and ids.start >= 0:
+            return (ids,) if ids else ()
         runs = []
         start = stop = None
         for v in ids:
@@ -121,6 +123,13 @@ class VarIds(Sequence[int]):
         if start is not None:
             runs.append(range(start, stop))
         return tuple(runs)
+
+    @classmethod
+    def join(cls, *parts: Sequence[int]) -> VariableIds:
+        """Keep operand order and multiplicity, compacting large ID sequences."""
+        if sum(map(len, parts)) < COMPACT_ID_THRESHOLD and not any(isinstance(p, cls) for p in parts):
+            return list(chain.from_iterable(parts))
+        return cls(tuple(run for part in parts for run in cls.runs_of(part)))
 
     def __len__(self) -> int:
         return sum(map(len, self.runs))
@@ -157,10 +166,10 @@ class VarIds(Sequence[int]):
         raise IndexError("variable index out of range")
 
     def __add__(self, other):
-        return VarIds(self.runs + self.runs_of(other))
+        return self.join(self, other)
 
     def __radd__(self, other):
-        return VarIds(self.runs_of(other) + self.runs)
+        return self.join(other, self)
 
     def __eq__(self, other):
         if isinstance(other, VarIds) and self.runs == other.runs:

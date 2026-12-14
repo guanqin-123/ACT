@@ -22,6 +22,7 @@
 import torch
 from typing import Tuple, Optional, Dict, Any, List
 from act.back_end.core import Bounds
+from act.back_end.interval_arithmetic import Ball, add_lower, guarded_coefficients, linear_lower, outward, reduction_error
 from act.back_end.layer_schema import step_function
 
 from .tf_forward import (
@@ -29,7 +30,6 @@ from .tf_forward import (
     _fwd_dense, _fwd_relu, _fwd_bias, _fwd_scale, _fwd_bn, _fwd_lrelu,
     _concretize, _box_dense, _box_bias, _box_scale, _box_bn, _box_relu,
     _box_lrelu, _intersect_boxes, _compose_forward, _box_result,
-    _match_lin_input_dim, _DENSE_LIN_BOUND_MAX_DIM,
 )
 from .kernels import relu_relax_backward
 from .tf_smooth import _dual_constant_box_backward
@@ -226,76 +226,53 @@ def forward_dense(
     parent_lin = parent_lins[0]
     parent_frame = parent_frames[0]
     prev_lb, prev_ub = parent_box.lb, parent_box.ub
-    if not L.params.get("token_wise", False):
-        new_lin = _fwd_dense(L, parent_lin)
-        int_lb, int_ub = _box_dense(L, prev_lb, prev_ub)
-    else:
-        weight = L.params["weight"].to(device=device, dtype=dtype)
-        out_features, in_features = weight.shape
-        if len(L.in_vars) % in_features:
-            raise ValueError(
-                f"token-wise DENSE {L.id}: {len(L.in_vars)} inputs are not divisible "
-                f"by in_features={in_features}"
-            )
-        tokens = len(L.in_vars) // in_features
-        matched = _match_lin_input_dim(parent_lin, tokens * in_features)
-        batch = matched.b_lb.shape[0]
-        bias = L.params.get("bias")
-        bias_vec = weight.new_zeros(tokens * out_features)
-        if bias is not None:
-            bias_vec = bias.to(device=device, dtype=dtype).flatten().repeat(tokens)
-
-        lower = prev_lb.reshape(prev_lb.shape[0], tokens, in_features)
-        upper = prev_ub.reshape(prev_ub.shape[0], tokens, in_features)
-        midpoint = ((lower + upper) * 0.5) @ weight.T
-        midpoint = midpoint + bias_vec.reshape(tokens, out_features)
-        spread = ((upper - lower) * 0.5) @ weight.abs().T
-        int_lb = (midpoint - spread).reshape(prev_lb.shape[0], -1)
-        int_ub = (midpoint + spread).reshape(prev_ub.shape[0], -1)
-
-        # Apply the existing lazy-identity limit before materializing token blocks.
-        if matched.A_lb is None and tokens * in_features > _DENSE_LIN_BOUND_MAX_DIM:
-            new_lin = None
-        else:
-            b_centre = ((matched.b_lb + matched.b_ub) * 0.5).reshape(
-                batch, tokens, in_features
-            )
-            b_radius = ((matched.b_ub - matched.b_lb) * 0.5).reshape(
-                batch, tokens, in_features
-            )
-            b_mid = (b_centre @ weight.T).reshape(batch, -1) + bias_vec
-            b_spread = (b_radius @ weight.abs().T).reshape(batch, -1)
-            if matched.A_lb is None and matched.A_ub is None:
-                expanded = torch.block_diag(*([weight] * tokens))
-                a_lower = expanded.unsqueeze(0).expand(batch, -1, -1).contiguous()
-                a_upper = a_lower.clone()
-            else:
-                assert matched.A_lb is not None and matched.A_ub is not None
-                symbols = matched.A_lb.shape[-1]
-                a_centre = ((matched.A_lb + matched.A_ub) * 0.5).reshape(
-                    batch, tokens, in_features, symbols
-                )
-                a_radius = ((matched.A_ub - matched.A_lb) * 0.5).reshape(
-                    batch, tokens, in_features, symbols
-                )
-                a_mid = torch.einsum("oi,btis->btos", weight, a_centre).reshape(
-                    batch, tokens * out_features, symbols
-                )
-                a_spread = torch.einsum(
-                    "oi,btis->btos", weight.abs(), a_radius
-                ).reshape(batch, tokens * out_features, symbols)
-                a_lower, a_upper = a_mid - a_spread, a_mid + a_spread
-            new_lin = LinearBound(
-                A_lb=a_lower, b_lb=b_mid - b_spread,
-                A_ub=a_upper, b_ub=b_mid + b_spread,
-            )
+    int_lb, int_ub = _box_dense(L, prev_lb, prev_ub)
+    new_lin = _fwd_dense(L, parent_lin, parent_frame)
     return _compose_forward(
         new_lin, int_lb, int_ub, parent_frame, None, post_activation, device, dtype)
 
 
+def _guarded_dense_backward(layer, nu: torch.Tensor, parent: Bounds, M: int):
+    """Bound the deviation of the stored adjoint from the real matrix product.
+
+    The solver pays that deviation over the actual input box. Standalone
+    affine replay requests the raw coefficients and owns its own error budget.
+    """
+    weight, bias = layer.params["weight"], layer.params.get("bias")
+    n_out, n_in = weight.shape
+    tokens = len(layer.in_vars) // n_in if layer.params.get("token_wise", False) else 1
+    if (nu.flatten(1).shape[1] != tokens * n_out or parent.lb.flatten(1).shape[1] != tokens * n_in
+            or len(nu) % M or len(parent.lb) not in (1, len(nu) // M)):
+        raise ValueError(f"DENSE {layer.id} objective and input lanes must align")
+    x = nu.reshape(-1, n_out).double()
+    left, right = (t.reshape(len(t), 1, tokens, n_in) for t in (parent.lb, parent.ub))
+    # Bound transient copies of large weight matrices and reductions.
+    width = max(1, 2**22 // max(n_out, len(x)))
+    parts = []
+    correction = x.new_zeros(len(nu))
+    for start in range(0, n_in, width):
+        columns = slice(start, start + width)
+        w = weight[:, columns].to(x)
+        image = x @ w
+        error = reduction_error(x.abs() @ w.abs(), n_out)
+        coeff = Ball(image, error).reshape(len(nu) // M, M, tokens, -1)
+        rounded, guard = guarded_coefficients(coeff, left[..., columns], right[..., columns], nu.dtype)
+        parts.append(rounded)
+        correction = add_lower(correction, -Ball(guard).sum(-1).hi.flatten())
+    if bias is not None:
+        offsets = bias.to(x).reshape(1, 1, n_out)
+        constant = linear_lower(x.reshape(len(nu), tokens, n_out), offsets, offsets)
+        correction = add_lower(correction, Ball(constant).sum(-1).lo)
+    lower = outward(correction, nu.dtype, up=False)
+    lower = torch.where((nu.flatten(1) == 0).all(-1), 0., lower)
+    return [torch.cat(parts, -1).reshape(len(nu), -1)], -lower
+
+
 def backward_dense(L: Any, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
-                   preds: List[int], M: int = 1, alpha=None
+                   preds: List[int], M: int = 1, alpha=None, *, guarded: bool = False,
                    ) -> Tuple[List[torch.Tensor], torch.Tensor]:
+    if guarded:
+        return _guarded_dense_backward(L, nu, bounds_dict[preds[0]], M)
     if not L.params.get("token_wise", False):
         nu_out, contrib = dual_dense_backward(nu, L.params["weight"], L.params.get("bias"))
     else:

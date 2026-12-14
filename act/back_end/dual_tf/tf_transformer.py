@@ -16,7 +16,7 @@
 #   SOFTMAX and LAYERNORM are single-input but vector-coupled: their backward
 #   kernels re-derive sound per-output linear planes locally from the layer's
 #   input box and route the dual variable through the transpose of those planes
-#   (softmax = exp / row-sum reciprocal; layernorm = mean-subtract / variance /
+#   (softmax = enclosed Jacobian; layernorm = mean-subtract / variance /
 #   rsqrt / scale-shift). All three use a fixed slope (no per-neuron alpha is
 #   allocated for them yet) and feed the general dual backward solver.
 #
@@ -38,6 +38,7 @@ from typing import Callable
 import torch
 
 from act.back_end.core import Bounds, Layer
+from act.back_end.interval_arithmetic import Ball, guarded_coefficients, linear_lower, outward, where
 from act.back_end.interval_tf.tf_transformer import softmax_rowsize, _layernorm_box, _gelu_box
 from act.back_end.utils import four_corner_envelope
 from act.back_end.interval_tf.tf_attention import (
@@ -686,31 +687,55 @@ def _local_vector_planes(
 
 
 def _softmax_interval_box(l: torch.Tensor, u: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stable exact coordinate extrema, using softmax's signed monotonicity."""
-    diagonal = torch.eye(l.shape[-1], dtype=torch.bool, device=l.device)
-    lower_differences = (u.unsqueeze(-2) - l.unsqueeze(-1)).masked_fill(diagonal, 0.)
-    upper_differences = (l.unsqueeze(-2) - u.unsqueeze(-1)).masked_fill(diagonal, 0.)
-    point = (l == u).all(-1, keepdim=True)
-    value = l.softmax(-1)
-    return (
-        torch.where(point, value, torch.exp(-torch.logsumexp(lower_differences, dim=-1))),
-        torch.where(point, value, torch.exp(-torch.logsumexp(upper_differences, dim=-1))),
-    )
+    """Bound each probability at its monotone extrema, shifted as a row.
+
+    A single *constant* is subtracted from both ends before exponentiation.
+    Enclose subtraction, Taylor exponentials, the denominator and division
+    in binary64. A row outside the Taylor range or with an unresolved
+    denominator falls back to the probability box in both passes.
+    """
+    shift = u.double().amax(-1, keepdim=True)
+    lo, hi = Ball(l.double()) - shift, Ball(u.double()) - shift
+    valid = ((l <= u) & (lo.abs().hi <= 127) & (hi.abs().hi <= 127)).all(-1, keepdim=True)
+    lower = where(valid, lo, 0.).exp()
+    upper = where(valid, hi, 0.).exp()
+    # For coordinate i take its lower exponential and all other upper
+    # exponentials (vice versa for the maximum).
+    den_lo = lower + (upper.sum(-1, True) - upper)
+    den_hi = upper + (lower.sum(-1, True) - lower)
+    valid = valid & ((den_lo.lo > 0) & (den_hi.lo > 0)).all(-1, keepdim=True)
+    lb = (lower / where(valid, den_lo, 1.)).lo
+    ub = (upper / where(valid, den_hi, 1.)).hi
+    valid = valid & (lb.isfinite() & ub.isfinite() & (lb <= ub)).all(-1, keepdim=True)
+    return (outward(torch.where(valid, lb.clamp_min(0), 0.), l.dtype, up=False),
+            outward(torch.where(valid, ub.clamp_max(1), 1.), u.dtype, up=True))
 
 
-def _softmax_local_planes(l: torch.Tensor, u: torch.Tensor) -> _LocalPlanes:
-    """Replace nonfinite exponential/reciprocal planes by valid box planes."""
-    a_lo, c_lo, a_hi, c_hi = _local_vector_planes(l, u, lambda bound: bound.softmax())
-    point = (l == u).all(-1, keepdim=True)
-    bad_lo = point | ~(torch.isfinite(a_lo).all(-1) & torch.isfinite(c_lo))
-    bad_hi = point | ~(torch.isfinite(a_hi).all(-1) & torch.isfinite(c_hi))
-    if bool(bad_lo.any()) or bool(bad_hi.any()):
-        lower, upper = _softmax_interval_box(l, u)
-        a_lo = torch.where(bad_lo.unsqueeze(-1), torch.zeros_like(a_lo), a_lo)
-        c_lo = torch.where(bad_lo, lower, c_lo)
-        a_hi = torch.where(bad_hi.unsqueeze(-1), torch.zeros_like(a_hi), a_hi)
-        c_hi = torch.where(bad_hi, upper, c_hi)
-    return a_lo, c_lo, a_hi, c_hi
+def _softmax_local_planes(l: torch.Tensor, u: torch.Tensor, box=None) -> _LocalPlanes:
+    """Mean-value planes with the interval Jacobian p_i (delta_ij - p_j).
+
+    The segment from the centre to any logit vector lies in the row box.
+    Enclose each partial derivative on that segment and use its midpoint
+    as the slope. The residual derivative times the coordinate radius
+    pays for the linearization and coefficient cast. Rebase the intercept
+    at the *original*, unshifted centre.
+    """
+    lower, upper = _softmax_interval_box(l, u) if box is None else box
+    valid = ~((lower == 0) & (upper == 1)).all(-1, keepdim=True)
+    center = (.5 * l.double() + .5 * u.double()).clamp(min=l.double(), max=u.double())
+    center = torch.where(valid, center, 0.)
+    p0 = Ball.endpoints(*_softmax_interval_box(center, center))
+    prob = Ball.endpoints(lower.double(), upper.double())
+    eye = torch.eye(l.size(1), device=l.device, dtype=torch.float64)
+    jac = prob[:, :, None] * (Ball(eye) - prob[:, None, :])
+    left, right = (Ball(l.double()) - center).lo, (Ball(u.double()) - center).hi
+    slope, guard = guarded_coefficients(jac, left[:, None], right[:, None], l.dtype)
+    offset = p0 - (Ball(slope.double()) * center[:, None]).sum(-1)
+    b_lo = outward((offset - guard).lo, l.dtype, up=False)
+    b_hi = outward((offset + guard).hi, l.dtype, up=True)
+    valid = valid & (b_lo.isfinite() & b_hi.isfinite() & (b_lo <= b_hi)).all(-1, keepdim=True)
+    slope = torch.where(valid.unsqueeze(-1), slope, 0.)
+    return slope, torch.where(valid, b_lo, lower), slope, torch.where(valid, b_hi, upper)
 
 
 def _dual_vector_backward(
@@ -803,69 +828,63 @@ def _large_softmax(x: torch.Tensor, row: int) -> bool:
 
 def forward_softmax(L, parent_boxes, parent_lins, parent_frames, preds,
                     post_activation, device, dtype):
-    """Dual forward box for row-wise softmax via the local relaxation envelope.
+    """The probability box is independent of any affine plane arithmetic."""
+    from .tf_forward import _box_result
 
-    The output box is the concretization of the same per-output planes used by
-    :func:`backward_softmax`, intersected with the exact ``[0, 1]`` simplex range
-    of softmax, so the forward and backward relaxations stay consistent. The
-    pre-activation box is stored for the backward pass when bounds are kept
-    pre-activation.
-    """
-    from .tf_forward import _box_result, _intersect_boxes
-
-    parent_box = parent_boxes[0]
-    pre_lb, pre_ub = parent_box.lb, parent_box.ub
-    row = softmax_rowsize(L, parent_box)
+    parent = parent_boxes[0]
+    row = softmax_rowsize(L, parent)
     if row is None:
         raise NotImplementedError("Dual SOFTMAX requires contiguous rows")
-    if _large_softmax(pre_lb, row) or row == 1:
-        # Every probability lies in [0, 1]. A singleton row is exactly 1.
-        # Reset the symbolic coordinates and preserve the preactivation
-        # contract expected by backward_softmax.
-        lo = torch.ones_like(pre_lb) if row == 1 else torch.zeros_like(pre_lb)
-        _, out, lin, frame = _box_result(lo, torch.ones_like(pre_ub), device, dtype)
-        return out if post_activation else parent_box, out, lin, frame
-    planes, l_g, u_g = _vector_local_planes(pre_lb, pre_ub, row, _softmax_local_planes)
-    out_lb, out_ub = _vector_planes_box(planes, l_g, u_g, pre_lb.shape[0])
-    out_lb = out_lb.clamp(0.0, 1.0)
-    out_ub = out_ub.clamp(0.0, 1.0)
-    box_lb, box_ub = _softmax_interval_box(l_g, u_g)
-    out_lb, out_ub = _intersect_boxes(
-        out_lb, out_ub, box_lb.reshape_as(out_lb), box_ub.reshape_as(out_ub))
-    return _finish_vector_forward(
-        parent_box, parent_lins[0], parent_frames[0], row, planes,
-        out_lb, out_ub, post_activation, device, dtype,
-    )
+    if _large_softmax(parent.lb, row) or row == 1:
+        lo = torch.ones_like(parent.lb) if row == 1 else torch.zeros_like(parent.lb)
+        hi = torch.ones_like(parent.ub)
+    else:
+        lo, hi = _softmax_interval_box(parent.lb.reshape(-1, row), parent.ub.reshape(-1, row))
+        lo, hi = lo.reshape_as(parent.lb), hi.reshape_as(parent.ub)
+    _, out, lin, frame = _box_result(lo, hi, device, dtype)
+    return out if post_activation else parent, out, lin, frame
 
 
 def backward_softmax(L, nu, bounds_dict, preds, M: int = 1, alpha=None):
-    """Softmax dual backward as the transpose of the exp / row-sum decomposition.
-
-    Single-input, vector-coupled: the local input box yields sound per-output
-    planes of softmax (``exp`` then divide by the row sum), through which the
-    dual variable is routed by sign. ``alpha`` is accepted for registry-contract
-    parity but unused -- softmax uses the fixed-slope relaxation for now.
-    """
+    """Use the strongest verified local bound among plane, box and simplex."""
     bounds = bounds_dict.get(L.id)
-    if bounds is None:
-        raise ValueError(f"backward_softmax: layer {L.id} missing bounds in bounds_dict")
-    if len(preds) != 1:
-        raise ValueError(f"SOFTMAX expects 1 predecessor, got {len(preds)}")
+    if bounds is None or len(preds) != 1:
+        raise ValueError(f"SOFTMAX {L.id} requires preactivation bounds and one predecessor")
     row = softmax_rowsize(L, bounds)
     if row is None:
         raise NotImplementedError("Dual SOFTMAX requires contiguous rows")
     if (M < 1 or len(nu) % M or len(bounds.lb) not in (1, len(nu) // M)
+            or bounds.lb.shape != bounds.ub.shape
             or nu.flatten(1).shape[1] != bounds.lb.flatten(1).shape[1]):
         raise ValueError("SOFTMAX objective and preactivation lanes must align")
+    v = nu.reshape(len(nu), -1, row)
+    simplex = outward(Ball(v.amin(-1).double()).sum(-1).lo, nu.dtype, up=False)
     if _large_softmax(nu, row) or row == 1:
-        # Each row is a probability simplex. Its dot product with the
-        # objective is a convex combination bounded below by the smallest
-        # coefficient, independently for every row and every objective.
-        v = nu.reshape(len(nu), -1, row)
-        return [torch.zeros_like(nu.flatten(1))], v.amin(-1).sum(-1)
-    nu_in, contrib = _dual_vector_backward(
-        nu, bounds.lb, bounds.ub, row, _softmax_local_planes, M)
-    return [nu_in], contrib
+        return [torch.zeros_like(nu.flatten(1))], simplex
+
+    # A single preactivation row may be shared by all B lanes. Expand
+    # before folding the contiguous feature groups into the batch.
+    B, groups = len(nu) // M, v.shape[1]
+    l, u = (t.flatten(1).expand(B, -1).reshape(-1, row) for t in (bounds.lb, bounds.ub))
+    lower, upper = _softmax_interval_box(l, u)
+    slope, b_lo, _, b_hi = _softmax_local_planes(l, u, (lower, upper))
+    rows = v.reshape(B, M, -1)
+
+    def box_min(lo, hi):
+        return linear_lower(rows, lo.reshape(B, 1, -1), hi.reshape(B, 1, -1)).flatten()
+
+    constant = torch.maximum(simplex, box_min(lower, upper))
+    # [B, groups, M, row] @ [B, groups, row, row]
+    weights = v.reshape(B, M, groups, row).transpose(1, 2)
+    affine = (Ball(weights.double()) @ Ball(slope.double().reshape(B, groups, row, row)))
+    affine = affine.transpose(1, 2).reshape(B, M, -1)
+    lo, hi = l.reshape(B, 1, -1), u.reshape(B, 1, -1)
+    coeff, guard = guarded_coefficients(affine, lo, hi, nu.dtype)
+    term = outward((Ball(box_min(b_lo, b_hi).double()) - guard.flatten()).lo, nu.dtype, up=False)
+    # The comparison only chooses between independently valid relaxations.
+    plane = linear_lower(coeff, lo, hi).flatten() + term
+    use = plane.isfinite() & (plane >= constant)
+    return [torch.where(use[:, None], coeff.flatten(0, 1), 0.)], torch.where(use, term, constant)
 
 
 def forward_layernorm(L, parent_boxes, parent_lins, parent_frames, preds,

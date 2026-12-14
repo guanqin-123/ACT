@@ -13,9 +13,10 @@ from math import isfinite, prod
 
 import torch
 
+from act.back_end.bab.root_replay import ReplayedRoot, double_root, replay_shapes
+from act.back_end.replay_arithmetic import residual_upper
 from act.back_end.core import Bounds, Net, get_topo_order
 from act.back_end.layer_schema import LayerKind
-from act.back_end.solver.solver_dual import DualSolver
 from act.front_end.specs import InKind
 
 
@@ -38,9 +39,13 @@ class AffineBasis:
     hi: torch.Tensor
     input_dim: int
     roundoff: torch.Tensor | None = None
+    # The full residual coordinate order is invariant under ranking and
+    # shortlisting. Rows store layer and flat neuron IDs respectively.
+    residual_ids: torch.Tensor | None = None
 
 
-_AFFINE = {LayerKind.CONV2D, LayerKind.DENSE, LayerKind.ADD, LayerKind.FLATTEN}
+_AFFINE = {LayerKind.CONV2D, LayerKind.CONVTRANSPOSE2D, LayerKind.DENSE, LayerKind.ADD,
+           LayerKind.FLATTEN, LayerKind.RESHAPE, LayerKind.SCALE, LayerKind.BIAS}
 
 
 def _valid_root(net, order, bounds, objective, alpha) -> bool:
@@ -69,7 +74,12 @@ def _valid_root(net, order, bounds, objective, alpha) -> bool:
                 return False
         elif len(preds) != 1:
             return False
-        if layer.kind == LayerKind.CONV2D:
+        if layer.kind in (LayerKind.RESHAPE, LayerKind.CONVTRANSPOSE2D):
+            try:
+                replay_shapes(layer, width[preds[0]])
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                return False
+        elif layer.kind == LayerKind.CONV2D:
             # The convolution handler can pad or truncate to its recorded shape.
             for key, n in (("input_shape", width[preds[0]]), ("output_shape", width[lid])):
                 shape = layer.params[key]
@@ -90,8 +100,7 @@ def _valid_root(net, order, bounds, objective, alpha) -> bool:
             return False
         checks.append(((a >= 0) & (a <= 1)).all())
 
-    # Reject child input boxes. The caller must supply unconditional bounds
-    # for the hidden layers, whose provenance cannot be inferred from tensors.
+    # Only this input box may define the domain of an unconditional proof.
     from act.back_end.verifier import seed_from_input_specs
     root = seed_from_input_specs([spec])
     for key in ("lb", "ub"):
@@ -105,7 +114,7 @@ def _valid_root(net, order, bounds, objective, alpha) -> bool:
 
 @torch.no_grad()
 def build_basis(
-    net: Net, bounds: dict[int, Bounds], objective: torch.Tensor,
+    net: Net, bounds: dict[int, Bounds] | ReplayedRoot, objective: torch.Tensor,
     alpha: dict[int, torch.Tensor] | None = None, limit: int = 64,
     *, negative_weight: float = 1.,
 ) -> AffineBasis | None:
@@ -114,7 +123,7 @@ def build_basis(
     The first backward pass picks slopes using the objective's coefficients.
     A second pass propagates at most limit preactivation rows together, keeping
     the same slopes regardless of the signs in those rows. The identities hold
-    algebraically and are evaluated in the network's floating-point precision.
+    algebraically. Raw bounds always trigger an independent FP64 replay.
     Weighting only changes which rows receive a preactivation equality.
     All residual coordinates remain in the box and in the objective.
     """
@@ -125,9 +134,19 @@ def build_basis(
         order = get_topo_order(net)
         if alpha is None:
             alpha = {}
-        if not _valid_root(net, order, bounds, objective, alpha):
+        if isinstance(bounds, ReplayedRoot):
+            if bounds.net is not net:
+                return None
+            root = bounds
+        else:
+            if not _valid_root(net, order, bounds, objective, alpha):
+                return None
+            net, root = double_root(net, bounds)
+            objective = objective.double()
+            alpha = {lid: a.double() for lid, a in alpha.items()}
+        if not _valid_root(net, order, root.boxes, objective, alpha):
             return None
-        return _build(net, order, bounds, objective, alpha, limit, negative_weight)
+        return _build(net, order, root, objective, alpha, limit, negative_weight)
     except torch.OutOfMemoryError:
         raise
     except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
@@ -135,9 +154,8 @@ def build_basis(
         return None
 
 
-def _build(net, order, bounds, objective, alpha, limit, negative_weight) -> AffineBasis | None:
-    solver = DualSolver()
-    registry = solver.tf._BACKWARD_REGISTRY
+def _build(net, order, root, objective, alpha, limit, negative_weight) -> AffineBasis | None:
+    bounds = root.boxes
     input_id, output_id = order[1], net.preds[order[-1]][0]
     box = bounds[input_id]
     n = box.lb.numel()
@@ -154,7 +172,10 @@ def _build(net, order, bounds, objective, alpha, limit, negative_weight) -> Affi
     coeff = objective.new_zeros(1 + k, n + count)
     bias = objective.new_zeros(1 + k)
     lo, hi, slope = (objective.new_empty(count) for _ in range(3))
+    residual_ids = torch.empty((2, count), dtype=torch.long, device=objective.device)
     for lid, (ids, span) in unstable.items():
+        residual_ids[0, span] = lid
+        residual_ids[1, span] = ids
         lo[span] = bounds[lid].lb.flatten()[ids]
         hi[span] = bounds[lid].ub.flatten()[ids]
     width = hi - lo
@@ -163,35 +184,6 @@ def _build(net, order, bounds, objective, alpha, limit, negative_weight) -> Affi
     # Track unsigned magnitudes before cancellation (including biases and
     # residual joins). These are separate from the heuristic split scores.
     roundoff = objective.new_zeros(1 + k)
-    sizes = {lid: torch.maximum(b.lb.abs(), b.ub.abs()).flatten() for lid, b in bounds.items()}
-
-    def account(layer, preds, nu, budget):
-        if layer.kind == LayerKind.DENSE:
-            weight = layer.params["weight"].abs()
-            size = weight @ sizes[preds[0]]
-        elif layer.kind == LayerKind.CONV2D:
-            params = layer.params
-            size = torch.nn.functional.conv2d(
-                sizes[preds[0]].reshape(1, *params["input_shape"][-3:]),
-                params["weight"].abs(), stride=params["stride"], padding=params["padding"],
-                dilation=params.get("dilation", 1), groups=params.get("groups", 1),
-            ).flatten()
-        elif layer.kind == LayerKind.ADD:
-            size = sum(sizes[p] for p in preds)
-        else:
-            size = sizes[layer.id]
-        bias = layer.params.get("bias")
-        if bias is not None:
-            addend = bias.abs().flatten()
-            if layer.kind == LayerKind.CONV2D:
-                addend = addend.repeat_interleave(size.numel() // addend.numel())
-            size = size + addend
-        # Allow for dot products, accumulation into predecessor rows and
-        # absolute scales computed in floating point. Unsupported shapes fall
-        # back to the original search.
-        factor = 8 * torch.finfo(nu.dtype).eps * (nu.shape[1] + 2)
-        budget.add_(nu.abs() @ size, alpha=factor)
-
 
     def backward(rows, shifts, selected=None):
         residuals = rows[:, n:]
@@ -203,7 +195,7 @@ def _build(net, order, bounds, objective, alpha, limit, negative_weight) -> Affi
             nu = pending.pop(lid, None)
             layer, preds = net.by_id[lid], net.preds[lid]
             if nu is not None:
-                account(layer, preds, nu, budget)
+                root.account(lid, nu, budget)
             if nu is None and selected is None:
                 raise ValueError("disconnected objective graph")
             if layer.kind == LayerKind.RELU:
@@ -231,11 +223,7 @@ def _build(net, order, bounds, objective, alpha, limit, negative_weight) -> Affi
                     pre[inject, ids[selected[inject] - span.start]] += 1
                 routes = [pre]
             elif nu is not None:
-                routes, contribution = registry[layer.kind](layer, nu, bounds, preds, len(rows))
-                if contribution.shape != shifts.shape:
-                    raise ValueError("invalid affine bias")
-                if layer.kind in solver._AFFINE_CONTRIB_KINDS:
-                    contribution = -contribution
+                routes, contribution = root.affine_backward(layer, nu, preds)
                 shifts.add_(contribution)
             else:
                 continue
@@ -257,11 +245,11 @@ def _build(net, order, bounds, objective, alpha, limit, negative_weight) -> Affi
     selected = scores.argsort(descending=True, stable=True)[:k]
     if k:
         backward(coeff[1:], bias[1:], selected)
-    upper = torch.maximum((1 - slope) * hi, -slope * lo)
+    upper = residual_upper(lo, hi, slope)
     if not torch.stack([v.isfinite().all() for v in (coeff, bias, width, scores, upper, roundoff)]).all():
         return None
     return AffineBasis(
         coeff, bias, torch.cat((box.lb.flatten(), torch.zeros_like(upper))),
         torch.cat((box.ub.flatten(), upper)), n + selected,
-        slope[selected], lo[selected], hi[selected], n, roundoff,
+        slope[selected], lo[selected], hi[selected], n, roundoff, residual_ids,
     )

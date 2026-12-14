@@ -1,107 +1,22 @@
 """Root-row BaB on a compact affine basis for a single ReLU network.
 
-For a prefix of selected neurons, let v be the input and unselected
-residuals, and r be the selected residuals. The shared affine rows give
-
-    f = b + d v + h r,       z = c + A v + R r.
-
-In a child, r_i = (phase_i - slope_i) z_i with z_i between 0 and
-the active upper (inactive lower) endpoint. Add q (c + A v + R r - z)
-to f. For ANY q this is zero on actual network evaluations. Minimizing
-over the independent v and z boxes gives a lower bound. In particular
-h + q R must include dependencies between splits in different layers.
+Prefix evaluates a fixed set of sign decisions. Search owns the order
+of those decisions and the coverage of the resulting partition.
 
 The step rule chooses candidate multipliers only. A missed deadline,
 an unresolved leaf or a resource cap always returns the complete row to ACT.
 """
 from __future__ import annotations
 
-from copy import copy
-from dataclasses import dataclass
 from time import monotonic
 
 import torch
 
-from act.back_end.bab.affine_basis import AffineBasis, build_basis
-from act.back_end.core import Bounds
+from act.back_end.bab.affine_basis import AffineBasis, _valid_root, build_basis
+from act.back_end.bab.affine_prefix import Prefix  # Also exported for existing substitution callers.
+from act.back_end.bab.group_rank import permute
+from act.back_end.bab.root_replay import double_root as _double_root
 from act.back_end.solver.solver_dual import certification_tolerance
-
-
-@dataclass
-class Prefix:
-    bias: torch.Tensor
-    matrix: torch.Tensor
-    selected: torch.Tensor
-    slope: torch.Tensor
-    lo: torch.Tensor
-    hi: torch.Tensor
-    roundoff: torch.Tensor
-
-    @classmethod
-    def make(cls, basis: AffineBasis, depth: int):
-        sel = basis.columns[:depth]
-        free = torch.ones_like(basis.lower, dtype=torch.bool)
-        free[sel] = False
-        coeff = basis.coeff[:depth+1, free]
-        lower, upper = basis.lower[free], basis.upper[free]
-        center = (lower + upper) * .5
-        radius = torch.maximum(center - lower, upper - center)
-        # Size of each *uncentered* row. A guard on the final small
-        # margin alone cannot protect cancellation during centering.
-        scale = basis.coeff[:depth+1].abs() @ torch.maximum(basis.lower.abs(), basis.upper.abs())
-        scale += basis.bias[:depth+1].abs()
-        scale[1:] += torch.maximum(basis.hi[:depth], -basis.lo[:depth])
-        allowance = scale * (8 * torch.finfo(coeff.dtype).eps * (len(free) + depth + 4))
-        if basis.roundoff is not None:
-            allowance += basis.roundoff[:depth+1]
-        return cls(basis.bias[:depth+1] + coeff @ center, coeff * radius,
-                   basis.coeff[:depth+1, sel], basis.slope[:depth], basis.lo[:depth], basis.hi[:depth], allowance)
-
-    def bound(self, phases, q):
-        """Re-evaluate every trial from its actual multipliers."""
-        weights = self.selected[0] + q @ self.selected[1:]
-        a = phases.to(q.dtype) - self.slope
-        end = torch.where(phases, self.hi, self.lo)
-        reduced = self.matrix[0] + q @ self.matrix[1:]
-        cost = ((a * weights - q) * end).clamp_max(0).sum(1)
-        value = self.bias[0] + (q * self.bias[1:]).sum(1) + cost - reduced.abs().sum(1)
-        return value - (self.roundoff[0] + q.abs() @ self.roundoff[1:]), reduced
-
-    def trial(self, phases, warm, iterations, *, certificate=False, step_scale=.45):
-        """Warm-start the sign constraints, including cross-layer residuals."""
-        a = phases.to(warm.dtype) - self.slope
-        h, cross = self.selected[0], self.selected[1:]
-        lo = torch.where(phases, 0., self.lo)
-        hi = torch.where(phases, self.hi, 0.)
-        q = warm + a * h
-        # Truncated fixed-point sweeps. bound() includes the full remainder.
-        for _ in range(2):
-            q = warm + a * (h + q @ cross)
-        value, reduced = self.bound(phases, q)
-        best = warm
-        if certificate:
-            best_q = q
-        for step in range(iterations):
-            free_z = self.bias[1:] - reduced.sign() @ self.matrix[1:].T
-            z = free_z
-            for _ in range(2):
-                z = free_z + (a * z) @ cross.T
-            # Proximal update for the support function of [lo, hi].
-            rate = (step_scale / (step+1)**.5) * (h + q @ cross).abs() / (self.hi - self.lo)
-            proposal = (warm + rate * (z - hi)).clamp_min(0) + (warm + rate * (z - lo)).clamp_max(0)
-            next_q = q + (proposal - warm)
-            for _ in range(2):
-                next_q = proposal + a * (h + next_q @ cross)
-            trial, reduced = self.bound(phases, next_q)
-            better = torch.isfinite(trial) & (trial > value)
-            if certificate:
-                best_q = torch.where(better[:, None], next_q, best_q)
-            best = torch.where(better[:, None], proposal, best)
-            value = torch.where(better, trial, value)
-            warm, q = proposal, next_q
-        if certificate:
-            return value, best, best_q
-        return value, best
 
 
 def rank_splits(basis, *, balance=.1):
@@ -129,11 +44,7 @@ def rank_splits(basis, *, balance=.1):
         gain.append(base - (d + q[:, None]*a).abs().sum(1) + q*c + ((switch-q)*end).clamp_max(0))
     priority = torch.minimum(*gain) + balance * torch.maximum(*gain)
     idx = priority.argsort(descending=True, stable=True)
-    rows = torch.cat((idx.new_zeros(1), idx+1))
-    return AffineBasis(basis.coeff[rows], basis.bias[rows], basis.lower, basis.upper,
-                       basis.columns[idx], basis.slope[idx], basis.lo[idx], basis.hi[idx],
-                       basis.input_dim, None if basis.roundoff is None else basis.roundoff[rows]
-                       ), torch.stack(initial, 1)[idx]
+    return permute(basis, torch.stack(initial, 1), 0, idx)
 
 
 @torch.no_grad()
@@ -222,7 +133,6 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
         else:
             basis, initial = rank_with_cuts(basis, initial)
         if reuse:
-            from act.back_end.bab.group_rank import permute
             # Prefer rows that directly affect the independent box bound.
             # Keep all other rows in their previous relative order.
             order = (basis.coeff[0, basis.columns] >= 0).long().argsort(stable=True)
@@ -238,7 +148,6 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
         if bootstrap and projection is not None:
             seed = projection.seed_prefix(codes, bootstrap)
             if seed is not None and len(seed[1]) <= min(max_nodes, frontier_cap):
-                from act.back_end.bab.group_rank import permute
                 order, packed, phases = seed
                 basis, initial = permute(basis, initial, 0, order)
                 codes = codes.index_select(0, order)
@@ -418,25 +327,29 @@ def search(basis: AffineBasis, threshold, deadline, *, max_nodes=1_500_000,
     return done("depth")
 
 
-def _double_root(net, bounds):
-    # Center in FP64 to reduce cancellation. Share graph topology, never
-    # mutate the solver's weights, caches, or device manager defaults.
-    local = copy(net)
-    local.layers = []
-    for layer in net.layers:
-        clone = copy(layer)
-        clone.cache = {}
-        clone.params = {key: v.double() if isinstance(v, torch.Tensor) and v.is_floating_point() else v
-                        for key, v in layer.params.items()}
-        local.layers.append(clone)
-    local.by_id = {layer.id: layer for layer in local.layers}
-    return local, {k: Bounds(b.lb.double(), b.ub.double()) for k, b in bounds.items()}
+@torch.no_grad()
+def prepare_root(net, bounds, presolve, deadline, *, max_refine_width=None):
+    """Return the copied network, unconditional proof root and each original row's lower bound.
+
+    An unavailable proof raises ValueError, TimeoutError or torch.OutOfMemoryError.
+    """
+    try:
+        local, root = _double_root(net, bounds, deadline=deadline, max_refine_width=max_refine_width)
+        if not _valid_root(local, root.order, root.boxes, presolve.c_rows[0].double(), {}):
+            raise ValueError("invalid replayed root")
+        lower = root.lower_bounds(presolve, deadline)
+        return local, root, lower
+    except (torch.OutOfMemoryError, TimeoutError):
+        raise
+    except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as e:
+        raise ValueError(f"unsupported substitution root: {e}") from e
 
 
 @torch.no_grad()
 def prove_rows(net, bounds, presolve, keep, deadline, max_nodes, profile, candidates=128, *,
                column_cuts=False, row_climb=None, shifted=False, expand=False,
-               reuse=False, replay=False, bias_columns=False, full_columns=False, lane_columns=False):
+               reuse=False, replay=False, bias_columns=False, full_columns=False, lane_columns=False,
+               prepared=None):
     """Return the unproved original indices. Failure retains the original row."""
     reports, proved = [], set()
     banks, layout = {}, None
@@ -446,11 +359,28 @@ def prove_rows(net, bounds, presolve, keep, deadline, max_nodes, profile, candid
     if presolve.c_rows is None or presolve.thresholds is None or monotonic() >= deadline:
         return keep, reports
     try:
-        local, root = _double_root(net, bounds)
+        replay_start = monotonic()
+        try:
+            if prepared is None:
+                local, root, _ = prepare_root(net, bounds, presolve, deadline)
+            else:
+                local, root, _ = prepared
+                root.check_scope(net, local, bounds)
+                root.check_objectives(presolve)
+            if (keep.ndim != 1 or keep.dtype != torch.long
+                    or bool(((keep < 0) | (keep >= len(presolve.c_rows))).any())):
+                raise ValueError("invalid original row indices")
+        except torch.OutOfMemoryError:
+            raise
+        except TimeoutError:
+            return keep, [dict(reason="time", build_s=monotonic() - replay_start)]
+        except (AssertionError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
+            return keep, [dict(reason="unsupported", build_s=monotonic() - replay_start)]
         for row in keep.tolist():
             if monotonic() >= deadline or max_nodes < 2:
                 break
-            start = monotonic()
+            # Charge the shared independent replay to the first row only.
+            start = replay_start if not reports else monotonic()
             alpha = {}
             for lid, t in (presolve.alpha_state or {}).items():
                 if isinstance(t, torch.Tensor) and t.ndim in (2, 3):

@@ -24,8 +24,8 @@ def _shape(actual, declared):
     return shape
 
 
-def original_forward(onnx, decls):
-    """Return a CPU callable on the exact tensor declared in a one-network property."""
+def cpu_session(onnx):
+    """Open the unoptimized original graph with one deterministic CPU provider."""
     import onnxruntime as ort
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = opts.inter_op_num_threads = 1
@@ -35,6 +35,12 @@ def original_forward(onnx, decls):
     model = ort.InferenceSession(str(onnx), sess_options=opts, providers=["CPUExecutionProvider"])
     if model.get_providers() != ["CPUExecutionProvider"]:
         raise ValueError("CPUExecutionProvider is required")
+    return model
+
+
+def original_forward(onnx, decls):
+    """Return a CPU callable on the exact tensor declared in a one-network property."""
+    model = cpu_session(onnx)
     input_node, = model.get_inputs()
     output_node, = model.get_outputs()
     for node, decl in zip((input_node, output_node), decls, strict=True):

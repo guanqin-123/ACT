@@ -1,18 +1,16 @@
 """Unscored primal recovery via local ReLU LPs. No certificate or domain cuts."""
 from __future__ import annotations
 
-import copy
 from time import monotonic
 
 import torch
-from torch import nn
 
-from act.back_end.core import Bounds
-from act.back_end.solver.phase_lp import _Phase, _solve_pattern
+from act.back_end.solver.phase_lp import (
+    _solve_pattern, best_candidate, candidate_pool, is_witness, pattern_graph, proposal_box,
+)
 from act.back_end.solver.primal_recovery import supports_recovery
 from act.front_end.specs import OutKind
-from act.pipeline.verification.act2torch import ActGraphModule
-from act.util.counterexample import concrete_forward, get_concrete_model, validate_counterexamples
+from act.util.counterexample import concrete_forward
 
 
 def _hinge_lp(linear, matrix, bias, low, high, deadline, steps=140):
@@ -138,15 +136,8 @@ def recover_pattern(net, box, assertion, deadline, stats, *, steps=24, limit=48,
         return None
     target = int(torch.as_tensor(assertion.params["y_true"]).item())
     x = (box.lb+box.ub)*.5
-    graph = getattr(get_concrete_model(net,x).eval(),"model",None)
-    if not isinstance(graph, ActGraphModule):
-        return None
-    restricted = copy.copy(graph)
-    restricted._modules = graph._modules.copy()
-    restricted.layers = nn.ModuleDict({k:_Phase() if isinstance(m,nn.ReLU) else m
-                                         for k,m in graph.layers.items()})
-    phases = [m for m in restricted.layers.values() if isinstance(m,_Phase)]
-    if not phases:
+    restricted, phases = pattern_graph(net, x)
+    if not phases or monotonic() >= deadline:
         return None
     pool = x
     stats['margins'], stats['lp_rounds'] = [], []
@@ -155,25 +146,18 @@ def recover_pattern(net, box, assertion, deadline, stats, *, steps=24, limit=48,
     for round_id, radius in enumerate(radii):
         if monotonic() >= deadline:
             break
-        out = concrete_forward(net, pool)
-        true = out[:,target].clone()
-        out[:,target] = -torch.inf
-        rival_logits, rivals_idx = out.max(1)
-        gap, idx = (true - rival_logits).min(0)
-        x = pool[idx].unsqueeze(0)
-        rival = int(rivals_idx[idx])
+        x, rival, gap, out = best_candidate(net, pool, target)
         stats['margins'].append(float(gap))
         stats['rival'] = rival
         if monotonic() >= deadline:
             break
-        if gap <= 0 and bool(validate_counterexamples(net, x, tolerance=0.).all()):
+        if is_witness(net, x, gap):
             return x[0].clone()
         if round_id == 0 and rivals > 1:
             other_rivals = out[0].topk(min(rivals, out.size(1)-1)).indices.tolist()[1:]
         if radius == 0:
             break
-        width = radius * (box.ub-box.lb)
-        local = Bounds((x-width).clamp_min(box.lb), (x+width).clamp_max(box.ub))
+        local = proposal_box(box, x, radius)
         start = monotonic()
         if round_id < 5:
             xs = _solve_pattern(restricted, phases, x, local, target, rival, steps, deadline)
@@ -181,7 +165,7 @@ def recover_pattern(net, box, assertion, deadline, stats, *, steps=24, limit=48,
             xs = _pivot(restricted, phases, x, local, target, rival, deadline,
                         limit=limit, branches=branches)
         stats['lp_rounds'].append(monotonic()-start)
-        pool = torch.cat([x, xs, torch.lerp(x,xs,.5), torch.lerp(x,xs,.2)]).clamp(box.lb,box.ub)
+        pool = candidate_pool(box, x, xs, seed_first=True)
     # A different rival can win behind an inactive ReLU even when its
     # current logit looks uncompetitive. Resolve its own pattern LP.
     for rival in other_rivals:
@@ -199,7 +183,7 @@ def recover_pattern(net, box, assertion, deadline, stats, *, steps=24, limit=48,
             gap, idx = (out[:,target] - out[:,rival]).min(0)
             x = xs[idx].unsqueeze(0)
             stats['margins'].append(float(gap))
-            if gap <= 0 and monotonic() < deadline and bool(validate_counterexamples(net, x, tolerance=0.).all()):
+            if monotonic() < deadline and is_witness(net, x, gap):
                 stats["rival"] = rival
                 return x[0].clone()
     return None

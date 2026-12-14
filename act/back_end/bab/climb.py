@@ -1648,16 +1648,19 @@ class ClimbSession:
 
     @torch.profiler.record_function("climb::relations")
     def seed_relations(
-        self, root_bounds: Dict[int, Bounds], dual_config: DualConfig,
+        self, root_bounds: Dict[int, Bounds], dual_config: DualConfig, *, deadline: float = float("inf"),
     ) -> Optional[RelationTerm]:
         """Insert the root relations' t=0 cores; return their bound term for 'cores+bound'."""
         from act.back_end.bab.climb_relations import find_root_relations, relation_core_literals
 
+        if self._relation_mode == "off":
+            return None
         search = find_root_relations(
             self._net, root_bounds, self._root_bounds,
-            cap=self._relation_cap, dual_config=dual_config,
+            cap=self._relation_cap, dual_config=dual_config, deadline=deadline,
         )
-        self.learn_cores(CoreProof(relation_core_literals(search.term, self.codec), CoreSource.RELATION))
+        if search.term.count:
+            self.learn_cores(CoreProof(relation_core_literals(search.term, self.codec), CoreSource.RELATION))
         self.metrics.relation_stats = search.stats
         if self._relation_mode == "cores+bound" and search.term.count:
             self._relations = search.term
@@ -3640,10 +3643,19 @@ if __name__ == "__main__":
             toy_codec = LiteralCodec.from_net(toy)
             toy_ids = toy_codec.layer_ids
             toy_box = torch.ones(1, 2, dtype=dtype)
-            toy_base, _, _ = compute_forward_bounds(toy, -toy_box, toy_box)
-            assert toy_base[toy_ids[2]].lb.flatten().tolist() == [-.25, -.5]
-            assert toy_base[toy_ids[2]].ub.flatten().tolist() == [3.75, 3.5]
-            assert toy_base[toy_ids[1]].lb.flatten().tolist() == [-3., -1.]
+            replay_base, _, _ = compute_forward_bounds(toy, -toy_box, toy_box)
+            # Compare outward-rounded intervals with the paper's exact
+            # values before testing the analytic costs on those exact boxes.
+            toy_base = dict(replay_base)
+            for lid, lo, hi in zip(toy_ids, ([-2., -2.], [-3., -1.], [-.25, -.5]),
+                                   ([2., 2.], [1., 3.], [3.75, 3.5]), strict=True):
+                exact = Bounds(toy_box.new_tensor([lo]), toy_box.new_tensor([hi]))
+                actual = replay_base[lid]
+                assert bool((actual.lb <= exact.lb).all() & (actual.ub >= exact.ub).all())
+                tolerance = 8e-6 if dtype == torch.float32 else 1e-12
+                torch.testing.assert_close(actual.lb, exact.lb, atol=tolerance, rtol=0.)
+                torch.testing.assert_close(actual.ub, exact.ub, atol=tolerance, rtol=0.)
+                toy_base[lid] = exact
 
             def toy_cost(
                 literals: List[int], eta_values: Dict[int, List[float]], nu_values: Dict[int, List[float]],
@@ -3730,14 +3742,14 @@ if __name__ == "__main__":
             c1.warm_state_present.fill_(True)
             toy_spec_out = OutputSpec(OutKind.LINEAR_LE, c=torch.tensor([-2., 1.], dtype=dtype),
                                       d=torch.tensor(.25, dtype=dtype))
-            c1_reference = refresh_bounds(toy, toy_base, c1_signs).bounds
+            c1_reference = refresh_bounds(toy, replay_base, c1_signs).bounds
             c1_result = DualSolver().solve_spec_batch(
                 toy, c1_reference, toy_spec_out, optimize=True, dual_config=DualConfig(n_iters=0),
                 input_shape=(2,), split_signs=c1_signs, incremental_alphas=c1.incremental_alpha,
                 refresh_forward=False,
             )
             assert c1_result.solution.statuses == (SolveStatus.UNSAT,)
-            c1_result = replace(c1_result, base_reference_bounds=toy_base)
+            c1_result = replace(c1_result, base_reference_bounds=replay_base)
             c1.incremental_alpha, c1.incremental_eta = c1_result.alpha_state, c1_result.eta_state
             c1_session = ClimbSession(BaBConfig(root_bounds_reuse="split_refresh"), toy, OutKind.LINEAR_LE)
             c1_session.learn(c1, c1_result.solution.statuses, c1_result, 1)

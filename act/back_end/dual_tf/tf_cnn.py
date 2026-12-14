@@ -15,13 +15,12 @@
 import torch
 import torch.nn.functional as F
 from typing import Tuple, Optional, Dict, Any, List, cast
-from act.back_end.core import Bounds, Layer, ParamValue
+from act.back_end.core import Bounds, Layer
 from act.back_end.layer_schema import LayerKind
 from act.back_end.interval_tf.tf_cnn import _conv1d_to_linear_matrix
 from act.back_end.utils import avgpool2d_denominators, avgpool2d_output_hw, pair_2d
-from .kernels import conv_transpose_rows
-from .tf_mlp import forward_dense, backward_dense
-from .tf_spatial import forward_spatial, backward_spatial
+from .kernels import conv_transpose_rows, interval_transpose_adjoint
+from .tf_spatial import _geometry, forward_spatial, backward_spatial, spatial_adjoint, spatial_result
 
 from .tf_forward import (
     LinearBound, Frame,
@@ -44,54 +43,27 @@ def _small_conv1d(layer: Layer) -> bool:
     return math.prod(y) * max(math.prod(x), layer.params["weight"][0].numel()) <= 2**20
 
 
-def _conv1d_as_dense(layer: Layer, reference: torch.Tensor) -> Layer:
-    """Use the existing Conv1d affine-map owner and dense frame machinery."""
-    weight = layer.params["weight"]
-    assert isinstance(weight, torch.Tensor)
-    options: dict[str, int] = {}
-    for name, default in (("stride", 1), ("padding", 0), ("dilation", 1), ("groups", 1)):
-        value = layer.params.get(name, default)
-        if isinstance(value, (tuple, list)):
-            value, = value
-        assert isinstance(value, int), f"CONV1D {name} must be an integer"
-        options[name] = value
-    output_shape = layer.get_tuple("output_shape")
-    matrix = _conv1d_to_linear_matrix(
-        weight.to(reference), layer.get_tuple("input_shape"), output_shape, **options,
-    )
-    params: dict[str, ParamValue] = {
-        "weight": matrix, "in_features": matrix.shape[1], "out_features": matrix.shape[0],
-    }
-    bias = layer.params.get("bias")
-    assert bias is None or isinstance(bias, torch.Tensor)
-    if bias is not None:
-        params["bias"] = bias.to(reference).repeat_interleave(output_shape[-1])
-    return Layer(layer.id, LayerKind.DENSE.value, params, layer.in_vars, layer.out_vars)
-
-
-def forward_conv1d(
-    L: Layer, parent_boxes: List[Bounds], parent_lins: List[LinearBound],
-    parent_frames: List[Frame], preds: List[int], post_activation: bool,
-    device: torch.device, dtype: torch.dtype,
-) -> Tuple[Bounds, Bounds, LinearBound, Frame]:
-    """Retain the existing dense path only for small layers."""
-    if not _small_conv1d(L):
-        return forward_spatial(L, parent_boxes, parent_lins, parent_frames, preds,
-                               post_activation, device, dtype)
-    return forward_dense(
-        _conv1d_as_dense(L, parent_boxes[0].lb), parent_boxes, parent_lins,
-        parent_frames, preds, post_activation, device, dtype,
-    )
+# Use the guarded endpoint handler for both sides of the dense threshold.
+forward_conv1d = forward_spatial
 
 
 def backward_conv1d(
     L: Layer, nu: torch.Tensor, bounds_dict: Dict[int, Bounds],
     preds: List[int], M: int = 1, alpha=None,
 ) -> Tuple[List[torch.Tensor], torch.Tensor]:
-    """Exact Conv1d adjoint, with the solver's negative affine-bias convention."""
+    """Share precision and bias handling on both sides of the dispatch."""
     if not _small_conv1d(L):
         return backward_spatial(L, nu, bounds_dict, preds, M, alpha)
-    return backward_dense(_conv1d_as_dense(L, nu), nu, bounds_dict, preds, M, alpha)
+    g = _geometry(L)
+    if len(preds) != 1 or nu.ndim < 2 or nu.flatten(1).shape[1] != g.target[0] * g.target[1]:
+        raise ValueError("CONV1D expects one predecessor and the full objective width")
+
+    def adjoint(x, w):
+        matrix = _conv1d_to_linear_matrix(
+            w, (1, *g.source), (1, *g.target), g.stride, g.padding, g.dilation, g.groups)
+        return x.flatten(1) @ matrix
+
+    return spatial_adjoint(L, nu.reshape(len(nu), *g.target), bounds_dict.get(preds[0]), M, adjoint)
 
 
 # ---- CONV2D ----
@@ -247,7 +219,7 @@ def forward_convtranspose2d(
         raise ValueError("CONVTRANSPOSE2D expects one predecessor")
     box, frame = parent_boxes[0], parent_frames[0]
     lb, ub, lin = _fwd_convtranspose2d(L, box.lb, box.ub, parent_lins[0], frame)
-    return _compose_forward(lin, lb, ub, frame, None, post_activation, device, dtype)
+    return spatial_result(lb, ub, lin, frame, device, dtype)
 
 
 def backward_convtranspose2d(
@@ -262,14 +234,21 @@ def backward_convtranspose2d(
         raise ValueError("CONVTRANSPOSE2D objective width does not match output")
     v = nu.reshape(nu.shape[0], co, oh, ow)
     stride, padding, dilation, groups = _conv_args(L)
-    adjoint = F.conv2d(v, L.params["weight"], None, stride, padding, dilation, groups)
-    # PyTorch allows output_padding >= stride when dilation is larger.
-    # The last floor(output_padding / stride) windows then correspond to
-    # nonexistent input sites. Restrict the adjoint to the actual input grid.
-    adjoint = adjoint[:, :, :h, :w].flatten(1)
-    bias = L.params.get("bias")
-    contrib = nu.new_zeros(nu.shape[0]) if bias is None else -(v.sum((-1, -2)) @ bias)
-    return [adjoint], contrib
+
+    def adjoint(x, weight):
+        # Large output_padding with dilation can create extra windows.
+        return F.conv2d(x, weight, None, stride, padding, dilation, groups)[:, :, :h, :w]
+
+    def fused(x, weight, with_magnitude):
+        # On a small output grid a few rows leave most SMs idle while
+        # reducing a long channel axis. Avoid a separate one-row JIT too.
+        if len(x) < 8 and co >= 64 and max(oh, ow) <= 14:
+            return None
+        return interval_transpose_adjoint(
+            x, weight, groups=groups, stride=stride, padding=padding, dilation=dilation,
+            output_padding=L.params.get("output_padding", 0), with_magnitude=with_magnitude)
+
+    return spatial_adjoint(L, v, bounds_dict.get(preds[0]), M, adjoint, fused=fused)
 
 
 # ---- MAXPOOL2D ----

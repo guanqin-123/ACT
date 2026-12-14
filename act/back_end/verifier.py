@@ -50,6 +50,8 @@ from typing import Optional, List, Callable, Dict, Any, TYPE_CHECKING, Tuple, Li
 import torch
 from act.pipeline.gui import act_gui as _gui
 import copy
+from time import monotonic
+from types import SimpleNamespace
 
 # ACT backend imports
 from act.back_end.core import Bounds, Con, ConSet, Fact, Net
@@ -286,6 +288,112 @@ def add_all_input_specs(globalC: ConSet, input_ids: List[int], spec_layers) -> N
 
 
 
+def has_batchnorm_decomposition(net: Net) -> bool:
+    """A stored SCALE/BIAS pair can lose terms of the original normalization."""
+    return any(layer.params.get("is_batchnorm_decomposition")
+               or "batchnorm_state" in layer.params for layer in net.layers)
+
+
+@torch.no_grad()
+def replay_batchnorm(net: Net, bounds: Bounds, deadline: float, *, refine_conv: bool = False):
+    """Recheck the complete assertion on a single original input box.
+
+    No solver bounds or row masks are reused. ReplayedRoot encloses the
+    discrepancy between the frozen affine pair and the stored BN state in
+    both its forward endpoints and its backward support calculations.
+    """
+    from act.back_end.bab.affine_basis import _valid_root
+    from act.back_end.bab.root_replay import double_root
+    from act.back_end.solver.solver_dual import unproven_spec_rows
+
+    if any("batchnorm_state" in layer.params and not layer.params.get("is_batchnorm_decomposition")
+           for layer in net.layers):
+        raise ValueError("missing BatchNorm decomposition flag")
+    spec, = gather_input_spec_layers(net)
+    boxes = {find_entry_layer_id(net): bounds, spec.id: bounds}
+    p = get_assert_layer(net).params
+    kind, C, d = p["kind"], p["C"], p["thresholds"]
+    if (C.ndim != 2 or not len(C) or C.dtype not in (torch.float32, torch.float64)
+            or d.shape != (1, len(C)) or d.dtype != C.dtype or d.device != C.device
+            or int(p["M"]) != len(C) or not bool(C.isfinite().all() & d.isfinite().all())):
+        raise ValueError("invalid BatchNorm replay objectives")
+    method = "batchnorm_replay"
+    if kind == OutKind.TOP1_ROBUST:
+        from act.back_end.bab.substitution import prepare_root
+
+        # Both replay implementations check the complete rival ordering and
+        # zero threshold before proving any TOP1 row.
+        rows = SimpleNamespace(c_rows=-C, thresholds=-d, alpha_state={})
+        conv = [layer for layer in net.layers if layer.kind == LayerKind.CONV2D]
+        wide = refine_conv and any(len(layer.out_vars) > 65536 for layer in conv)
+        if wide:
+            from act.back_end.bab.patch_replay import strided_lower_bounds
+            lower = strided_lower_bounds(net, bounds, rows, deadline)
+            method = "strided_replay"
+        else:
+            _, _, lower = prepare_root(net, boxes, rows, deadline, max_refine_width=2048)
+        unresolved = unproven_spec_rows(lower, kind, lower.to(C).abs())
+        if not wide and refine_conv and conv and unresolved.any() and monotonic() < deadline:
+            from act.back_end.bab.patch_replay import strided_lower_bounds
+            refined = strided_lower_bounds(net, bounds, rows, deadline)
+            if refined.shape != lower.shape:
+                raise ValueError("inconsistent number of refined objectives")
+            lower = torch.maximum(lower, refined)
+            unresolved = unproven_spec_rows(lower, kind, lower.to(C).abs())
+            method = "strided_replay"
+        return not bool(unresolved.any()), method, lower
+
+    # Re-encode from the single sample's high-level fields, so a stale
+    # threshold or a subset of candidate rows cannot change the assertion.
+    kwargs = {k: p[k][0] for k in ("c", "d", "margin", "y_true", "lb", "ub", "strict")
+              if p.get(k) is not None}
+    original = OutputSpec(kind=kind, **kwargs).encode_linear(1, len(get_output_ids(net)),
+                                                            C.device, torch.float64)
+    if not torch.equal(C.double(), original["C"]) or not torch.equal(d.double(), original["thresholds"]):
+        raise ValueError("mismatched BatchNorm replay objectives")
+    local, root = double_root(net, boxes, deadline=deadline, max_refine_width=2048)
+    if not _valid_root(local, root.order, root.boxes, C[0].double(), {}):
+        raise ValueError("invalid BatchNorm replay root")
+    # A single strict lower bound C_i y > d_i excludes an unsafe polytope.
+    # Other assertions require -C_i y >= -d_i for every row (strict for margins).
+    unsafe = kind == OutKind.UNSAFE_LINEAR
+    rows, thresholds = (C, d[0]) if unsafe else (-C, -d[0])
+    parent, = local.preds[root.order[-1]]
+    parts = []
+    for part in rows.split(root.chunk):
+        if monotonic() >= deadline:
+            raise TimeoutError
+        parts.append(root._support(parent, part.double()).lb)
+    lower = torch.cat(parts)
+    slack = lower - thresholds.double()
+    reference = torch.maximum(lower.to(C).abs(), thresholds.abs())
+    proven = ~unproven_spec_rows(slack, kind, reference)
+    return bool(proven.any() if unsafe else proven.all()), method, slack
+
+
+def _check_batchnorm_results(net: Net, results: List[VerifyResult], deadline: float):
+    """Only independently proved lanes may retain a solver certificate."""
+    if not has_batchnorm_decomposition(net):
+        return results
+    for lane, result in enumerate(results):
+        if result.status != VerifyStatus.CERTIFIED:
+            continue
+        metadata = dict(result.metadata)
+        try:
+            single = net if len(results) == 1 else slice_net_to_sample(net, lane)
+            bounds = seed_from_input_specs(gather_input_spec_layers(single))
+            passed, method, _ = replay_batchnorm(single, bounds, deadline)
+            if passed and monotonic() < deadline:
+                result.metadata["validation"] = method
+                continue
+            metadata["reason"] = "incomplete_batchnorm_replay"
+        except (AssertionError, AttributeError, IndexError, KeyError, OverflowError,
+                RuntimeError, TimeoutError, TypeError, ValueError) as exc:
+            metadata.update(reason="root_replay_unavailable", detail=str(exc))
+        results[lane] = VerifyResult(VerifyStatus.UNKNOWN, metadata=metadata)
+    return results
+
+
 @torch.no_grad()
 def setup_and_solve_batch(
     net,
@@ -366,6 +474,7 @@ def verify_lp_batched(
     this function decodes each solver lane to a ``VerifyResult`` and validates
     SAT candidates concretely before reporting FALSIFIED.
     """
+    deadline = float("inf") if timelimit is None else monotonic() + timelimit
     _, seed_bounds, batch_size = _setup_verify_context(net)
     if seed_bounds.ub.dim() < 2:
         raise ValueError(
@@ -435,7 +544,7 @@ def verify_lp_batched(
             results.append(VerifyResult(VerifyStatus.UNKNOWN, metadata=metadata))
         else:
             raise ValueError(f"verify_lp_batched: unexpected solver status {status!r}")
-    return results
+    return _check_batchnorm_results(net, results, deadline)
 
 
 # -----------------------------------------------------------------------------
@@ -552,6 +661,8 @@ def verify_once(
     """
     from act.back_end.analyze import analyze
 
+    deadline = float("inf") if timelimit is None else monotonic() + timelimit
+
     # 1. Extract structure and seed.
     entry_id = find_entry_layer_id(net)
     input_ids = get_input_ids(net)
@@ -629,6 +740,7 @@ def verify_once(
             counterexamples=candidates, falsified=falsified,
             counterexample_metadata=candidate_metadata,
         )
+        results = _check_batchnorm_results(net, results, deadline)
         if collect_facts:
             return results, solver.last_forward_bounds
         return results
@@ -722,6 +834,7 @@ def verify_once(
                         VerifyStatus.UNKNOWN,
                         metadata={**result.metadata, "validation": "no_verified_violation"},
                     )
+        results = _check_batchnorm_results(net, results, deadline)
         return (results, after) if collect_facts else results
 
     # 4. Read pre-encoded ASSERT params (produced by OutputSpec.encode_linear
@@ -803,4 +916,5 @@ def verify_once(
             results.append(
                 VerifyResult(VerifyStatus.UNKNOWN, metadata=meta)
             )
+    results = _check_batchnorm_results(net, results, deadline)
     return (results, after) if collect_facts else results

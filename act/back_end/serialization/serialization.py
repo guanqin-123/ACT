@@ -22,12 +22,12 @@ import numpy as np
 import torch
 
 from act.back_end.core import Layer, Net
-from act.back_end.layer_util import COMPACT_ID_THRESHOLD, VariableIds, VarIds
+from act.back_end.layer_util import VariableIds, VarIds
 from act.front_end.spec_creator_base import LabeledInputTensor
 
-SERIALIZATION_VERSION = "2.1"
-# 2.1 stores layer variable ids as [start, stop) runs; 2.0 files (plain id lists) still load.
-_READABLE_VERSIONS = {"2.0", SERIALIZATION_VERSION}
+SERIALIZATION_VERSION = "2.2"
+# 2.2 adds compact operand metadata. 2.1 layer runs and 2.0 plain lists still load.
+_READABLE_VERSIONS = {"2.0", "2.1", SERIALIZATION_VERSION}
 _VALUE_TAG = "__act_type__"
 _TENSOR_KEYS = frozenset({"data", "dtype", "shape"})
 
@@ -92,8 +92,7 @@ class TensorEncoder:
 def _encode_value(value: Any) -> Any:
     """Encode supported nested metadata while retaining the v2 tensor payload."""
     if isinstance(value, VarIds):
-        # Operand metadata retains its existing list format.
-        return list(value)
+        return {_VALUE_TAG: "var_ids", **_encode_vars(value)}
     if isinstance(value, torch.Tensor):
         return TensorEncoder.encode_tensor(value)
     if isinstance(value, LabeledInputTensor):
@@ -125,6 +124,8 @@ def _decode_value(value: Any, target_device: Optional[str]) -> Any:
     if isinstance(value, dict):
         if _VALUE_TAG in value:
             tag = value[_VALUE_TAG]
+            if tag == "var_ids" and set(value) == {_VALUE_TAG, "runs"}:
+                return VarIds(_decode_runs(value))
             if tag == "tuple" and set(value) == {_VALUE_TAG, "items"}:
                 if not isinstance(value["items"], list):
                     raise ValueError("ACT tuple metadata items must be a list")
@@ -156,24 +157,20 @@ def _decode_value(value: Any, target_device: Optional[str]) -> Any:
 def _encode_vars(ids: VariableIds) -> Dict[str, List[List[int]]]:
     """Encode variable ids as ``[start, stop)`` runs; ids are allocated sequentially,
     so a layer's list is a few runs even when it holds millions of ids."""
-    if isinstance(ids, VarIds):
-        return {"runs": [[r.start, r.stop] for r in ids.runs]}
-    runs: List[List[int]] = []
-    for var in ids:
-        if runs and runs[-1][1] == var:
-            runs[-1][1] = var + 1
-        else:
-            runs.append([var, var + 1])
-    return {"runs": runs}
+    return {"runs": [[r.start, r.stop] for r in VarIds.runs_of(ids)]}
+
+
+def _decode_runs(value: Dict[str, Any]) -> tuple[range, ...]:
+    runs = tuple(range(start, stop) for start, stop in value["runs"])
+    if any(not run or run.start < 0 for run in runs):
+        raise ValueError("Invalid variable ID interval")
+    return runs
 
 
 def _decode_vars(value: Any) -> VariableIds:
     if isinstance(value, list):  # format 2.0
-        return value
-    runs = tuple(range(start, stop) for start, stop in value["runs"])
-    if sum(map(len, runs)) >= COMPACT_ID_THRESHOLD:
-        return VarIds(runs)
-    return [var for run in runs for var in run]
+        return VarIds.join(value)
+    return VarIds.join(*_decode_runs(value))
 
 
 class LayerSerializer:

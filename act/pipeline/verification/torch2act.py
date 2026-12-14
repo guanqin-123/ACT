@@ -69,12 +69,12 @@ except (ImportError, RuntimeError):
 from act.back_end.core import Net, Layer
 from act.back_end.layer_schema import ACT_TO_TORCH, LayerKind
 from act.back_end.layer_util import (
-    AttentionLayout, COMPACT_ID_THRESHOLD, create_layer, VariableIds, VarIds,
+    AttentionLayout, create_layer, VariableIds, VarIds,
 )
 from act.back_end.utils import avgpool2d_output_hw
 from act.pipeline.verification.utils import (
     _prod, _normalize_tuple, _normalize_axes, _reduce_output_shape,
-    _assert_dag, _assert_dataflow, _broadcast_constant, _ids_covered, _join_ids, ONNX_HANDLERS,
+    _assert_dag, _assert_dataflow, _broadcast_constant, _ids_covered, _emit_concat, ONNX_HANDLERS,
 )
 
 # Imports needed for main() test harness
@@ -203,7 +203,7 @@ class _LayerGraphBuilder:
         """Allocate n consecutive variable IDs."""
         ids = range(self.next_var, self.next_var + n)
         self.next_var += n
-        return VarIds((ids,)) if n >= COMPACT_ID_THRESHOLD else list(ids)
+        return VarIds.join(ids)
     
     def _same_size_forward(self) -> VariableIds:
         """Allocate same number of output vars as current prev_out."""
@@ -2108,35 +2108,10 @@ class _LayerGraphBuilder:
         self._register_node(node.name, layer_id)
 
     def _process_concat_operation(self, node: fx.Node) -> None:
-        """Process CONCAT operation."""
-        if node.args and isinstance(node.args[0], (list, tuple)):
-            inputs = [a for a in node.args[0] if isinstance(a, fx.Node)]
-        else:
-            inputs = [a for a in node.args if isinstance(a, fx.Node)]
-        
-        if not inputs:
-            return
-        
-        all_vars = _join_ids([self.node_outputs[inp.name] for inp in inputs
-                              if inp.name in self.node_outputs])
-        total_size = len(all_vars)
-        
-        if not all_vars:
-            return
-        
-        out_vars = self._alloc_ids(total_size)
-        dim = node.kwargs.get('dim', 1) if hasattr(node, 'kwargs') else 1
-        
-        
-        params = {"concat_dim": dim}
-        layer_id = self._add_layer(
-            LayerKind.CONCAT.value, params,
-            all_vars, out_vars
-        )
-        self.prev_out = out_vars
-        self.shape = (1, total_size)
-        self._register_node(node.name, layer_id)
-    
+        args = node.args[0] if node.args else node.kwargs.get("tensors")
+        axis = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", node.kwargs.get("axis", 0))
+        _emit_concat(self, node, args, axis)
+
     def _process_flatten_function(self, node: fx.Node) -> None:
         """Process torch.flatten()."""
         if self._get_predecessor_state(node):
@@ -2418,8 +2393,6 @@ class TorchToACT:
                 f"{B} lanes of {per_sample} model coordinates"
             )
         one_lane_vars = self.layers[0].out_vars[:per_sample]
-        if len(one_lane_vars) >= COMPACT_ID_THRESHOLD:
-            one_lane_vars = VarIds(VarIds.runs_of(one_lane_vars))
         self.layers[0].out_vars = one_lane_vars
         self.layers[0].params["batch_size"] = B
         for layer in self.layers[1:]:

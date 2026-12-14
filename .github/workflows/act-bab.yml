@@ -43,7 +43,26 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install coverage torch onnx onnx2torch "onnxsim==0.6.5" pandas numpy scipy pyyaml tqdm psutil "transformers>=4.57.3,<5"
+          pip install coverage torch onnx onnxruntime onnx2torch "onnxsim==0.6.5" pandas numpy scipy pyyaml tqdm psutil "transformers>=4.57.3,<5"
+
+      # Run the self-contained checks even when a later benchmark download fails.
+      - name: Soundness, CLIMB and witness regressions
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          coverage run -p -m act.back_end.bab.soundness_regressions
+          coverage run -p -m act.back_end.bab.climb_running
+          coverage run -p -m vnncomp.witness_check
+          coverage run -p -m unittest -v tests.test_climb_relations tests.test_climb_entry
+          coverage run -p -m unittest -v tests.test_phase_cuts tests.test_filtered tests.test_child_policy
+          coverage run -p -m unittest -v tests.test_affine_basis tests.test_column_audit tests.test_substitution_bounds
+          coverage run -p -m unittest -v tests.test_reserve_template tests.test_patch_replay tests.test_replay_adjoint tests.test_root_replay
+          coverage run -p -m unittest -v tests.test_residual_climb tests.test_projection_scope tests.test_row_climb
+          coverage run -p -m unittest -v tests.test_attention_zono tests.test_vision_root tests.test_runner_contract tests.test_witness_exact
+          coverage run -p -m unittest -v tests.test_root_recognition tests.test_run_evidence
 
       # ── Generate artificial ACT nets (NetFactory) ──────────────────────
       - name: Cache generated networks
@@ -274,12 +293,6 @@ jobs:
       # BRANCHING strategies — which neuron / dimension to split.
       # BaBSR / FSB neuron scoring (needs a dual tier).
       # ===================================================================
-      - name: Soundness regressions and SAT witness check
-        run: |
-          cd ${{ github.workspace }}
-          coverage run -p -m act.back_end.bab.soundness_regressions
-          coverage run -p -m vnncomp.witness_check
-
       - name: BaB branching — BaBSR / FSB
         run: |
           cd ${{ github.workspace }}
