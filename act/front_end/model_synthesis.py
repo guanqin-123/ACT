@@ -30,7 +30,8 @@ import dataclasses
 import torch
 import torch.fx as fx
 import torch.nn as nn
-from typing import Dict, Any, List, Literal, Tuple, Optional
+from collections import defaultdict
+from typing import Dict, Any, List, Literal, Tuple
 
 # Import ACT components
 from act.front_end.specs import InputSpec, OutputSpec, InKind, OutKind
@@ -56,16 +57,6 @@ def infer_layout_from_tensor(x: torch.Tensor) -> str:
     elif x.dim() == 4:
         return "CHW"
     return "FLAT"
-
-
-def _is_fixed_model_input(labeled: LabeledInputTensor, spec: InputSpec) -> bool:
-    """Identify one fixed model tensor carried inside one spec lane."""
-    seed = spec.lb if isinstance(spec.lb, torch.Tensor) else spec.center
-    return (
-        isinstance(seed, torch.Tensor)
-        and labeled.tensor.ndim >= 2 and labeled.tensor.shape[0] != 1
-        and tuple(seed.shape[1:]) == tuple(labeled.tensor.shape)
-    )
 
 
 def _assert_same_center_shape(in_specs: List[InputSpec]) -> None:
@@ -150,7 +141,7 @@ def _merge_specs_to_batch(
         (batched_labeled_tensor, batched_input_spec, batched_output_spec)
     """
     if len(lts) != 1 and any(
-        _is_fixed_model_input(labeled, spec) for labeled, spec in zip(lts, in_specs)
+        spec.is_fixed_model_input(labeled.tensor.shape) for labeled, spec in zip(lts, in_specs)
     ):
         raise ValueError(
             "Fixed-shape model input cannot be merged into independent verifier lanes"
@@ -302,10 +293,10 @@ def _merge_specs_to_batch(
 # -----------------------------------------------------------------------------
 
 def _build_batched_model(
-    gkey: Tuple[str, str, "InKind", "OutKind"],
-    grouped_specs: List[Tuple["LabeledInputTensor", "InputSpec", "OutputSpec", str]],
+    gkey: tuple[str, str, InKind, OutKind],
+    grouped_specs: list[tuple[LabeledInputTensor, InputSpec, OutputSpec, str]],
     pytorch_model: nn.Module
-) -> "VerifiableModel":
+) -> VerifiableModel:
     """
     Build a batched VerifiableModel from grouped specs.
     
@@ -351,9 +342,9 @@ def synthesize_models_and_seeds_from_specs(
     spec_results: list[SpecTuple],
     *,
     cd_group: Literal["value", "shape"] = "value",
-) -> Tuple[
-    Dict[Tuple[str, str, str, str], nn.Module],
-    Dict[Tuple[str, str, str, str], List[LabeledInputTensor]],
+) -> tuple[
+    dict[tuple[str, str, str, str], VerifiableModel],
+    dict[tuple[str, str, str, str], list[LabeledInputTensor]],
 ]:
     """
     Synthesize wrapped models with automatic batching.
@@ -369,7 +360,6 @@ def synthesize_models_and_seeds_from_specs(
         A pair containing synthesized models and their spec-row-aligned seeds,
         both keyed by (dataset, model, in_kind, out_kind).
     """
-    from collections import defaultdict
     
     # -------------------------------------------------------------------------
     # Input Validation
@@ -419,18 +409,18 @@ def synthesize_models_and_seeds_from_specs(
                     )
             gkey = (data_source, mid, in_spec.kind, out_spec.kind, cd_sig)
             # A LIN_POLY lane keeps its own polytope A x <= b, so it is never merged.
-            if _is_fixed_model_input(lt, in_spec) or in_spec.kind == InKind.LIN_POLY:
+            if in_spec.is_fixed_model_input(lt.tensor.shape) or in_spec.kind == InKind.LIN_POLY:
                 gkey += (result_index, idx)
             groups[gkey].append((lt, in_spec, out_spec, f"{data_source}:{model_name}:s{idx}"))
     
     # -------------------------------------------------------------------------
     # Synthesis Loop: Build batched models from grouped specs
     # -------------------------------------------------------------------------
-    synthesis_models: Dict[Tuple[str, str, str, str], nn.Module] = {}
-    synthesis_seeds: Dict[
-        Tuple[str, str, str, str], List[LabeledInputTensor]
+    synthesis_models: dict[tuple[str, str, str, str], VerifiableModel] = {}
+    synthesis_seeds: dict[
+        tuple[str, str, str, str], list[LabeledInputTensor]
     ] = {}
-    disjunct_counter: Dict[Tuple[str, str, str, str], int] = defaultdict(int)
+    disjunct_counter: dict[tuple[str, str, str, str], int] = defaultdict(int)
     for gkey, grouped_specs in groups.items():
         data_src, mid, in_kind, out_kind, _cd_sig = gkey[:5]
         pytorch_model, rep_name = models[mid]
@@ -451,7 +441,7 @@ def synthesize_models_and_seeds_from_specs(
     # -------------------------------------------------------------------------
     # Summary: Print statistics and return results
     # -------------------------------------------------------------------------
-    total_specs = sum(int(vm.input_spec.spec.lb.shape[0]) for vm in synthesis_models.values())
+    total_specs = sum(vm.batch_size for vm in synthesis_models.values())
     
     print(f"\n🎉 Synthesis Complete:")
     print(f"   Total specs: {total_specs}")
@@ -463,7 +453,7 @@ def synthesize_models_from_specs(
     spec_results: list[SpecTuple],
     *,
     cd_group: Literal["value", "shape"] = "value",
-) -> dict[tuple[str, str, str, str], nn.Module]:
+) -> dict[tuple[str, str, str, str], VerifiableModel]:
     """Synthesize wrapped models with automatic batching."""
     synthesis_models, _ = synthesize_models_and_seeds_from_specs(
         spec_results, cd_group=cd_group
@@ -476,9 +466,9 @@ def synthesize_models_from_specs(
 # -----------------------------------------------------------------------------
 def model_synthesis(
     creator: str = 'torchvision',
-    spec_overrides: Optional[Dict[str, Any]] = None,
-    text_verification_overrides: Optional[Dict[str, Any]] = None,
-) -> Dict[Tuple[str, str, str, str], nn.Module]:
+    spec_overrides: dict[str, Any] | None = None,
+    text_verification_overrides: dict[str, Any] | None = None,
+) -> dict[tuple[str, str, str, str], VerifiableModel]:
     """
     Main model synthesis function using new spec creators.
     
@@ -727,7 +717,13 @@ def _smoke_compact_bert() -> None:
                 for route in ("a", "b"):
                     results = creator.create_specs_for_data_model_pairs(conversion_route=route)
                     assert results[0][1] == "compact_bert"
-                    assert results[0][4][0][0].perturbed_positions.tolist() == [0]
+
+                    positions = results[0][4][0][0].perturbed_positions
+                    assert isinstance(positions, torch.Tensor)
+                    assert positions.dtype == torch.bool
+                    assert positions.shape == seed.shape[:2]
+                    assert positions[0].nonzero().flatten().tolist() == [0]
+
                     (wrapped,) = synthesize_models_from_specs(results).values()
                     net = TorchToACT(wrapped).run()
                     path = root / f"route-{route}.json"
@@ -742,7 +738,7 @@ def _smoke_compact_bert() -> None:
                 vocabulary.assert_not_called()
 
             query = read_query(index, 0)
-            assert verify_checkpoint_sha256(query) == weights
+            assert verify_checkpoint_sha256(query).samefile(weights)
             with patch.object(
                 BertSpecCreator, "_single_spec_pair", wraps=BertSpecCreator._single_spec_pair
             ) as single:

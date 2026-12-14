@@ -277,6 +277,21 @@ class InputSpec:
             if self.center is not None and self.eps is not None:
                 self.eps = self._eps_like(self.center)
 
+            self.lb, self.ub = self.materialize_box_seed()
+            # Export the same explicit token selection checked by this wrapper.
+            self.perturbed_positions = self._embedding_position_mask()
+        elif self.kind == InKind.LINF_BALL and self.center is not None and self.eps is not None:
+            self.eps = self._eps_like(self.center)
+            self.lb, self.ub = self.materialize_box_seed()
+
+    def is_fixed_model_input(self, shape: Sequence[int]) -> bool:
+        """A single spec lane can enclose an entire fixed-shape ONNX tensor."""
+        seed = self.lb if self.lb is not None else self.center
+        return (
+            len(shape) >= 2 and shape[0] != 1 and seed is not None
+            and tuple(seed.shape) == (1, *shape)
+        )
+
     def materialize_box_seed(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Materialize the box seed used by interval and LP back ends.
 
@@ -336,6 +351,12 @@ class InputSpec:
             eps = self.eps.to(device=center.device, dtype=center.dtype)
         else:
             eps = center.new_tensor([float(self.eps)])
+        if self.kind == InKind.LINF_BALL:
+            # A vector of radii indexes samples, even when the feature count
+            # happens to equal the batch size.
+            if eps.numel() not in (1, center.shape[0]):
+                raise ValueError("LINF_BALL requires one shared radius or one per sample")
+            return eps.reshape(-1, *([1] * (center.ndim - 1)))
         if self.kind != InKind.LP_EMBEDDING:
             return eps
         if not bool(torch.isfinite(eps).all()) or bool((eps < 0).any()):
@@ -379,6 +400,177 @@ class InputSpec:
         if center.dim() == 2:
             center, eps, mask = center.unsqueeze(0), eps.unsqueeze(0), mask.unsqueeze(0)
         return InputGeometry(center, eps, mask, float(self.p_norm.item()))
+
+    def encode_linear(self) -> dict[str, Any]:
+        """Encode the already batched input constraints for ACT layers."""
+        params: dict[str, torch.Tensor | str | int] = {"kind": self.kind}
+        for name in ("lb", "ub", "center", "A", "b", "eps"):
+            val = getattr(self, name, None)
+            if isinstance(val, torch.Tensor):
+                params[name] = val
+        if self.kind == InKind.LP_EMBEDDING:
+            for name in ("p_norm", "perturbed_positions"):
+                val = getattr(self, name, None)
+                if not isinstance(val, torch.Tensor):
+                    raise ValueError(f"LP_EMBEDDING requires normalized {name}")
+                params[name] = val
+            center = params.get("center")
+            if not isinstance(center, torch.Tensor):
+                raise ValueError("LP_EMBEDDING requires center")
+            # Preserve the embedding axis before bounds are flattened.
+            params["embed_dim"] = center.shape[-1]
+        return params
+
+    @staticmethod
+    def _gather_rows(value: torch.Tensor, rows: torch.Tensor, batch_size: int, name: str) -> torch.Tensor:
+        """Align a row-indexed spec tensor with candidate batch lanes."""
+        if value.shape[0] == 1:
+            return value.expand(batch_size, *value.shape[1:])
+        value_rows = rows.to(device=value.device)
+        if value_rows.numel() and int(value_rows.max().item()) >= value.shape[0]:
+            raise IndexError(
+                f"InputSpec rows out of range for {name}: "
+                f"max={int(value_rows.max().item())} >= {value.shape[0]} rows"
+            )
+        return value.index_select(0, value_rows)
+
+    def satisfied(
+        self,
+        x: torch.Tensor,
+        rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, str]:
+        """Return per-lane membership of candidate inputs in this spec."""
+        from act.util.counterexample import input_constraint_satisfied
+
+        batch_size = x.shape[0]
+
+        if rows is None:
+            rows = torch.arange(batch_size, device=x.device)
+        else:
+            rows = rows.to(device=x.device, dtype=torch.long)
+            if rows.dim() != 1 or rows.numel() != batch_size:
+                raise ValueError(f"InputSpec rows must have shape ({batch_size},), got {tuple(rows.shape)}")
+            if rows.numel() and bool((rows < 0).any()):
+                raise IndexError("InputSpec rows must be non-negative")
+
+        def select(name: str) -> torch.Tensor:
+            value = getattr(self, name)
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(f"{self.kind} requires {name}")
+            return self._gather_rows(value, rows, batch_size, name)
+
+        params = {}
+        geometry = None
+        if self.kind == InKind.BOX:
+            params = {"lb": select("lb"), "ub": select("ub")}
+        elif self.kind == InKind.LINF_BALL:
+            center, eps = select("center"), select("eps")
+            params = {"lb": center - eps, "ub": center + eps}
+        elif self.kind == InKind.LP_EMBEDDING:
+            if not isinstance(self.p_norm, torch.Tensor):
+                raise ValueError("LP_EMBEDDING requires p_norm")
+            geometry = InputGeometry(
+                select("center"), select("eps"), select("perturbed_positions"),
+                float(self.p_norm.item()),
+            )
+        elif self.kind == InKind.LIN_POLY:
+            if self.A is None or self.b is None:
+                raise ValueError("LIN_POLY requires A and b")
+            if self.A.dim() == 3:
+                params = {"A": select("A"), "b": select("b")}
+            else:
+                params = {"A": self.A, "b": self.b}
+            if self.lb is not None or self.ub is not None:
+                params.update(lb=select("lb"), ub=select("ub"))
+        else:
+            raise ValueError(f"Unknown input kind {self.kind}")
+
+        satisfied = input_constraint_satisfied(x, self.kind, params, geometry=geometry)
+        n_ok = satisfied.sum().item()
+        return x, satisfied, f"✅ INPUT {self.kind}: {n_ok}/{batch_size} satisfied"
+
+    def _project_polytope(self, tensor: torch.Tensor, indices: torch.Tensor | None) -> torch.Tensor:
+        """Pull points toward ``A·x <= b`` and into the polytope's enclosing box, if any.
+
+        Alternating projections onto each violated half-space and the box. This
+        is not the Euclidean projection, but every step only moves a point toward
+        feasibility; a point still outside after the sweeps fails the exact
+        InputSpecLayer check and never becomes a counterexample.
+        """
+        POLYTOPE_PROJECTION_SWEEPS = 20
+        assert self.A is not None and self.b is not None
+        B = tensor.shape[0]
+        rows = torch.arange(B, device=tensor.device) if indices is None else indices
+
+        coef = self.A.to(device=tensor.device, dtype=tensor.dtype)
+        rhs = self.b.to(device=tensor.device, dtype=tensor.dtype)
+
+        if coef.dim() == 3:  # per-lane rows [N, m, n]
+            coef = self._gather_rows(coef, rows, B, "A")
+            rhs = self._gather_rows(rhs, rows, B, "b")
+
+        box = None
+
+        if self.lb is not None and self.ub is not None:
+            box = (
+                self._gather_rows(self.lb.to(tensor), rows, B, "lb").reshape(B, -1),
+                self._gather_rows(self.ub.to(tensor), rows, B, "ub").reshape(B, -1),
+            )
+
+        x = tensor.reshape(B, -1)
+        for _sweep in range(POLYTOPE_PROJECTION_SWEEPS):
+            if box is not None:
+                x = torch.minimum(torch.maximum(x, box[0]), box[1])
+            for i in range(coef.shape[-2]):
+                row = coef[..., i, :]
+                excess = (x * row).sum(-1) - rhs[..., i]
+                step = excess.clamp_min(0) / (row * row).sum(-1).clamp_min(1e-12)
+                x = x - step.unsqueeze(-1) * row
+        if box is not None:
+            x = torch.minimum(torch.maximum(x, box[0]), box[1])
+        return x.reshape(tensor.shape)
+
+    def project(self, tensor: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
+        """Project candidate inputs using their original spec rows.
+
+        A polytope or finite-p box projection still requires a membership check.
+        """
+        B = tensor.shape[0]
+        rows = torch.arange(B, device=tensor.device) if indices is None else indices
+        if rows.ndim != 1 or rows.numel() != B:
+            raise ValueError(f"Expected {B} spec row indices")
+
+        if self.kind in (InKind.BOX, InKind.LP_EMBEDDING):
+            if self.lb is None or self.ub is None:
+                raise ValueError(f"{self.kind} requires lb and ub")
+            return torch.clamp(
+                tensor,
+                self._gather_rows(self.lb.to(tensor), rows, B, "lb"),
+                self._gather_rows(self.ub.to(tensor), rows, B, "ub"),
+            )
+
+        if self.kind == InKind.LINF_BALL:
+            if self.center is None or not isinstance(self.eps, torch.Tensor):
+                raise ValueError("LINF_BALL requires center and eps")
+            center = self._gather_rows(self.center.to(tensor), rows, B, "center")
+            eps = self._gather_rows(self.eps.to(tensor), rows, B, "eps")
+            delta = tensor - center
+            delta = torch.clamp(delta, -eps, eps)
+            projected = center + delta
+
+            # Reconstructing a point exactly at ±eps can round one ULP outside
+            # the ball. Pull only those coordinates one representable value
+            # toward the center so the exact InputSpecLayer check agrees with
+            # this projection.
+            overshot = (projected - center).abs() > eps
+            return torch.where(
+                overshot, torch.nextafter(projected, center), projected
+            )
+
+        if self.kind == InKind.LIN_POLY:
+            return self._project_polytope(tensor, rows)
+
+        raise ValueError(f"Unknown input kind {self.kind}")
 
 
 def normalize_input_geometry(
